@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -105,20 +106,63 @@ def download_export(ssh, host, state, stage, message):
         raise ValueError('Snapshot manifest changed during transfer.')
     payload = stage / 'payload'
     archive = saved.get('archive_path')
+    descriptor = stage / 'download.json'
+    stats = None
     if archive:
+        # Bind partial bytes to an immutable encrypted export and the local
+        # identity. Never regenerate ciphertext to resume an accepted transfer.
+        size, checksum = saved.get('archive_bytes'), saved.get('archive_sha256')
+        if size is None or checksum is None:
+            if state.get('incremental'):
+                raise ValueError('HELPER_UPGRADE_REQUIRED: encrypted delta metadata is unavailable.')
+        elif not isinstance(size, int) or size < 1 or not re.fullmatch(r'[0-9a-f]{64}', str(checksum)):
+            raise ValueError('Invalid encrypted export metadata.')
+        binding = {'transfer_id': manifest['transfer_id'], 'manifest_sha256': hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+            'archive_path': archive, 'archive_bytes': size, 'archive_sha256': checksum,
+            'recipient': artifacts.ArtifactStore().recipient()}
+        if descriptor.is_symlink(): raise ValueError('Invalid download descriptor.')
+        if descriptor.exists():
+            stats = json.loads(descriptor.read_text())
+            if stats['binding'] != binding:
+                raise ValueError('RECOVERY_REQUIRED: encrypted export or recipient changed; partial bytes were not reused.')
+        else:
+            stats = {'binding': binding, 'attempts': []}
+            write_json_atomic(descriptor, stats)
         source = host + ':' + shlex.quote(archive)
         partial = stage / 'snapshot.age'
+        if partial.is_symlink() or (partial.exists() and not partial.is_file()):
+            raise ValueError('Invalid partial encrypted archive.')
+        if not partial.exists():
+            with partial.open('xb') as stream: os.chmod(stream.name, 0o600)
+        partial.chmod(0o600)
+        plaintext = artifacts.payload_estimate(manifest)
+        artifacts.admit_space([(stage, plaintext + max(0, (size or plaintext) - partial.stat().st_size))])
         destination = str(partial)
     else:
         source = host + ':' + shlex.quote(saved['export_path'].rstrip('/') + '/')
         payload.mkdir(mode=0o700, exist_ok=True)
         destination = str(payload) + '/'
     shell = ' '.join(shlex.quote(word) for word in ssh)
-    result = subprocess.run(['rsync', '-r', '--checksum', '--partial', '-e', shell, '--', source, destination])
-    if result.returncode:
-        raise ValueError(message)
+    complete = bool(archive and checksum and partial.stat().st_size == size and digest(partial) == checksum)
+    if not complete:
+        result = subprocess.run(['rsync', '-r', '--checksum', '--partial', '--inplace', '--no-whole-file', '--stats',
+                                 '-e', shell, '--', source, destination], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=dict(os.environ, LC_ALL='C'), umask=0o077)
+        if stats is not None:
+            values = {}
+            for label, field in [('Literal data', 'literal_bytes'), ('Matched data', 'matched_bytes'),
+                                 ('Total bytes received', 'received_bytes')]:
+                found = re.search(r'^' + label + r': ([\d,]+)', result.stdout.decode('utf8', 'replace'), re.M)
+                if found: values[field] = int(found[1].replace(',', ''))
+            stats['attempts'].append(dict(values, returncode=result.returncode))
+            write_json_atomic(descriptor, stats)
+        if result.returncode:
+            raise ValueError(message)
     if archive:
         partial.chmod(0o600)
+        if checksum and (partial.stat().st_size != size or digest(partial) != checksum):
+            raise ValueError('Encrypted export verification failed. Resume the same transfer to repair the download.')
         with tempfile.TemporaryDirectory(prefix='.decrypt-', dir=stage) as directory:
             extracted = artifacts.decrypt_archive(partial, artifacts.ArtifactStore(), Path(directory))
             if payload.exists():
@@ -133,6 +177,16 @@ def safe_path(value):
     if not isinstance(value, str) or not value or value.startswith('/') or '\0' in value or any(p in ('', '.', '..') for p in value.split('/')):
         raise ValueError('Invalid path in snapshot manifest.')
     return value
+
+
+def download_receipt(stage):
+    path = stage / 'download.json'
+    if not path.exists(): return None  # Legacy plaintext export.
+    saved = json.loads(path.read_text())
+    return {'transfer_id': saved['binding']['transfer_id'],
+            'archive_bytes': saved['binding']['archive_bytes'],
+            'archive_sha256': saved['binding']['archive_sha256'],
+            'attempts': saved['attempts']}
 
 
 def digest(path):
@@ -171,7 +225,9 @@ def verify_payload(root, manifest, base=None):
         if folded in seen: raise ValueError('Case or Unicode path collision.')
         seen.add(folded)
         if entry['type'] not in ('file', 'directory'): raise ValueError('Unsupported entry type.')
-        if entry['type'] == 'file' and previous.get(path) != entry:
+        old = previous.get(path)
+        reused = old == entry or (manifest['git']['mode'] == 'plain' and artifacts.same_content(old, entry))
+        if entry['type'] == 'file' and not reused:
             payload_entry = expected.get('files/' + path)
             if not payload_entry or payload_entry['sha256'] != entry['sha256'] or payload_entry['size'] != entry['size']: raise ValueError('File manifest mismatch.')
 
@@ -184,15 +240,23 @@ def git(repo, *args, input=None, stdin=None):
     return result.stdout
 
 
-def reconstruct(payload, project, manifest):
+def reconstruct(payload, project, manifest, base=None, source=None):
+    if base is not None and (manifest.get('delta_from') != base['transfer_id'] or manifest['git']['mode'] != 'plain'):
+        raise ValueError('Candidate baseline differs.')
+    previous = {item['path']: item for item in base['entries']} if base else {}
     project.mkdir(mode=0o700)
     for entry in manifest['entries']:
         dest = project / entry['path']
         if entry['type'] == 'directory': dest.mkdir(parents=True, exist_ok=True)
         else:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(payload / 'files' / entry['path'], dest, follow_symlinks=False)
-            os.chmod(dest, entry['mode'])
+            origin = Path(source) / entry['path'] if artifacts.same_content(previous.get(entry['path']), entry) else payload / 'files' / entry['path']
+            if origin.is_symlink() or not origin.is_file(): raise ValueError('Invalid reconstruction source.')
+            with os.fdopen(os.open(origin, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)), 'rb') as incoming, dest.open('xb') as outgoing:
+                shutil.copyfileobj(incoming, outgoing)
+                os.fchmod(outgoing.fileno(), entry['mode'])
+            if dest.stat().st_size != entry['size'] or digest(dest) != entry['sha256']:
+                raise ValueError('BUSY: reconstruction source differs from the verified manifest.')
     meta = manifest['git']
     if meta['mode'] == 'plain': return
     if meta['mode'] not in ('git_committed', 'git_unborn') or meta['object_format'] not in ('sha1', 'sha256'): raise ValueError('Unsupported Git metadata.')
@@ -373,7 +437,10 @@ def abort_import(args, state_file):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='relay pull')
     parser.add_argument('--workspace'); parser.add_argument('--into'); parser.add_argument('--name'); parser.add_argument('--resume'); parser.add_argument('--abort-import')
-    parser.add_argument('--update', action='store_true'); parser.add_argument('--resume-update'); parser.add_argument('--inspect-update'); parser.add_argument('--abort-update')
+    parser.add_argument('--update', action='store_true', help='repeat pull; plain workspaces download only changed content')
+    parser.add_argument('--resume-update', metavar='PATH', help='resume the saved transfer and encrypted partial download')
+    parser.add_argument('--inspect-update', metavar='PATH', help='inspect a pending repeat pull')
+    parser.add_argument('--abort-update', metavar='PATH', help='safely abort a repeat pull before publication')
     parser.add_argument('--vm', default='relay-v0'); parser.add_argument('--dry-run', action='store_true'); parser.add_argument('--json', action='store_true'); parser.add_argument('--list', action='store_true')
     parser.add_argument('--commit')
     parser.add_argument('--expect', metavar='PLAN_ID', help='reject changes since a Git dry run')

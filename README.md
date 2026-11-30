@@ -84,8 +84,8 @@ scanner blocks them. Treat the VM, local project and retained export as places
 that hold those secrets.
 Relay coordinates captures and repeat Git publication with phone chat turns.
 Pause independent writers during handoffs. VM
-exports currently remain under `~/.relay-v0/exports`; automatic expiry and disk
-quota enforcement are not yet implemented. A copied `.bak` still needs to be
+export manifests remain under `~/.relay-v0/exports`, while encrypted payloads
+use the artifact retention and quota policy below. A copied `.bak` still needs to be
 restored with SQL Server. Stop SQLite writers and close connections, or place a
 consistent SQLite backup in the workspace before copying; Relay does not
 automatically create database backups or restore database services. Data stored
@@ -129,6 +129,35 @@ to see the publication state, with `--resume` to finish, or with `--rollback`
 to restore the verified original before acknowledgment. Rollback retains the
 proposed tree if publication occurred. Reviewed merges still use their own
 resume command.
+
+### Incremental repeat pulls
+
+Plain repeat pulls now capture only added or changed file content. Unchanged
+files and mode-only changes use independent copies from the verified local
+checkpoint tree. The complete target manifest is still checked before atomic
+publication. Required ignored runtime files remain included by the workspace
+policy; supported local exclusions are preserved.
+
+Use `pull --workspace ID --into PATH --update --dry-run --json` to see changed
+content bytes separately from estimated candidate and preserved-data storage.
+The final receipt reports encrypted archive size and rsync transfer/match counts
+when available. Changed large files transfer in full. Full hashing, candidate
+creation and encrypted recovery may still require workspace-sized time and disk.
+
+An interrupted download reuses the same encrypted archive, pinned while its
+handoff is pending. Inspect with `pull --inspect-update PATH`, resume with
+`pull --resume-update PATH`, or safely abort before publication with
+`pull --abort-update PATH`; use the original `--vm` with each command. The local
+partial is private, bound to the transfer/manifest/archive digest and recipient,
+and authenticated before use. A changed archive, identity or baseline is refused.
+Do not delete a pending guard or generate a fresh capture to bypass recovery.
+
+Upgrade both desktop CLI and the installed VM helper for new repeat pulls.
+Older pending full captures retain their existing reconstruction path. Space
+checks aggregate additional allocations by filesystem, retain artifact quotas,
+and run again at allocation phases. They cannot reserve space against external
+writers; allocation failures preserve recovery state rather than acknowledge a
+partial transfer. See [verification and limits](RLY_017_INCREMENTAL_PULL_VERIFICATION.md).
 
 ### Recovery artifact storage
 

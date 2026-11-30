@@ -11,7 +11,7 @@ import tempfile
 import sys
 import uuid
 
-from relay_lib import export_workspace as engine, update_workspace as upd
+from relay_lib import artifacts, export_workspace as engine, update_workspace as upd
 from relay_lib.stream_staging import stage_file
 from relay_lib.transfer_plan import build_plan, git_state_changes
 
@@ -130,8 +130,14 @@ def start(args, importer, dest, pairfile, pair, direction):
     if current != {'checkpoint': base, 'pending': None}:
         raise ValueError('RECOVERY_REQUIRED: remote checkpoint differs.')
     if direction == 'pull':
+        retained = artifacts._archive_size(dest)
+        store = artifacts.ArtifactStore()
+        store.admit(retained)
+        artifacts.admit_space([(dest.parent, 2 * retained + plan['estimated_bytes']), (store.root, retained)])
         captured = importer.remote(ssh, host, args.workspace, 'git_capture', {'include_history': head_changed, 'against': base})
         manifest = captured['manifest']
+        if captured.get('transfer_protocol') != 2:
+            raise ValueError('HELPER_UPGRADE_REQUIRED: repeat pulls require encrypted export identity metadata.')
         if any(manifest[key] != source[key] for key in ('git', 'entries', 'source_path')):
             raise ValueError('CONFLICT: VM workspace changed after planning.')
         proposed = upd.cp(pair, dict(manifest, checkpoint_schema=2))
@@ -143,7 +149,7 @@ def start(args, importer, dest, pairfile, pair, direction):
     op = {'kind': 'git', 'direction': direction, 'phase': 'downloading' if direction == 'pull' else 'uploading',
           'vm': args.vm, 'destination': str(dest), 'pairing': str(pairfile), 'base': pair,
           'staging': str(stage), 'prior': base, 'proposed': proposed, 'manifest': manifest,
-          'export_path': captured.get('export_path'), 'ops': ops}
+          'export_path': captured.get('export_path'), 'ops': ops, 'incremental': direction == 'pull'}
     pending = pairfile.with_suffix('.push-pending.json' if direction == 'push' else '.pending.json')
     importer.write_json_atomic(pending, op)
     print('relay: pause independent editors, watchers and database writers until publication finishes', file=sys.stderr)
@@ -237,6 +243,15 @@ def _finish(op, pending, importer, as_json):
         publication = Path(recovery)
         if not (publication / 'journal.json').exists():
             engine.check_git_snapshot(dest, base)
+            size = artifacts.payload_estimate(op['manifest'])
+            recovery_size = artifacts._archive_size(dest)
+            store = artifacts.ArtifactStore()
+            artifact_id, workspace, group = engine.pc_recovery(dest, proposed['transfer_id'])
+            additional = store.admit(recovery_size, reuse=artifact_id, workspace=workspace, group=group)
+            # Includes plaintext payload, publication input, independent candidate
+            # and encrypted recovery. Actual archive admission is also checked by
+            # the common downloader and publisher as those phases begin.
+            artifacts.admit_space([(stage, 2 * size + 2 * recovery_size), (store.root, additional)])
             remote('git_prepare_pull')
             payload = importer.download_export(ssh, host, op, stage,
                                               'FAILED_RECOVERABLE: download interrupted; resume the Git pull.')
@@ -285,6 +300,7 @@ def complete(op, pending, importer, retained, as_json):
     receipt = {'status': 'SUCCESS', 'checkpoint_id': new['checkpoint_id'], 'transfer_id': new['checkpoint_id'],
                'parent_id': new['parent_id'], 'generation': new['generation'], 'head': new['git']['head'],
                'vm': op['vm'], 'destination': str(dest), **retained}
+    if op['direction'] == 'pull': receipt['transfer'] = importer.download_receipt(Path(op['staging']))
     if op['direction'] == 'push':
         receipt['remote_recovery_path'] = retained['recovery_path']
     importer.write_json_atomic(pairfile.with_suffix('.' + op['direction'] + '-last.json'), receipt)

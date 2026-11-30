@@ -15,7 +15,7 @@ import sys
 import tempfile
 import uuid
 
-from relay_lib import export_workspace
+from relay_lib import artifacts, export_workspace
 from relay_lib.publication import publish_noreplace
 
 
@@ -161,6 +161,36 @@ def verify_with_preserved(project, manifest, exclusions, fingerprint, importer):
         raise ValueError('RECOVERY_REQUIRED: local excluded data changed during transfer.')
 
 
+def estimates(base, entries, exclusions=()):
+    previous = {item['path']: item for item in base['entries']}
+    files = [item for item in entries if item['type'] == 'file']
+    changed = [item for item in files if not artifacts.same_content(previous.get(item['path']), item)]
+    return {'changed_file_bytes': sum(item['size'] for item in changed),
+            'reused_files': len(files) - len(changed),
+            'candidate_bytes': sum(item['size'] + 4096 for item in files) + len(entries) * 4096,
+            'preserved_bytes': sum(item.get('size', 0) + 4096 for item in exclusions),
+            'estimated_download_bytes': artifacts.archive_estimate(changed) + len(json.dumps(entries, ensure_ascii=True).encode()) * 3 + 65536}
+
+
+def admit_update(dest, stage, base, manifest, exclusions, *, archive_bytes=0):
+    report = estimates(base, manifest['entries'], exclusions)
+    plaintext = artifacts.payload_estimate(manifest)
+    archive = stage / 'snapshot.age'
+    if archive.is_symlink(): raise ValueError('Invalid partial archive.')
+    remaining = max(0, archive_bytes - (archive.stat().st_size if archive.exists() else 0))
+    store = artifacts.ArtifactStore()
+    recovery = artifacts._archive_size(dest)
+    if manifest.get('transfer_id'):
+        artifact_id, workspace, group = export_workspace.pc_recovery(dest, manifest['transfer_id'])
+        additional = store.admit(recovery, reuse=artifact_id, workspace=workspace, group=group)
+    else:
+        additional = store.admit(recovery)
+    artifacts.admit_space([(stage, remaining + plaintext + report['candidate_bytes'] + report['preserved_bytes']),
+                           (store.root, additional)])
+    return dict(report, encrypted_download_bytes=archive_bytes, recovery_archive_bytes=recovery,
+                additional_recovery_bytes=additional)
+
+
 def run(args, importer):
     dest = Path(args.into).expanduser().absolute()
     if dest.is_symlink() or not dest.is_dir() or dest.resolve() != dest:
@@ -201,16 +231,22 @@ def run(args, importer):
             raise ValueError('CONFLICT: local workspace Git state changed; no files changed.')
         local = changes(pair['entries'], local_entries)
         cloud = changes(pair['entries'], preview['entries'])
+        preserved = excluded_snapshot(dest, local_exclusions)
+        estimate = estimates(pair, preview['entries'], preserved)
+        old_types = {item['path']: item['type'] for item in pair['entries']}
+        if any(item['path'] in old_types and old_types[item['path']] != item['type'] for item in preview['entries']):
+            raise ValueError('UNSUPPORTED: file/directory type transitions require a new import.')
         conflicts = sorted(set(local) & set(cloud))
         plan = {'status': 'CONFLICT' if conflicts else 'LOCAL_AHEAD' if local else 'CLOUD_AHEAD' if cloud else 'NO_OP',
                 'checkpoint_id': pair['checkpoint_id'], 'local_changes': local, 'cloud_changes': cloud,
-                'conflicts': conflicts, 'estimated_bytes': preview['estimated_bytes'], 'local_exclusions_preserved': local_exclusions,
+                'conflicts': conflicts, 'estimated_bytes': estimate['changed_file_bytes'], 'storage': estimate,
+                'estimated_bytes_scope': 'changed regular-file content; encrypted framing, candidate and recovery storage are separate',
+                'local_exclusions_preserved': local_exclusions,
                 'limitations': ['Pause independent writers throughout capture and publication.', 'Renames are shown as delete and add.', 'Local changes require manual reconciliation; excluded directories are preserved when supported.']}
         if args.dry_run:
             print(json.dumps(plan, ensure_ascii=True, indent=None if args.json else 2)); return 0
         if local:
             raise ValueError('CONFLICT: local changes detected; no files changed. Use --dry-run to inspect.')
-        preserved = excluded_snapshot(dest, local_exclusions)
         remote_state = remote_cp(importer, args.vm, pair, 'get')
         if remote_state['checkpoint'] is None and remote_state['pending'] is None:
             remote_state = remote_cp(importer, args.vm, pair, 'init', cp(pair))
@@ -218,15 +254,23 @@ def run(args, importer):
             raise ValueError('RECOVERY_REQUIRED: remote checkpoint differs or a transfer is pending.')
         if not cloud:
             print(json.dumps(plan, ensure_ascii=True)); return 0
+        # Full candidate and recovery storage are still required even for a
+        # tiny network delta. Refuse before requesting a remote capture.
+        admit_update(dest, dest.parent, pair, preview, preserved, archive_bytes=estimate['estimated_download_bytes'])
         print('relay: pause independent writers on both endpoints until the update finishes', file=sys.stderr)
-        captured = importer.remote(ssh, host, args.workspace, 'capture')
+        baseline = cp(pair)
+        captured = importer.remote(ssh, host, args.workspace, 'capture', {'against': baseline})
         manifest = captured['manifest']
         if manifest['source_path'] != pair['source_path'] or manifest['git']['mode'] != 'plain': raise ValueError('Source identity changed.')
-        if manifest['entries'] != preview['entries']: raise ValueError('BUSY: source changed since preview; retry.')
+        if any(manifest[key] != preview[key] for key in ('entries', 'git', 'exclusions')):
+            raise ValueError('BUSY: source changed since preview; retry.')
+        if manifest.get('delta_from') != baseline['transfer_id'] or captured.get('transfer_protocol') != 2:
+            raise ValueError('HELPER_UPGRADE_REQUIRED: plain incremental capture requires a compatible VM helper.')
         staging = Path(tempfile.mkdtemp(prefix='.relay-update-', dir=dest.parent))
         operation = {'schema_version': 1, 'phase': 'downloading', 'destination': str(dest), 'staging': str(staging),
                      'pairing': str(pairfile), 'base': pair, 'manifest': manifest, 'vm': args.vm,
-                     'export_path': captured['export_path'], 'excluded_paths': local_exclusions, 'excluded_fingerprint': preserved}
+                     'export_path': captured['export_path'], 'excluded_paths': local_exclusions, 'excluded_fingerprint': preserved,
+                     'incremental': True, 'archive_bytes': captured['archive_bytes']}
         importer.write_json_atomic(pending, operation)
         return finish(operation, pending, importer, args.json)
 
@@ -263,12 +307,24 @@ def finish(op, pending, importer, as_json):
                 raise ValueError('RECOVERY_REQUIRED: publication state differs; preserve both directories and inspect ' + str(staging))
     else:
         ssh, host = importer.ssh_command(op['vm'])
+        verify_with_preserved(dest, {'entries': base['entries'], 'git': base['git']}, excluded_paths, excluded_fingerprint, importer)
+        if candidate.exists(): shutil.rmtree(candidate)
+        op['storage'] = admit_update(dest, staging, base, manifest, excluded_fingerprint,
+                                     archive_bytes=op.get('archive_bytes', 0))
+        importer.write_json_atomic(pending, op)
         remote_cp(importer, op['vm'], base, 'begin_pull', cp(base, manifest))
         payload = importer.download_export(ssh, host, op, staging,
                                           'FAILED_RECOVERABLE: download interrupted; use --resume-update with destination.')
-        importer.verify_payload(payload, manifest)
-        if candidate.exists(): shutil.rmtree(candidate)
-        importer.reconstruct(payload, candidate, manifest)
+        baseline = cp(base) if manifest.get('delta_from') else None
+        importer.verify_payload(payload, manifest, baseline)
+        # Download/decryption has consumed space since the first check.
+        store = artifacts.ArtifactStore()
+        artifacts.admit_space([(staging, op['storage']['candidate_bytes'] + op['storage']['preserved_bytes']),
+                               (store.root, op['storage']['additional_recovery_bytes'])])
+        if baseline:
+            importer.reconstruct(payload, candidate, manifest, baseline, dest)
+        else:
+            importer.reconstruct(payload, candidate, manifest)
         if excluded_snapshot(dest, excluded_paths) != excluded_fingerprint: raise ValueError('BUSY: local excluded data changed during transfer.')
         for rel in excluded_paths:
             source = dest / rel; target = candidate / rel
@@ -336,7 +392,8 @@ def finish_acknowledged(op, pending, importer, pair, as_json):
     if op.get('recovery_artifact'):
         retained = export_workspace.finish_recovery(op['recovery_artifact'], None, candidate)
     receipt = {'status': 'SUCCESS', 'checkpoint_id': pair['checkpoint_id'], 'parent_id': pair['parent_id'],
-               'destination': op['destination'], 'vm': op['vm'], **retained}
+               'destination': op['destination'], 'vm': op['vm'], **retained,
+               'storage': op.get('storage'), 'transfer': importer.download_receipt(staging)}
     importer.write_json_atomic(Path(op['pairing']).with_suffix('.pull-last.json'), receipt)
     pending.unlink()
     if op.get('recovery_artifact'):

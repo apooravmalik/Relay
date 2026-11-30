@@ -105,6 +105,51 @@ def _raise(exc):
     raise exc
 
 
+def admit_space(allocations, reserve=None):
+    """Check peak *additional* allocations, aggregated by filesystem, not path.
+
+    This is admission, not a reservation against unrelated processes. Callers
+    must still handle ENOSPC and recheck before subsequent allocation phases.
+    """
+    floor = _number('RELAY_ARTIFACT_FREE_BYTES', 16 * 1024**2, allow_zero=True) if reserve is None else reserve
+    volumes = {}
+    for path, size in allocations:
+        if not isinstance(size, int) or size < 0:
+            fail('invalid_space_estimate', 'Invalid transfer storage estimate.')
+        path = Path(path)
+        while not path.exists():
+            path = path.parent
+        device = path.stat().st_dev
+        volume = volumes.setdefault(device, [path, 0])
+        volume[1] += size
+    for path, needed in volumes.values():
+        if shutil.disk_usage(path).free < needed + floor:
+            fail('insufficient_space', 'Insufficient disk space for verified transfer staging and recovery.')
+
+
+def archive_estimate(entries):
+    """Conservative tar/age allocation estimate from regular-file metadata."""
+    total = 16384
+    for entry in entries:
+        size = entry.get('size', 0)
+        if not isinstance(size, int) or size < 0:
+            fail('invalid_space_estimate', 'Invalid file size in transfer manifest.')
+        total += 4096 + ((len(os.fsencode(entry['path'])) + 511) // 512) * 512 + ((size + 511) // 512) * 512
+    return total + (total // 65536 + 1) * 32 + 4096
+
+
+def same_content(left, right):
+    return bool(left and right and left.get('type') == right.get('type') == 'file' and
+                all(left.get(key) == right.get(key) for key in ('size', 'sha256')))
+
+
+def payload_estimate(manifest):
+    # A delta still carries a full manifest. A mostly unchanged tree can have
+    # large metadata even when its changed file bytes are tiny.
+    metadata = len(json.dumps(manifest, ensure_ascii=True).encode()) * 2 + 65536
+    return sum(item['size'] + 4096 for item in manifest.get('payload', [])) + metadata
+
+
 def _archive_size(source):
     # PAX includes long paths, link targets, and per-member metadata.
     total = 10240
@@ -257,10 +302,18 @@ class ArtifactStore:
         if shutil.disk_usage(self.root).free < size + self.free_floor:
             fail('insufficient_space', 'Insufficient disk space for a verified recovery archive.')
 
-    def admit(self, size):
+    def admit(self, size, *, reuse=None, workspace=None, group=None):
         with self.locked():
             self._cleanup()
+            if reuse:
+                existing = self._find(reuse)
+                if existing is not None:
+                    self._get(reuse, workspace)
+                    if existing.get('group') != group:
+                        fail('artifact_storage', 'The existing recovery artifact belongs to a different destination.')
+                    return 0  # Already allocated; seal verifies its witness.
             self._check_space(size)
+            return size
 
     def seal(self, artifact_id, source, *, workspace=None, group=None, recipient=None, pending=False, witness=None):
         archive = self._archive(artifact_id)
