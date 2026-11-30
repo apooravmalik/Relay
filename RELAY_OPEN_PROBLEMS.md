@@ -173,15 +173,24 @@ remains tracked in RLY-021.
 
 ### RLY-017 · Repeat pull transfers the entire captured workspace
 
-**Status:** Open — performance and storage
+**Status:** Implemented in candidate — issue [#20](https://github.com/apooravmalik/Relay/issues/20); independent platform/deployment validation remains
 
 The observed RAG return pull transferred roughly 550 MB even though only three
 small files changed. Captures, hashing and recovery copies can consume time and
 disk proportional to the full workspace.
 
-**Remaining work:** design and validate incremental, resumable transfers and
-explicit free-space checks without weakening the full-manifest validation or
-excluding required ignored data.
+Plain repeat pulls now use a verified checkpoint delta and rebuild a complete
+candidate with independent copies of unchanged local files. Plain and Git pulls
+bind partial downloads to one encrypted archive/recipient, record rsync progress,
+and check staging/candidate/recovery capacity by filesystem. Full manifests,
+ignored runtime inclusion, guards, writer fences and atomic publication remain.
+
+See [implementation verification](RLY_017_INCREMENTAL_PULL_VERIFICATION.md) for
+test receipts, reproducible commands and limits. Changed large files and optional
+Git history bundles are not block-incremental; hashing and candidate/recovery
+disk usage can still scale with the complete workspace. Upgrade the paired CLI
+and installed helper together. Independent-system and native macOS acceptance
+remain part of RLY-020/RLY-023.
 
 ### RLY-018 · Transfer and recovery artifacts need retention and encryption
 

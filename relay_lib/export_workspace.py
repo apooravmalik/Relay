@@ -360,22 +360,53 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
     export_root = Path.home() / '.relay-v0' / 'exports'
     export_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(export_root, 0o700)
-    lock = open(export_root / (workspace_id + '.lock'), 'a')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        error('source_busy', 'Another capture is already in progress for this workspace.')
+    with open(export_root / (workspace_id + '.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            error('source_busy', 'Another capture is already in progress for this workspace.')
+        return _capture_locked(root, workspace_id, include_history, against, fence, recipient, export_root)
+
+
+def _capture_locked(root, workspace_id, include_history, against, fence, recipient, export_root):
     before = inspect(root)
+    previous = {item['path']: item for item in against['entries']} if against else {}
+    def reused(item):
+        old = previous.get(item['path'])
+        return old == item or (before[0]['mode'] == 'plain' and artifacts.same_content(old, item))
+    selected = [item for item in before[1] if not reused(item)]
+    known = {item['oid'] for item in against['git'].get('index', [])} if against else set()
+    extra = []
+    history_scratch = 0
+    if before[0]['mode'].startswith('git_'):
+        new_oids = sorted({item['oid'] for item in before[0]['index']} - known)
+        if new_oids:
+            sizes = run_git(root, 'cat-file', '--batch-check=%(objectsize)',
+                            input=('\n'.join(new_oids) + '\n').encode()).stdout.splitlines()
+            extra.extend({'path': 'blobs/' + oid, 'size': int(size)} for oid, size in zip(new_oids, sizes))
+        if include_history and before[0]['head']:
+            objects = run_git(root, 'rev-list', '--objects', '--no-object-names', before[0]['head']).stdout
+            sizes = run_git(root, 'cat-file', '--batch-check=%(objectsize)', input=objects).stdout.splitlines()
+            # Conservative bound for object framing/compression and the temporary
+            # bare fetch used to build the bundle. No incremental-history claim.
+            logical = sum(int(size) + 128 for size in sizes)
+            history_scratch = 2 * logical + 65536
+            extra.append({'path': 'history.bundle', 'size': history_scratch})
+    # Check before copying plaintext. The archive admission below is rechecked
+    # with the actual payload, including optional Git blobs/history.
+    metadata_bytes = len(json.dumps(before, ensure_ascii=True).encode()) * 3 + 65536
+    plain_bytes = sum(item.get('size', 0) + 4096 for item in selected + extra) + metadata_bytes
+    estimate = artifacts.archive_estimate(selected + extra) + metadata_bytes
+    store = artifacts.ArtifactStore()
+    store.admit(estimate)
+    artifacts.admit_space([(export_root, plain_bytes + history_scratch), (store.root, estimate)])
     transfer = uuid.uuid4().hex
     metadata = export_root / transfer
     target = Path(tempfile.mkdtemp(prefix='.capture-', dir=export_root))
     try:
-        previous = {item['path']: item for item in against['entries']} if against else {}
-        known = {item['oid'] for item in against['git']['index']} if against else set()
         files = target / 'files'; files.mkdir()
         for entry in before[1]:
-            if previous.get(entry['path']) == entry:
+            if reused(entry):
                 continue
             dest = files / entry['path']
             if entry['type'] == 'directory': dest.mkdir(parents=True, exist_ok=True)
@@ -410,6 +441,7 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
         fence.check()
         raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
         (target / 'manifest.json').write_text(raw)
+        artifacts.admit_space([(store.root, artifacts._archive_size(target))])
         artifacts.ArtifactStore().seal('export-' + transfer, target, workspace=workspace_id,
                                        recipient=recipient, witness=hashlib.sha256(raw.encode()).hexdigest())
         fence.check()
@@ -418,7 +450,6 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
         return manifest, str(metadata)
     finally:
         shutil.rmtree(target, ignore_errors=True)
-        lock.close()
 
 
 def checkpoint(root, workspace_id, request):
@@ -511,6 +542,12 @@ def checkpoint(root, workspace_id, request):
 
 
 def export_manifest(root, workspace_id, request):
+    # Immutable exports must remain readable by their own pending handoff, but
+    # an active/uncertain agent must still block this session operation. A full
+    # turn_lock here would also reject the handoff that needs to resume.
+    with guard_database() as connection:
+        if connection is not None:
+            check_session_guards(connection, workspace_id, root)
     transfer = request.get('transfer_id', '')
     if not re.fullmatch(r'[0-9a-f]{32}', transfer): error('invalid_request', 'Invalid transfer ID.')
     path = Path.home() / '.relay-v0' / 'exports' / transfer / 'manifest.json'
@@ -520,7 +557,9 @@ def export_manifest(root, workspace_id, request):
     result = {'manifest': manifest, 'sha256': hashlib.sha256(raw).hexdigest(), 'export_path': str(path.parent)}
     store = artifacts.ArtifactStore()
     if not (path.parent / 'files').is_dir():
-        result['archive_path'] = str(store.get('export-' + transfer, workspace_id))
+        archive = store.get('export-' + transfer, workspace_id)
+        result.update(archive_path=str(archive), archive_bytes=archive.stat().st_size,
+                      archive_sha256=sha(archive), transfer_protocol=2)
     elif time.time() - manifest['created_at'] >= store.ttl:
         with guard_database() as connection:
             pending = connection is not None and connection.execute(
@@ -2095,7 +2134,14 @@ def main():
         elif action == 'capture':
             with turn_lock(workspace_id, root):
                 request = json.loads(sys.stdin.read() or '{}')
-                manifest, path = capture(root, workspace_id, recipient=request.get('recipient'))
+                against = request.get('against')
+                if against:
+                    current = checkpoint(root, workspace_id, {'action': 'get', 'endpoint': against['endpoint']})
+                    if current != {'checkpoint': against, 'pending': None}:
+                        error('checkpoint_mismatch', 'The requested delta baseline differs.')
+                    if against['git']['mode'] != 'plain':
+                        error('checkpoint_mismatch', 'Plain delta capture requires a plain checkpoint.')
+                manifest, path = capture(root, workspace_id, against=against, recipient=request.get('recipient'))
             result = export_manifest(root, workspace_id, {'transfer_id': manifest['transfer_id']})
         else: error('invalid_request', 'Unknown operation.')
         print(json.dumps(result, ensure_ascii=True))
