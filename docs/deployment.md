@@ -1,0 +1,159 @@
+# Deployment and system design
+
+**Current deployment statement:** the repository contains a deployment recipe
+and a V1.4 candidate, but release acceptance is not complete. On 30 November
+2026 the normal phone URL was confirmed to target the older controller on
+`127.0.0.1:4388`; a separate candidate uses `4389`. See the
+[incident report](../RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md). A checkout
+at current `main` does not mean that the normal URL is running it.
+
+## System design
+
+```mermaid
+flowchart TB
+  subgraph private[Private Tailnet]
+    Phone[Phone PWA]
+    Desktop[Desktop CLI]
+  end
+  Proxy[Tailscale Serve<br/>owner identity header]
+  subgraph vm[Single-owner Linux VM]
+    Nginx[Node controller<br/>127.0.0.1:4388]
+    Candidate[Optional isolated V1.4 candidate<br/>127.0.0.1:4389]
+    Codex[Codex app-server and task cgroups]
+    SQLite[(Controller SQLite<br/>sessions and handoff guards)]
+    Workspace[Registered workspaces]
+    Helper[relay-handoff helper]
+    Recovery[(age-encrypted artifacts)]
+  end
+  Phone -->|HTTPS| Proxy --> Nginx
+  Desktop -->|SSH and rsync| Helper
+  Helper --> Nginx
+  Nginx --> Codex
+  Nginx --> SQLite
+  Nginx --> Workspace
+  Helper --> SQLite
+  Helper --> Workspace
+  Helper --> Recovery
+```
+
+The PWA and SSH helper share a private controller state directory so they
+coordinate execution and workspace reservations. The controller exposes only
+loopback listeners. Tailscale Serve is the private proxy. Do not use Funnel or
+bind to `0.0.0.0`. Tailscale's owner identity header is trusted only because
+the controller is loopback-bound behind the controlled proxy; do not put an
+untrusted proxy in front of it.
+
+## Requirements
+
+- Linux with cgroup v2 and a service-level delegated subtree for task scopes.
+- Node `22.18.x` (the code uses built-in `node:sqlite`), Python 3.12-compatible,
+  Git, SSH, rsync, `flock`, `ss`, age, and age-keygen.
+- A local filesystem that supports SQLite WAL/fsync behavior and the atomic
+  directory exchange used by publication.
+- A private Tailnet, owner login, SSH pairing, and explicit workspace roots.
+- Enough disk for the current and staged trees plus encrypted recovery copies;
+  enforced artifact defaults are 14 days, 8 GiB per endpoint, and 16 MiB free
+  space reserve.
+
+Check the current detailed prerequisite set in
+[`RELAY_V1_4_DEPLOYMENT.md`](../RELAY_V1_4_DEPLOYMENT.md).
+
+## Environment configuration
+
+Keep deployment secrets and host-specific paths outside Git in a root-readable
+environment file. At minimum:
+
+```ini
+RELAY_ALLOWED_TAILSCALE_LOGIN=owner@example.com
+RELAY_WORKSPACE_ROOTS=/home/relay/.relay-v0/workspaces
+RELAY_PREFERENCES_FILE=/home/relay/.relay-v0/controller/preferences.json
+RELAY_CONTROLLER_STATE_DIR=/home/relay/.relay-v0/controller
+RELAY_WORKSPACE_REGISTRY_FILE=/home/relay/.relay-v0/controller/workspaces.json
+RELAY_PWA_HOST=127.0.0.1
+RELAY_PWA_PORT=4388
+```
+
+Set `RELAY_PROJECT_ROOTS` as needed for the PWA folder picker. Keep local
+development bypass disabled. The CLI VM helper must use the same controller
+state, registry, and workspace roots as the PWA. Candidate testing requires
+separate values for all of these, plus disposable workspaces, to avoid two
+controllers independently guarding the same workspace.
+
+## Service and private access
+
+The checked-in [`deploy/relay-pwa.service`](../deploy/relay-pwa.service) runs as
+the unprivileged `relay` user, uses a private umask and filesystem restrictions,
+and loads an external environment file. Its checked-in default is loopback port
+4388. Tailscale Serve can publish it privately:
+
+```bash
+sudo tailscale serve --bg 4388
+```
+
+Confirm the listener is only `127.0.0.1` or `::1`; request the local health
+endpoint and verify it returns an authorized response when routed through the
+expected identity path. An unauthorized local health request should return 401.
+Confirm the Tailnet URL and owner restriction from a client on the Tailnet.
+
+V1.4 requires cgroup delegation. [`deploy/relay-pwa-v14.conf`](../deploy/relay-pwa-v14.conf)
+is an example administrator-installed systemd drop-in. The current service
+uses `NoNewPrivileges=true`, so the service cannot install its own delegation.
+An administrator must apply and validate the prerequisite on a dedicated
+candidate unit; do not infer it from `systemd-run` availability or a shell with
+different permissions.
+
+## Candidate deployment sequence
+
+1. Build one immutable artifact from a recorded revision, including `pwa/`,
+   `relay_lib/`, and the helper. Preserve the previous artifact for rollback.
+2. Install as a separate candidate service with an isolated controller state,
+   registry, preferences, roots, helper configuration, and disposable
+   workspaces. Do not point it at the live workspace while the old controller
+   is active.
+3. Install the delegated-cgroup drop-in administratively. Run
+   `node deploy/check-v14-prerequisites.mjs` inside the candidate service
+   context and run the opt-in scope test only on that candidate.
+4. Update the paired desktop CLI/helper as a compatible release. Old helpers
+   can bypass the managed guard contract.
+5. Run unit suites, real Codex cleanup/crash tests, paired SSH plain/Git
+   handoffs, transfer failure recovery, and the physical phone matrix.
+6. Drain tasks and transfers; make a SQLite-aware backup of controller state
+   and record workspace/checkpoint/artifact recovery locations.
+7. Deploy the reviewed artifact to the normal service from a separate admin
+   session. Confirm service, static frontend, proxy target, and capability
+   version agree. Confirm the local authorized health response and normal
+   Tailnet URL. Verify the loopback listener and perform a smoke task.
+8. Keep rollback available. If the deployed artifact or state compatibility is
+   uncertain, restore the matching application/state pair and keep pending
+   sessions and handoff journals blocked until reconciled.
+
+The live service owns active work. Never restart it from its own active Codex
+conversation. The 30 November incident report records the current mismatch and
+why deployment must use a separate administrative connection.
+
+## State, backup, and recovery
+
+Back up SQLite using its backup API or while the controller is fully drained;
+copying only a live database file can omit WAL data. Keep session DB,
+initialization markers, handoff journals, checkpoints, workspace registry,
+artifact archives, and age identities in separate documented recovery sets.
+Age identities are essential to decrypt artifacts and must be backed up
+securely outside the workspace.
+
+On restart, the controller does not resend prompts. Pending tasks are marked
+interrupted only with positive stop evidence; otherwise the workspace remains
+`UNCERTAIN`. Inspect through the PWA's audited recovery flow and preserve the
+guard until ownership is verified. Do not delete locks, session rows, markers,
+or transfer reservations to force progress. Resume/rollback handoffs with the
+same helper configuration and retained journal.
+
+## Operational boundaries
+
+- The PWA is single-owner; the VM service user and Codex task have broad access.
+- Same-user SSH and unmanaged external writers are not isolated by Relay guards.
+- Controller/event retention does not retain or delete Codex conversation
+  history.
+- Workspace files do not include external Docker volumes or guarantee
+  application-consistent database snapshots.
+- A local test or isolated candidate pass is not production or physical-phone
+  acceptance.

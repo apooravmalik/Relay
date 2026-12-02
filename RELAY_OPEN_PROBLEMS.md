@@ -173,27 +173,117 @@ remains tracked in RLY-021.
 
 ### RLY-017 · Repeat pull transfers the entire captured workspace
 
-**Status:** Open — performance and storage
+**Status:** Planned — next focused P0, issue [#20](https://github.com/apooravmalik/Relay/issues/20)
 
 The observed RAG return pull transferred roughly 550 MB even though only three
 small files changed. Captures, hashing and recovery copies can consume time and
 disk proportional to the full workspace.
 
-**Remaining work:** design and validate incremental, resumable transfers and
-explicit free-space checks without weakening the full-manifest validation or
-excluding required ignored data.
+**Planning baseline:** `76d54f7` (PR #31 merged), inspected 30 November 2026.
+This is an implementation plan; no new transfer behavior or test pass is claimed.
+
+**Verified cause:** plain repeat pull in `relay_lib/update_workspace.py` calls
+`capture` without a baseline and reconstructs every file from the downloaded
+payload. The shared capture engine already accepts `against`, but only the
+`git_capture` dispatch validates and uses it. Git repeat pull already produces a
+delta for working files and staged blobs; its optional history bundle can still
+be large. The encrypted export downloader uses `rsync --partial` against a saved
+archive, which needs explicit interruption/byte-transfer evidence before claiming
+efficient resume.
+
+**Scope and intended behavior:** make plain repeat pulls incremental by file,
+and strengthen shared download resume and storage admission for plain and Git.
+A changed large file is transferred in full in this milestone; block-level delta
+and incremental Git history bundles are separate optimizations. Initial imports
+remain full snapshots. Preserve ignored runtime data according to the existing
+policy, owner/execution guards, writer fences, atomic exchange, checkpoints and
+the encrypted recovery/retention behavior introduced by PR #31.
+
+**Execution sequence:**
+
+1. **Freeze the transfer contract.** Record the checkpoint ID, endpoint, source
+   path, inclusion-policy digest, full target manifest/digest, transfer ID and
+   archive identity in the durable operation journal. Validate a supplied plain
+   baseline against the authoritative remote checkpoint under the existing
+   handoff reservation, as Git capture does. Reject stale or unsupported helper
+   protocols before publication; never silently turn a resumed delta into a new
+   full capture. Legacy pending journals keep their existing full-payload path.
+2. **Capture only required payload.** Extend plain capture dispatch to accept
+   the verified baseline. Reuse the existing delta capture engine and preserve
+   the complete target manifest. Payload contains added/changed file content;
+   metadata describes deletions, empty directories and supported mode changes.
+   Detect policy/path/type conflicts before side effects. Unchanged required
+   ignored files stay in the target manifest and must remain present.
+3. **Build a complete candidate safely.** Extend plain reconstruction to copy
+   verified unchanged files from the local checkpoint tree and apply the delta
+   into private staging. Use independent copies, optionally verified reflinks;
+   never hard-link mutable files to the live tree. Preserve supported local
+   exclusions, remove deleted entries and verify the entire candidate against
+   the full target manifest. Recheck the live baseline before atomic exchange.
+   Full hashing and candidate disk usage may still scale with workspace size.
+4. **Make resume identity explicit.** Reuse the exact immutable encrypted
+   archive and partial download for the recorded transfer. Age encryption is
+   randomized: regenerating an archive is not a reliable resume strategy.
+   Verify archive identity/digest, authentication, manifest and payload before
+   candidate construction. Pin pending export/recovery evidence against cleanup
+   until acknowledgment or a safe audited abort. Missing/expired artifacts,
+   changed baselines and corrupt partials must fail safely with recovery guidance.
+   Never reuse partial bytes across different transfers or recipient identities.
+5. **Admit storage before expensive work.** Report changed-file bytes separately
+   from encrypted download size, full candidate size, preserved exclusions and
+   recovery archive requirements. Check VM capture staging and artifact storage,
+   plus destination download/decryption/candidate and recovery storage. Aggregate
+   peak additional allocations per filesystem to avoid double-counting free
+   space when directories share a device. Retain quota and reserve checks from
+   PR #31, recheck at phase boundaries, and handle ENOSPC without publication or
+   checkpoint advancement. Free-space checks do not reserve space from outsiders.
+6. **Integrate and document.** Share download/admission behavior with Git without
+   regressing staged/unstaged state, history or reviewed merges. Keep the existing
+   publication/acknowledgment state machine and inspect/resume/rollback commands.
+   Add receipt fields for payload bytes, actual transferred bytes when measurable,
+   reused file count and transfer identity; avoid secret contents in diagnostics.
+   Update dry-run estimates, CLI help and recovery documentation.
+
+**Required verification and release gates:**
+
+| Scenario | Required evidence |
+| --- | --- |
+| Large mostly unchanged plain workspace, three small edits | Unchanged large file absent from payload; network traffic follows encrypted delta size, including framing overhead; complete destination manifest matches |
+| Add/delete, empty directory, supported mode change, required ignored data | Exact expected files, modes and hashes; exclusions preserved; unsupported type changes refused before publication |
+| No changes and changed large file | No-op creates no new capture/checkpoint; changed large file transfers in full with an honest estimate |
+| SSH loss and process kill during download | Same transfer/archive reused; verified partial progress reused; no premature checkpoint, duplicate publication or unencrypted retained archive |
+| Kill during decrypt, reconstruction, exchange or acknowledgment | Existing resume/recovery semantics preserve originals and advance checkpoints only after verification; lost acknowledgment is idempotent |
+| Wrong baseline/policy/recipient, corrupt archive/partial, expired artifact | Explicit refusal or safe restart of download for the same valid transfer; live files and checkpoint remain protected |
+| Low space/quota on each filesystem and ENOSPC after preflight | Safe refusal/recoverable failure with originals intact; active recovery evidence never pruned to make room |
+| Concurrent source/local writes, active/cancelling/uncertain Codex, overlapping paths | Existing fences and reservations refuse unsafe publication or transfer; no guard bypass |
+| Git repeat pull and merge regression | Working tree, index, HEAD and checkpoint retain existing verified behavior; encrypted delta download resumes correctly |
+| End-to-end and platform acceptance | Instrumented local fixtures first, then disposable paired SSH plain/Git transfers and rendered PWA; native macOS/Linux receipts recorded separately |
+
+Run the full Python regressions (including `test_artifacts` and
+`test_import_workspace`), Node tests and publication/browser regressions after
+integration. Actual network-byte assertions require a real rsync/SSH fixture;
+mocked download calls alone are insufficient. Record artifact/tool versions,
+revision, manifests, transfer IDs and failure receipts. Keep production and
+physical-device release evidence distinct from disposable fixture results.
+
+**Product decisions:** no new preference is needed to start. Recommended scope is
+whole-file incremental download with unchanged safety/retention defaults. Do not
+promise proportional reductions in hashing, full candidate disk space, changed
+large-file bytes or Git history bundles. Any discovered protocol incompatibility
+must be documented with a compatible helper upgrade before rollout.
 
 ### RLY-018 · Transfer and recovery artifacts need retention and encryption
 
-**Status:** Open
+**Status:** Implemented in merged PR [#31](https://github.com/apooravmalik/Relay/pull/31); deployment/platform validation remains
 
-VM exports, push recovery copies, and local retained directories may contain
-`.env`, application data and credentials. Current private permissions are not
-encryption, and artifacts are not automatically expired or quota-limited.
+Retained VM exports and recovery copies now use authenticated age archives,
+bounded retention and quota/free-space admission. Live workspace files remain
+ordinary files, and the inclusion policy still governs runtime data such as
+`.env`. Each endpoint needs age tools and a securely backed-up private identity.
 
-**Remaining work:** protect durable artifacts, add bounded retention and safe
-cleanup, preserve the last necessary recovery point, and test disk-full paths.
-Do not silently exclude project runtime files.
+**Remaining work:** validate the compatible deployment and native-platform
+behavior under RLY-020/RLY-023. Preserve encryption and active recovery points
+while implementing RLY-017; do not silently exclude project runtime files.
 
 ### RLY-019 · File types and cross-filesystem handoffs are limited
 
@@ -293,6 +383,14 @@ network access returns. A live browser test confirmed the heartbeat advanced and
 both browsers replayed the backend output. Physical-phone behavior remains open.
 
 ### RLY-023 · V1.4 release-level session and handoff tests remain incomplete
+
+**30 November incident:** mobile screen switching still interrupts work on the
+normal URL. Read-only investigation found that port 443 points to the old
+`/opt/relay` controller on 4388, whose server explicitly interrupts on stream
+close. The separate V1.4 candidate is on 4389. Codex lifecycle records confirm
+actual interrupted turns. See the [incident report](RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
+for evidence, access limits and deployment/device acceptance steps. Issue #2 is
+already open; posting these findings was blocked by GitHub integration HTTP 403.
 
 **Status:** Open — candidate and partial browser verification only
 
