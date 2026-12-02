@@ -64,17 +64,17 @@ issues: [RLY-010 / #13](https://github.com/apooravmalik/Relay/issues/13) and
 
 ## Existing planning sources
 
-- [`BETA_ROADMAP.md`](../BETA_ROADMAP.md): assisted self-hosted beta sequence
+- [`BETA_ROADMAP.md`](reference/BETA_ROADMAP.md): assisted self-hosted beta sequence
   and exit gates.
-- [`PWA_NEXT_STEPS.md`](../PWA_NEXT_STEPS.md): detailed mobile UX/streaming
+- [`PWA_NEXT_STEPS.md`](reference/PWA_NEXT_STEPS.md): detailed mobile UX/streaming
   checklist.
-- [`RELAY_GIT_HANDOFF_BUILD_PLAN.md`](../RELAY_GIT_HANDOFF_BUILD_PLAN.md):
+- [`RELAY_GIT_HANDOFF_BUILD_PLAN.md`](reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md):
   repeat Git transfer phases.
-- [`RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md`](../RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md):
+- [`RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md`](reference/RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md):
   session implementation/acceptance plan.
-- [`RELAY_V1_4_SESSION_E2E_TEST_PLAN.md`](../RELAY_V1_4_SESSION_E2E_TEST_PLAN.md):
+- [`RELAY_V1_4_SESSION_E2E_TEST_PLAN.md`](reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md):
   detailed test matrix.
-- [`RELAY_OPEN_PROBLEMS.md`](../RELAY_OPEN_PROBLEMS.md): historical detailed
+- [`RELAY_OPEN_PROBLEMS.md`](reference/RELAY_OPEN_PROBLEMS.md): historical detailed
   backlog and original evidence. The shorter docs version is the navigation
   index; the historical file is retained for its investigation detail.
 

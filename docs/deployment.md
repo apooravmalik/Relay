@@ -4,7 +4,7 @@
 and a V1.4 candidate, but release acceptance is not complete. On 30 November
 2026 the normal phone URL was confirmed to target the older controller on
 `127.0.0.1:4388`; a separate candidate uses `4389`. See the
-[incident report](../RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md). A checkout
+[incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md). A checkout
 at current `main` does not mean that the normal URL is running it.
 
 ## System design
@@ -56,7 +56,7 @@ untrusted proxy in front of it.
   space reserve.
 
 Check the current detailed prerequisite set in
-[`RELAY_V1_4_DEPLOYMENT.md`](../RELAY_V1_4_DEPLOYMENT.md).
+[`RELAY_V1_4_DEPLOYMENT.md`](reference/RELAY_V1_4_DEPLOYMENT.md).
 
 ## Environment configuration
 
@@ -128,8 +128,9 @@ different permissions.
    sessions and handoff journals blocked until reconciled.
 
 The live service owns active work. Never restart it from its own active Codex
-conversation. The 30 November incident report records the current mismatch and
-why deployment must use a separate administrative connection.
+conversation. The 30 November [incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
+records the current mismatch and why deployment must use a separate
+administrative connection.
 
 ## State, backup, and recovery
 

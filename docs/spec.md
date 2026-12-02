@@ -205,6 +205,6 @@ must never be committed or transferred as project data.
 - Symlinks, nested repositories, submodules, sparse/shallow and some other Git
   states are unsupported in current import/handoff paths.
 
-Detailed user-facing steps and policy are in [`VM_WORKSPACE_DATA_POLICY.md`](../VM_WORKSPACE_DATA_POLICY.md),
-[`RELAY_WORKSPACE_HANDOFF.md`](../RELAY_WORKSPACE_HANDOFF.md), and the root
-[README history](../README.md) (this specification is the current overview).
+Detailed user-facing steps and policy are in [`VM_WORKSPACE_DATA_POLICY.md`](reference/VM_WORKSPACE_DATA_POLICY.md),
+[`RELAY_WORKSPACE_HANDOFF.md`](reference/RELAY_WORKSPACE_HANDOFF.md), and the
+[root README](../README.md) (this specification is the current overview).

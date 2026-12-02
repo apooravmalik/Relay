@@ -61,7 +61,7 @@ the VM workspace, rather than to a copy on the phone.
 
 ### 3. Relay CLI V0
 
-The executable is [relay](relay). It supports:
+The executable is [relay](../../relay). It supports:
 
 ```bash
 relay doctor [--vm NAME]

@@ -605,7 +605,7 @@ helper now check the same SQLite store for overlapping workspace paths. Managed
 transfer reservations persist across SSH commands, and a completed retry can
 acknowledge the recorded checkpoint without publishing again.
 
-[Local Playwright coverage](pwa/test/session-browser-handoff.mjs) used the
+[Local Playwright coverage](../../pwa/test/session-browser-handoff.mjs) used the
 PWA and a real helper with disposable workspaces and a simulated task. It
 verified simultaneous starts, unrelated siblings, changed directory identity,
 attachment refusal, and recovery when the helper was killed during upload or

@@ -105,6 +105,6 @@ baselines before claiming a beta service level.
 
 ## Source material
 
-The earlier broad cloud-compute concept is retained in [`relay_prd.md`](../relay_prd.md).
-The initial problem statement is [`relay_problem_statement.md`](../relay_problem_statement.md).
+The earlier broad cloud-compute concept is retained in [`relay_prd.md`](reference/relay_prd.md).
+The initial problem statement is [`relay_problem_statement.md`](reference/relay_problem_statement.md).
 This PRD narrows those ideas to the system that actually exists in this repo.

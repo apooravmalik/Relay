@@ -2,7 +2,7 @@
 
 **Last checked:** 2 December 2026. This page is a concise issue index, not a
 claim that every item has reproduced test evidence. The detailed descriptions,
-history, and safety notes remain in [`RELAY_OPEN_PROBLEMS.md`](../RELAY_OPEN_PROBLEMS.md).
+history, and safety notes remain in [`RELAY_OPEN_PROBLEMS.md`](reference/RELAY_OPEN_PROBLEMS.md).
 
 ## Issue tracking rule
 
@@ -36,7 +36,7 @@ Recheck GitHub before changing issue status; this file is a dated snapshot.
 
 | Problem | Status / next evidence | GitHub issue |
 | --- | --- | --- |
-| Mobile screen switch interrupts current task on normal URL | Confirmed incident; candidate not implicated, production fix not deployed. Test physical device after deployment. | [RLY-023](https://github.com/apooravmalik/Relay/issues/2); [incident record](../RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md) |
+| Mobile screen switch interrupts current task on normal URL | Confirmed incident; candidate not implicated, production fix not deployed. Test physical device after deployment. | [RLY-023](https://github.com/apooravmalik/Relay/issues/2); [incident record](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md) |
 | Send/reopen latency and physical phone behavior | Candidate feedback improvements exist; real-device latency and slow request cases remain. | [RLY-022](https://github.com/apooravmalik/Relay/issues/25) |
 | Process cleanup fixture follow-up | Fixture fix was exercised; continue monitoring and keep production cleanup under release acceptance. | [RLY-026](https://github.com/apooravmalik/Relay/issues/27) |
 | Recovery buttons with long messages | Fixed in test candidate; physical-device verification remains. | [RLY-027](https://github.com/apooravmalik/Relay/issues/28) |
@@ -77,6 +77,6 @@ Recheck GitHub before changing issue status; this file is a dated snapshot.
 
 These items are not listed as new open GitHub issues because their implementation
 is merged; remaining acceptance belongs to the linked open issues. The
-[`RELAY_OPEN_PROBLEMS.md`](../RELAY_OPEN_PROBLEMS.md) includes the detailed
+[`RELAY_OPEN_PROBLEMS.md`](reference/RELAY_OPEN_PROBLEMS.md) includes the detailed
 design notes and evidence. Update both documents when an issue closes or a new
 problem is discovered.

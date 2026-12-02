@@ -108,5 +108,5 @@ include portrait/landscape, app switching, screen lock, airplane mode, virtual
 keyboard, long output, large diffs, accessibility labels, two open subscribers,
 and recovery actions. Fixture passes do not count as physical-phone acceptance.
 
-The earlier visual research is in [`SHED_DESIGN_ANALYSIS.md`](../SHED_DESIGN_ANALYSIS.md);
-the detailed PWA checklist is [`PWA_NEXT_STEPS.md`](../PWA_NEXT_STEPS.md).
+The earlier visual research is in [`SHED_DESIGN_ANALYSIS.md`](reference/SHED_DESIGN_ANALYSIS.md);
+the detailed PWA checklist is [`PWA_NEXT_STEPS.md`](reference/PWA_NEXT_STEPS.md).

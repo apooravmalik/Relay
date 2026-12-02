@@ -19,18 +19,18 @@ The 30 November incident investigation found that the normal mobile URL still
 serves the older controller at `127.0.0.1:4388`. That build interrupts active
 Codex work when the stream closes. A separate V1.4 candidate on `4389` is not
 the normal endpoint. The current checkout being on `main` does not establish
-that its code is deployed. See the [incident report](../RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
+that its code is deployed. See the [incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
 and [deployment plan](deployment.md).
 
 ### Evidence recorded in repository
 
 - V1.4 local Node, Python, fixture-process, SQLite and rendered Chromium evidence
-  is recorded in [`CURRENT_PROGRESS_VM.md`](../CURRENT_PROGRESS_VM.md),
-  [`RELAY_V1_4_SESSION_E2E_TEST_PLAN.md`](../RELAY_V1_4_SESSION_E2E_TEST_PLAN.md),
+  is recorded in [`CURRENT_PROGRESS_VM.md`](reference/CURRENT_PROGRESS_VM.md),
+  [`RELAY_V1_4_SESSION_E2E_TEST_PLAN.md`](reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md),
   and the tests under `pwa/test/` and `relay_lib/`.
 - Earlier VM SSH round-trip, import, interrupted transfer, merge, atomic
   publication, writer-fence, and artifact evidence is recorded in
-  [`RELAY_OPEN_PROBLEMS.md`](../RELAY_OPEN_PROBLEMS.md) and its referenced plans.
+  [`RELAY_OPEN_PROBLEMS.md`](reference/RELAY_OPEN_PROBLEMS.md) and its referenced plans.
 - The reports are dated evidence from their listed revisions. They do not prove
   current deployed behavior or physical-phone acceptance.
 

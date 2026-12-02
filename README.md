@@ -17,8 +17,9 @@ hosted multi-user service or a release-accepted product.
 - [Progress and commit history](docs/progress.md)
 
 The original research, test plans, incident records, and detailed transfer
-policies remain in the repository root. The docs above are the maintained
-product overview; the older records are linked from the relevant pages.
+policies are retained in [docs/reference](docs/reference/). The docs above are
+the maintained product overview; historical detail is linked from the relevant
+pages.
 
 ## Current status
 
@@ -31,7 +32,7 @@ paired desktop release acceptance remain incomplete.
 
 The normal mobile URL was found serving the older controller on port 4388,
 whose stream-close behavior interrupts an active turn. A separate V1.4
-candidate on 4389 is not the normal endpoint. See the [incident report](RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
+candidate on 4389 is not the normal endpoint. See the [incident report](docs/reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
 and [open problem RLY-023](docs/open-problems.md#rly-023--v14-deployment-and-session-acceptance).
 Do not treat a checkout update as a deployment.
 
