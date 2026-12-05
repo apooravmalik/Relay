@@ -105,5 +105,5 @@ test('chat localhost links are opened through Relay instead of the phone loopbac
   assert.match(app, /async function openChatPreview/);
   assert.match(app, /messageList\.addEventListener\('click', openChatPreview\)/);
   assert.match(app, /api\(`\/api\/workspaces\/\$\{state\.workspace\.id\}\/preview`/);
-  assert.match(app, /previewWindow\.location\.replace\(preview\.url\)/);
+  assert.match(app, /previewWindow\.location\.replace\(target\.href\)/);
 });

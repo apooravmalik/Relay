@@ -19,7 +19,11 @@ const run = async ({ text, onEvent }) => {
   starts++; currentText = text; output = 'tick1\n'; turnId = `turn-${starts}`; emit = onEvent; complete = deferred();
   onEvent({ type: 'conversation', conversation: { id: 'browser-thread', name: 'Persistent session fixture' } });
   onEvent({ type: 'turn', threadId: 'browser-thread', turnId });
+  onEvent({ type: 'reasoning', text: 'Checking the workspace.', itemId: 'notes-1', summaryIndex: 0 });
+  onEvent({ type: 'reasoning', text: 'Preparing ', itemId: 'notes-2', summaryIndex: 0 });
+  onEvent({ type: 'reasoning', text: 'the changes.', itemId: 'notes-2', summaryIndex: 0 });
   onEvent({ type: 'delta', text: output, itemId: `item-${starts}` });
+  onEvent({ type: 'delta', text: '[Busy port](http://localhost:3000/preview/), [Warli review](http://localhost:3001/preview/?frame=5#stage), and [Saved review](http://localhost:3200/preview/?frame=8#stage)', itemId: `preview-${starts}` });
   return complete.promise;
 };
 const server = createRelayServer({ allowLocalDevelopment: true,
@@ -34,6 +38,9 @@ const server = createRelayServer({ allowLocalDevelopment: true,
   workspaceChanges: async () => [], listWorkspaceFiles: async () => ({ entries: [{ kind: 'file', name: 'README.md', path: 'README.md' }] }),
   workspaceBrowseFile: async () => ({ content: 'fixture file readback' }),
   streamNewTurn: run, streamTurn: run,
+  assertPreviewAvailable: async (port) => { if (port === 3000) throw new Error('This port already has a private publication.'); },
+  openPreview: async (port) => ({ port, url: `https://preview.example.invalid:${port}/` }),
+  stopPreview: async () => {},
   interruptTurn: async () => { interrupts++; complete.resolve({ status: 'interrupted' }); },
 });
 await server.sessions.ready;
@@ -43,11 +50,24 @@ assert.ok(execFileSync('ss', ['-ltnH', `sport = :${port}`], { encoding: 'utf8' }
 assert.equal((await fetch(base + '/api/health')).status, 200);
 let browser;
 const contexts = [], errors = [];
-async function context() { const value = await browser.newContext({ viewport: { width: 390, height: 844 } }); contexts.push(value); value.on('page', (page) => page.on('pageerror', (error) => errors.push(error.message))); return value; }
+async function context() {
+  const value = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  contexts.push(value);
+  value.on('page', (page) => page.on('pageerror', (error) => errors.push(error.message)));
+  await value.route('**/workspace-previews.json', (route) => route.fulfill({ json: { [workspace.id]: { sourcePorts: [3200], port: 3301, path: '/preview/' } } }));
+  await value.route('http://127.0.0.1:3301/**', (route) => route.fulfill({ body: 'Saved review fixture' }));
+  return value;
+}
 async function waitForState(page, label) { await page.locator('#chat-status').filter({ hasText: label }).waitFor({ timeout: 15000 }); }
 try {
   browser = await chromium.launch({ headless: true, ...(process.env.RELAY_E2E_BROWSER_EXECUTABLE ? { executablePath: process.env.RELAY_E2E_BROWSER_EXECUTABLE } : {}), args: ['--no-sandbox'] });
   const first = await context(); let page = await first.newPage();
+  let previewRequests = 0;
+  await first.route('**/api/workspaces/*/preview', async (route) => {
+    if (route.request().method() === 'POST') previewRequests++;
+    await route.continue();
+  });
+  await first.route('https://preview.example.invalid:3001/**', (route) => route.fulfill({ body: 'Warli review fixture' }));
   await page.goto(base); await page.getByRole('button', { name: 'Open workspace' }).click(); await page.locator('#new-chat').click();
   const gate = deferred();
   await page.route('**/api/workspaces/*/sessions', async (route) => {
@@ -57,9 +77,23 @@ try {
   await page.locator('#prompt').fill('browser durability prompt'); await page.getByRole('button', { name: 'Send message' }).click();
   await page.locator('.message.user').filter({ hasText: 'browser durability prompt' }).filter({ hasText: 'Sending…' }).waitFor({ timeout: 2000 });
   assert.equal(starts, 0, 'Message is shown while the start request is still pending');
+  const conflict = page.waitForResponse((response) => response.url().endsWith('/preview') && response.status() === 400);
   gate.resolve();
   await waitForState(page, 'Working on VM');
   await page.locator('#message-list').filter({ hasText: 'tick1' }).waitFor();
+  assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 1);
+  assert.deepEqual(await page.locator('.reasoning-summary p').allTextContents(), ['Checking the workspace.', 'Preparing the changes.']);
+  await page.screenshot({ path: '/tmp/relay-working-notes-mobile.png' });
+  await conflict;
+  assert.equal(await page.locator('#message-list').getByText(/already has a private publication/).count(), 0);
+  await page.getByRole('link', { name: 'Busy port' }).click();
+  await page.locator('#preview-status').filter({ hasText: 'already has a private publication' }).waitFor();
+  await page.locator('#close-preview').click();
+  const opening = first.waitForEvent('page');
+  await page.getByRole('link', { name: 'Warli review' }).click();
+  const popup = await opening;
+  await popup.waitForURL('https://preview.example.invalid:3001/preview/?frame=5#stage');
+  await popup.close();
   await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).click();
   assert.ok((await page.locator('#file-content').innerText()).includes('fixture file readback')); await page.locator('#close-file').click();
   await page.close();
@@ -70,6 +104,7 @@ try {
   await page.route('**/api/workspaces/*/conversations', async (route) => { await listGate.promise; await route.continue().catch(() => {}); });
   await page.goto(base);
   await page.locator('#message-list').filter({ hasText: 'missed output' }).waitFor();
+  assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 1, 'Replay keeps one working indicator');
   listGate.resolve();
   assert.equal((await page.locator('.message.user .message-content').allTextContents()).filter((text) => text === 'browser durability prompt').length, 1);
   assert.equal(((await page.locator('#message-list').innerText()).match(/tick1/g) || []).length, 1);
@@ -87,6 +122,29 @@ try {
   await other.locator('#stop-turn').click(); await waitForState(other, 'Stopped'); await waitForState(page, 'Stopped');
   assert.equal(interrupts, 1);
   await page.reload(); await waitForState(page, 'Stopped');
+  await page.getByText('Preparing the changes.', { exact: true }).waitFor();
+  assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 0, 'Stopped sessions clear the indicator');
+  assert.deepEqual(await page.locator('.reasoning-summary p').allTextContents(), ['Checking the workspace.', 'Preparing the changes.']);
+  const beforeExpiredClick = previewRequests;
+  await page.getByRole('link', { name: 'Warli review' }).click();
+  await page.locator('#preview-status').filter({ hasText: 'This task has ended.' }).waitFor();
+  assert.equal(previewRequests, beforeExpiredClick, 'Ended tasks do not request another publication');
+  await page.screenshot({ path: '/tmp/relay-preview-ended-mobile.png' });
+  await page.locator('#close-preview').click();
+  const openingSaved = first.waitForEvent('page');
+  await page.getByRole('link', { name: 'Saved review' }).click();
+  const savedTab = await openingSaved;
+  await savedTab.waitForURL('http://127.0.0.1:3301/preview/?frame=8#stage');
+  await savedTab.close();
+  await page.locator('#open-preview').click();
+  await page.locator('#preview-link').waitFor();
+  assert.equal(await page.locator('#preview-link').getAttribute('href'), 'http://127.0.0.1:3301/preview/?frame=8#stage');
+  await page.locator('#preview-port').fill('3200');
+  await page.locator('#preview-form button[type=submit]').click();
+  await page.locator('#preview-link[href="http://127.0.0.1:3301/preview/"]').waitFor();
+  assert.equal(await page.locator('#stop-preview').isDisabled(), true);
+  assert.equal(previewRequests, beforeExpiredClick, 'Saved workspace previews never request a new task publication');
+  await page.locator('#close-preview').click();
   assert.equal(((await page.locator('#message-list').innerText()).match(/tick1/g) || []).length, 1);
   await page.unroute('**/api/workspaces/*/sessions');
   const rejectStart = async (route) => {
@@ -106,7 +164,7 @@ try {
   scopes.failStop = false; await page.locator('#recover-terminate').click(); await waitForState(page, 'Stopped');
   assert.deepEqual(errors, []);
   await page.screenshot({ path: '/tmp/relay-v14-browser-session.png', fullPage: true });
-  console.log('PASS: rendered mobile PWA, file view during task, page closure, missed replay, duplicate-free history, two browsers, Stop, reload, and uncertainty recovery.');
+  console.log('PASS: mobile preview conflicts, saved workspace previews, preserved paths, expired links, file view, session replay, Stop, and recovery.');
 } finally {
   complete?.resolve({ status: 'completed' }); scopes.failStop = false;
   await Promise.all([...server.sessions.active.values()].map((entry) => entry.work));

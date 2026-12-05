@@ -95,6 +95,14 @@ endpoint and verify it returns an authorized response when routed through the
 expected identity path. An unauthorized local health request should return 401.
 Confirm the Tailnet URL and owner restriction from a client on the Tailnet.
 
+An operator can register an independently running workspace preview in the
+deployed `pwa/public/workspace-previews.json`. Key the file by workspace ID.
+For example, `{"WORKSPACE_ID":{"port":3001,"sourcePorts":[3000],"path":"/preview/"}}`
+opens a same-host private Tailnet route on port 3001 from that workspace's
+preview dialog and its localhost links to port 3000. Provision and verify the
+route before registering it, and carry the file forward when replacing the
+deployed release. The preview service owns its own lifecycle.
+
 V1.4 requires cgroup delegation. [`deploy/relay-pwa-v14.conf`](../deploy/relay-pwa-v14.conf)
 is an example administrator-installed systemd drop-in. The current service
 uses `NoNewPrivileges=true`, so the service cannot install its own delegation.

@@ -32,6 +32,7 @@ const previewStatus = document.querySelector('#preview-status');
 const previewLink = document.querySelector('#preview-link');
 
 const state = { pendingStart: null, session: null, feed: null, view: 0, sessions: [], previewAttempts: new Set(), attachment: null, busy: false, changes: [], conversation: null, fileDirectories: new Map(), filesLoaded: false, models: [], preview: null, projectRoot: null, projectPath: '', turnStatus: null, voiceSupported: false, workspace: null };
+let workspacePreviewConfig;
 
 function element(name, className, text) {
   const node = document.createElement(name);
@@ -418,43 +419,93 @@ async function openWorkspace(workspace) {
   }
 }
 
+function canPublishPreview() {
+  return ['STARTING', 'RUNNING'].includes(state.session?.state) && state.session.phase !== 'finishing';
+}
+
+function previewUnavailable() {
+  return finishedStates.has(state.session?.state)
+    ? 'This task has ended. Start a new task with a running VM server to open a preview.'
+    : 'Start a task with a running VM server to open a preview.';
+}
+
+async function findWorkspacePreview(port) {
+  const workspaceId = state.workspace?.id;
+  if (!workspaceId) return null;
+  workspacePreviewConfig ??= api('/workspace-previews.json').catch(() => ({}));
+  const saved = (await workspacePreviewConfig)?.[workspaceId];
+  if (!Number.isInteger(saved?.port) || saved.port < 1024 || saved.port > 65535) return null;
+  const sourcePorts = Array.isArray(saved.sourcePorts) ? saved.sourcePorts : [];
+  if (port !== undefined && saved.port !== Number(port) && !sourcePorts.includes(Number(port))) return null;
+  const target = new URL(location.origin);
+  target.port = saved.port;
+  if (typeof saved.path === 'string' && saved.path.startsWith('/')) target.pathname = saved.path;
+  return { port: saved.port, url: target.href, saved: true };
+}
+
+function openPreviewDialog(message) {
+  previewStatus.textContent = message ?? (state.preview ? `Private link ready on port ${state.preview.port}.`
+    : canPublishPreview() ? 'Enter the port used by the development server on this VM.' : previewUnavailable());
+  previewLink.hidden = !state.preview;
+  document.querySelector('#stop-preview').disabled = !state.preview || state.preview.saved;
+  if (!previewDialog.open) previewDialog.showModal();
+}
+
+function publishPreview(port) {
+  return api(`/api/workspaces/${state.workspace.id}/preview`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port, sessionId: state.session.id }),
+  });
+}
+
+function clearPreview() {
+  state.preview = null;
+  previewLink.hidden = true;
+  previewLink.removeAttribute('href');
+  document.querySelector('#stop-preview').disabled = true;
+}
+
 function showPreview(preview) {
   state.preview = preview;
   previewPort.value = String(preview.port);
   previewStatus.textContent = `Private link ready on port ${preview.port}.`;
   previewLink.href = preview.url;
   previewLink.hidden = false;
-  document.querySelector('#stop-preview').disabled = false;
+  document.querySelector('#stop-preview').disabled = Boolean(preview.saved);
 }
 
 async function createPreview(event) {
   event.preventDefault();
+  const view = state.view;
+  const port = previewPort.value;
   const submit = document.querySelector('#preview-form button[type="submit"]');
   submit.disabled = true;
   previewStatus.textContent = 'Checking the VM port…';
   previewLink.hidden = true;
   try {
-    const { preview } = await api(`/api/workspaces/${state.workspace.id}/preview`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port: previewPort.value, sessionId: state.session?.id }),
-    });
-    showPreview(preview);
+    const saved = await findWorkspacePreview(port);
+    if (view !== state.view) return;
+    if (saved) { showPreview(saved); return; }
+    if (!canPublishPreview()) { previewStatus.textContent = previewUnavailable(); return; }
+    const { preview } = await publishPreview(port);
+    if (view !== state.view) return;
+    if (canPublishPreview()) showPreview(preview);
+    else previewStatus.textContent = previewUnavailable();
   } catch (error) {
-    previewStatus.textContent = error.message;
+    if (view === state.view) previewStatus.textContent = error.message;
   } finally {
     submit.disabled = false;
   }
 }
 
 async function stopPreview() {
-  if (!state.preview) return;
+  if (!state.preview || state.preview.saved) return;
   const button = document.querySelector('#stop-preview');
   button.disabled = true;
   previewStatus.textContent = 'Removing private link…';
   try {
     await api(`/api/workspaces/${state.workspace.id}/preview?port=${state.preview.port}`, { method: 'DELETE' });
     previewStatus.textContent = 'Private link removed. Your local development server is still running.';
-    previewLink.hidden = true;
-    state.preview = null;
+    clearPreview();
   } catch (error) {
     previewStatus.textContent = error.message;
     button.disabled = false;
@@ -496,75 +547,91 @@ function appendPreviewLink(preview) {
 }
 
 async function publishDetectedPreviews(text) {
+  const view = state.view;
   for (const port of localPreviewPorts(text)) {
-    if (!state.session || finishedStates.has(state.session.state) || state.session.state === 'UNCERTAIN' || state.previewAttempts.has(port)) continue;
+    if (view !== state.view) return;
+    if (!canPublishPreview() || state.previewAttempts.has(port)) continue;
     state.previewAttempts.add(port);
-    try {
-      const { preview } = await api(`/api/workspaces/${state.workspace.id}/preview`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port, sessionId: state.session?.id }),
-      });
-      // The persisted preview event renders the link once for every subscriber.
-    } catch (error) {
-      appendMessage('system', `Preview for localhost:${port} is unavailable: ${error.message}`);
-    }
+    if (await findWorkspacePreview(port) || view !== state.view || !canPublishPreview()) continue;
+    // A persisted event shows success. Explicit preview actions show any error.
+    await publishPreview(port).catch(() => {});
   }
 }
 
 async function openChatPreview(event) {
   const link = event.target.closest('.message-content a');
-  const [port] = localPreviewPorts(link?.href || '');
-  if (!link || !port || !state.workspace) return;
+  if (!link || !state.workspace) return;
+  const source = new URL(link.href);
+  const port = Number(source.port);
+  if (!['http:', 'https:'].includes(source.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(source.hostname) || port < 1024) return;
   event.preventDefault();
+  previewPort.value = String(port);
+  const view = state.view;
   const previewWindow = window.open('', '_blank');
+  if (previewWindow) previewWindow.opener = null;
   try {
-    const { preview } = await api(`/api/workspaces/${state.workspace.id}/preview`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port, sessionId: state.session?.id }),
-    });
-    showPreview(preview);
-    if (previewWindow) previewWindow.location.replace(preview.url);
-    else previewDialog.showModal();
+    const saved = await findWorkspacePreview(port);
+    if (view !== state.view || (!saved && !canPublishPreview())) {
+      previewWindow?.close();
+      if (view === state.view) openPreviewDialog(previewUnavailable());
+      return;
+    }
+    const preview = saved ?? (await publishPreview(port)).preview;
+    if (view !== state.view || (!saved && !canPublishPreview())) {
+      previewWindow?.close();
+      if (view === state.view) openPreviewDialog(previewUnavailable());
+      return;
+    }
+    const target = new URL(preview.url);
+    if (!saved || source.pathname !== '/') target.pathname = source.pathname;
+    target.search = source.search;
+    target.hash = source.hash;
+    showPreview({ ...preview, url: target.href });
+    if (previewWindow) previewWindow.location.replace(target.href);
+    else openPreviewDialog();
   } catch (error) {
     previewWindow?.close();
-    appendMessage('system', `Preview for localhost:${port} is unavailable: ${error.message}`);
+    if (view === state.view) openPreviewDialog(error.message);
   }
 }
 
-function appendWorkingMessage() {
+function appendWorkingMessage(showIndicator) {
   const message = element('article', 'message assistant');
   message.append(element('span', 'message-author', 'Codex'));
-  const content = element('div', 'message-content');
-  content.dataset.waiting = 'true';
-  content.append(document.createTextNode('Codex is working'));
-  const dots = element('span', 'working-dots');
-  dots.setAttribute('aria-label', 'Generating');
-  dots.append(element('i'), element('i'), element('i'));
-  content.append(dots);
-  const reasoning = document.createElement('details');
-  reasoning.className = 'reasoning-summary';
-  reasoning.hidden = true;
-  reasoning.append(element('summary', '', 'Working notes'), element('p'));
-  message.append(content, reasoning);
+  let indicator;
+  if (showIndicator) {
+    indicator = element('div', 'message-content', 'Codex is working');
+    const dots = element('span', 'working-dots');
+    dots.setAttribute('aria-label', 'Generating');
+    dots.append(element('i'), element('i'), element('i'));
+    indicator.append(dots);
+    message.append(indicator);
+  }
+  const panel = element('details', 'reasoning-summary');
+  panel.open = true;
+  panel.append(element('summary', '', 'Working notes'));
+  message.append(panel);
   messageList.append(message);
   messageList.scrollTop = messageList.scrollHeight;
-  return { content, message, reasoning: reasoning.querySelector('p'), reasoningPanel: reasoning };
+  return { indicator, panel, notes: new Map() };
 }
 
-function appendAssistantDelta(assistant, text) {
+function appendAssistantDelta(content, text) {
   const follow = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 80;
-  if (assistant.content.dataset.waiting) {
-    assistant.content.replaceChildren();
-    delete assistant.content.dataset.waiting;
-  }
-  assistant.content.dataset.markdown = `${assistant.content.dataset.markdown || ''}${text}`;
-  renderMarkdown(assistant.content, assistant.content.dataset.markdown);
+  content.dataset.markdown = `${content.dataset.markdown || ''}${text}`;
+  renderMarkdown(content, content.dataset.markdown);
   if (follow) messageList.scrollTop = messageList.scrollHeight;
 }
 
-function appendReasoningSummary(assistant, text) {
+function appendReasoningSummary(working, event) {
   const follow = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 80;
-  assistant.reasoningPanel.hidden = false;
-  assistant.reasoningPanel.open = true;
-  assistant.reasoning.textContent += text;
+  const key = JSON.stringify([event.itemId, event.summaryIndex]);
+  if (!working.notes.has(key)) {
+    const note = element('p');
+    working.notes.set(key, note);
+    working.panel.append(note);
+  }
+  working.notes.get(key).textContent += event.text;
   if (follow) messageList.scrollTop = messageList.scrollHeight;
 }
 
@@ -667,6 +734,7 @@ async function createConversation() {
 
 function detachSession() {
   state.feed?.abort(); state.feed = null; state.view += 1; state.session = null;
+  clearPreview();
   setBusy(false);
   document.querySelector('#session-recovery').hidden = true;
 }
@@ -721,6 +789,7 @@ async function openSession(selected, optimistic = null) {
   if (session.eventsExpired) { appendMessage('system', 'Detailed session events expired; saved Codex history is shown.'); return; }
   const originallyFinished = finishedStates.has(session.state) || session.state === 'UNCERTAIN';
   const assistants = new Map(), renderedPreviews = new Set();
+  let working;
   const abort = new AbortController(); state.feed = abort;
   void followSession(`/api/workspaces/${workspaceId}/sessions/${session.id}/events`, {
     signal: abort.signal,
@@ -745,14 +814,16 @@ async function openSession(selected, optimistic = null) {
         state.session.turnId = event.turnId;
         for (const node of messageList.querySelectorAll('[data-history-turn]')) if (node.dataset.historyTurn === event.turnId) node.remove();
       }
-      if (event.type === 'delta' || event.type === 'reasoning') {
+      if (event.type === 'reasoning') {
+        working ??= appendWorkingMessage(!originallyFinished);
+        appendReasoningSummary(working, event);
+      }
+      if (event.type === 'delta') {
         const key = event.itemId || 'assistant';
-        if (!assistants.has(key)) assistants.set(key, appendWorkingMessage());
-        const assistant = assistants.get(key);
-        if (event.type === 'delta') {
-          appendAssistantDelta(assistant, event.text);
-          if (!originallyFinished) void publishDetectedPreviews(assistant.content.dataset.markdown || '');
-        } else appendReasoningSummary(assistant, event.text);
+        if (!assistants.has(key)) assistants.set(key, appendMessage('assistant', ''));
+        const content = assistants.get(key);
+        appendAssistantDelta(content, event.text);
+        if (!originallyFinished) void publishDetectedPreviews(content.dataset.markdown);
       }
       if (event.type === 'preview' && !renderedPreviews.has(event.port)) { renderedPreviews.add(event.port); appendPreviewLink(event); }
       if (event.type === 'phase') state.session.phase = event.phase;
@@ -760,7 +831,9 @@ async function openSession(selected, optimistic = null) {
         // Replaying old statuses must not republish a terminal session's previews.
         state.session = { ...state.session, state: event.state, phase: event.phase, reason: event.reason };
         if (finishedStates.has(event.state) || event.state === 'UNCERTAIN') {
-          for (const assistant of assistants.values()) if (assistant.content.dataset.waiting) { assistant.content.textContent = event.state === 'INTERRUPTED' ? 'Stopped.' : ''; delete assistant.content.dataset.waiting; }
+          working?.indicator?.remove();
+          if (!state.preview?.saved) clearPreview();
+          if (previewDialog.open) openPreviewDialog();
           for (const link of messageList.querySelectorAll('.preview-open')) { link.removeAttribute('href'); link.textContent = 'Task preview ended'; }
           void loadWorkspaceData().catch(() => {});
         }
@@ -918,11 +991,14 @@ document.querySelector('#git-status').addEventListener('click', () => {
   if (!state.workspace?.gitAvailable && state.conversation) appendMessage('system', 'Git is not set up. Ask Codex to initialize Git in this workspace, or initialize it from your own machine.');
 });
 document.querySelector('#add-workspace').addEventListener('click', openWorkspaceCreator);
-document.querySelector('#open-preview').addEventListener('click', () => {
-  previewStatus.textContent = state.preview ? `Private link ready on port ${state.preview.port}.` : 'Enter the port used by the development server on this VM.';
-  previewLink.hidden = !state.preview;
-  document.querySelector('#stop-preview').disabled = !state.preview;
-  previewDialog.showModal();
+document.querySelector('#open-preview').addEventListener('click', async () => {
+  const view = state.view;
+  openPreviewDialog(state.preview ? undefined : 'Checking for a private preview…');
+  if (state.preview) return;
+  const saved = await findWorkspacePreview();
+  if (view !== state.view || !previewDialog.open) return;
+  if (saved) showPreview(saved);
+  else openPreviewDialog();
 });
 document.querySelector('#close-preview').addEventListener('click', () => previewDialog.close());
 document.querySelector('#preview-form').addEventListener('submit', createPreview);
