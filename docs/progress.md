@@ -1,10 +1,8 @@
 # Project progress
 
-**Reviewed:** 2 December 2026
-
-**Repository:** `main` / `origin/main`, `76d54f7` (`Merge pull request #31...`)
-**Release status:** implementation-rich private prototype; release acceptance
-is incomplete.
+**Reviewed 6 December 2026.** `main` and `origin/main` are at `dc881eb`.
+The private single-owner deployment has a verified real-project handoff.
+The managed beta is in research and release qualification.
 
 ## Current state
 
@@ -15,12 +13,22 @@ publication, Linux VM writer fencing, and encrypted/bounded recovery artifacts.
 The commit history below is the source of truth for how those capabilities
 arrived.
 
-The 30 November incident investigation found that the normal mobile URL still
-serves the older controller at `127.0.0.1:4388`. That build interrupts active
-Codex work when the stream closes. A separate V1.4 candidate on `4389` is not
-the normal endpoint. The current checkout being on `main` does not establish
-that its code is deployed. See the [incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
-and [deployment plan](deployment.md).
+The 30 November disconnect incident concerned the older controller. On
+6 December, the normal route was verified on `4388` with the persistent
+controller and delegated cgroups. The running service uses a release directory
+named for `a9f30ab`. Its backend matches both checked revisions, its served
+JavaScript matches `dc881eb`, and its preview map is deployment-specific.
+[Incident record](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md) · [Deployment](deployment.md)
+
+On 5 December, two Reel Generation turns completed in the same Codex thread
+with 849 and 153 retained events. The maintainer observed phone reconnect.
+The first plain-workspace import verified all 242 files and the VM and desktop
+copies of the 42-second MP4 matched by hash. The later 44-second VM composition
+changed eight source/configuration files after import and the 42-second MP4
+remained in place. The successful import followed a manual increase in the VM
+helper's file-descriptor limit. The fence inspects excluded dependencies, so
+preview needs to report that cost before capture.
+[First-import follow-up](https://github.com/apooravmalik/Relay/issues/6)
 
 ### Evidence recorded in repository
 
@@ -36,17 +44,22 @@ and [deployment plan](deployment.md).
 
 ### Remaining release gates
 
-1. Install and verify delegated cgroup v2 in a dedicated candidate service;
-   exercise real Codex cleanup, crash, cancellation and uncertainty recovery.
-2. Deploy a matching controller/frontend/helper to the normal private URL and
-   verify its actual runtime and owner authorization.
-3. Complete physical-phone app-switch, lock, airplane-mode, reconnect/replay,
-   no-duplicate, Stop and recovery checks.
-4. Complete paired desktop repeat plain/Git handoffs and reviewed merge/recovery
-   with the matching helper; test interrupted operations and incompatible
-   versions.
-5. Validate backup/restore, disk pressure, database consistency and supported
-   native platforms on disposable systems.
+1. Qualify an isolated runtime with a fresh guest, private access, separate
+   credentials and measured capacity before offering external access.
+2. Package the matched CLI, controller, PWA and helper and verify clean install,
+   compatibility, data restore and rollback.
+3. Repeat physical phone reconnect, replay, Stop, crash recovery and private
+   preview tests on the exact release and candidate runtime.
+4. Verify paired plain/Git repeat handoffs and reviewed merge, interrupted
+   transfer recovery and refusal of incompatible helpers.
+5. Test cross-guest and host access denial, resource limits, revocation and
+   teardown on disposable systems. Verify databases with their native tools.
+
+The controller fresh-state and reproducible source-archive checks passed in
+local fixtures. The host audit confirmed KVM device/API availability. Guest
+boot, workload sizing and external isolation still need experiments.
+[Host audit](research/managed-beta/HOST_CAPABILITY_REPORT.md) ·
+[Experiment results](research/managed-beta/EXPERIMENT_RESULTS.md)
 
 The open issue map is in [`open-problems.md`](open-problems.md). No percentage
 complete is reported because no weighted project scope or release target exists.
@@ -78,7 +91,9 @@ does not imply that each merge introduced a second independent implementation.
 | [`793a30f`](https://github.com/apooravmalik/Relay/commit/793a30f) | 27 Nov 2026 | Added VM writer fencing through handoff acknowledgment using file leases and namespace monitoring. |
 | [`2102026`](https://github.com/apooravmalik/Relay/commit/2102026) | 27 Nov 2026 | Merge commit for PR #30, integrating writer-quiescence protection. |
 | [`8337907`](https://github.com/apooravmalik/Relay/commit/8337907) | 28 Nov 2026 | Added authenticated age-encrypted, quota-bounded retained transfer/recovery artifacts. |
-| [`76d54f7`](https://github.com/apooravmalik/Relay/commit/76d54f7) | 30 Nov 2026 | Merge commit for PR #31; current `main` head integrates protected transfer artifacts. |
+| [`76d54f7`](https://github.com/apooravmalik/Relay/commit/76d54f7) | 30 Nov 2026 | Merge commit for PR #31 integrates protected transfer artifacts. |
+| [`9556621`](https://github.com/apooravmalik/Relay/commit/9556621) and [`a9f30ab`](https://github.com/apooravmalik/Relay/commit/a9f30ab) | 2 Dec 2026 | Current product and operations docs organized, with historical material moved into reference. |
+| [`dc881eb`](https://github.com/apooravmalik/Relay/commit/dc881eb) | 5 Dec 2026 | Fixed per-workspace preview links and duplicate working indicators. |
 
 ## Working-tree notes
 

@@ -1,15 +1,15 @@
 # Relay product requirements
 
-**Document status:** Current product framing, grounded in the implementation on
-`main` as of 2 December 2026. The roadmap is aspirational where marked.
+**Updated 6 December 2026.** Current implementation is single-owner. The next
+product milestone is a research-gated managed pilot for two external developers.
 
 ## Product summary
 
 Relay lets one developer continue work on a VM workspace from a phone and move
 that workspace between the VM and a desktop. The VM runs the project and Codex;
 the phone PWA is a private controller and review surface; a desktop CLI moves
-workspace state over SSH. Relay coordinates transfer and recovery. It does not
-provide a hosted compute control plane or provision cloud machines.
+workspace state over SSH. Relay coordinates transfer and recovery. Today the
+operator supplies the VM and configures Relay and Codex manually.
 
 ## User and problem
 
@@ -53,23 +53,53 @@ The current prototype includes:
 
 See [the implementation specification](spec.md) for boundaries and detail.
 
-## Non-goals for this milestone
+## Next milestone — assisted managed beta
 
-- Shared hosted service, multi-user tenancy, billing, or tenant isolation.
-- Automatic cloud VM provisioning or environment reconstruction.
+The maintainer and two external developers are the target cohort. Each tester
+would get an independently provisioned Linux guest, a single-owner Relay
+controller, private network and SSH access, their own Codex account, and separate
+workspace, session, transfer and recovery state. The first tester starts only
+after the isolation and release gates pass. The second starts after workload
+measurements support the additional capacity.
+
+The research will compare isolated guests on the existing Droplet against
+separate VMs, tester-provided VMs, and hosted or hybrid options. Reserve host and
+recovery headroom before testing the proposed 50/25/25 allocation. Use weighted
+CPU with hard ceilings where needed and bounded memory, disk, processes, and
+transfer staging. Keep a bring-your-own-VM fallback if the shared host cannot
+meet the isolation, capacity, or cost requirements.
+
+The target journey is to accept a private invitation, open the assigned Relay
+URL, connect a personal Codex account, work from a phone, and pair a desktop
+for the verified handoff. P0 covers isolation and capacity, provisioning,
+private enrollment and desktop pairing, per-owner Codex authentication, and
+release and recovery. Mobile UI work can continue independently at P1. The
+[managed-beta roadmap](future.md) records the decision and release gates.
+
+## Later product scope
+
+- Central SaaS control plane, shared multi-user tenancy, billing, and
+  provider-independent orchestration.
+- General environment reconstruction and automatic cloud lifecycle management.
 - A browser IDE, general shell/terminal, or replacement for SSH/Termius.
 - Automatic phone-triggered desktop sync or a desktop background agent.
 - Collaborative editing, CRDTs, multi-agent orchestration, or a source editor.
 - Automatic database backup/restore or transfer of external volumes.
-- `npx relay` distribution; the checked-in CLI is not a published package.
+
+A versioned desktop launcher or release archive is part of the pilot. An NPX
+launcher is a distribution option under evaluation. The current `relay`
+executable runs from a checkout and the Node package is private.
 
 ## Trust and product constraints
 
-Codex tasks run as the VM service user with broad filesystem access and no
-interactive command approval. The Tailnet owner is trusted with that VM access.
-Tailscale Serve is the expected private entry point. This boundary is suitable
-only for the owner's private deployment; same-user SSH code and privileged VM
-users are outside the managed transfer guards.
+Codex tasks run with the VM service user's broad filesystem privileges and no
+interactive command approval. The Tailnet owner is trusted with that access.
+Tailscale Serve is the private entry point. The managed pilot requires a tested
+guest and network boundary around each tester. Guest code must be isolated from
+other instances, the maintainer's data, and host administrative resources.
+Same-user SSH and privileged VM users operate outside Relay's transfer guards.
+Disclose infrastructure administrators' potential access to guest data and
+credentials to testers.
 
 Workspace transfers intentionally include runtime files such as `.env` and
 Git-ignored project data unless `.relayignore` excludes them. Dependencies,
@@ -92,8 +122,12 @@ Release acceptance requires all of the following on the deployed candidate:
 5. Recovery storage, retention, database backup/restore, disk limits, and
    supported-platform boundaries are validated on disposable systems.
 
-These gates are not all met. See [current progress](progress.md) and
-[open problems](open-problems.md).
+The maintainer deployment has a real reconnect and plain import result. For
+external onboarding, additionally verify fresh state and separate credentials
+in two disposable instances, private access and revocation, host protection
+under bounded resource pressure, a reproducible release, and share-safe
+diagnostics. See [current progress](progress.md) and the
+[managed-beta release gates](research/managed-beta/BETA_RELEASE_GATES.md).
 
 ## Success measures
 

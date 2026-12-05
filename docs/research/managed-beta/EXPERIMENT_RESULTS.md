@@ -1,0 +1,18 @@
+# Managed beta results ledger
+
+Updated 6 December 2026. The host observations and local tests are separate
+from candidate-guest and external-tester acceptance.
+
+| Check | Environment and reproduction | Expected and observed | Status and next action |
+| --- | --- | --- | --- |
+| Nested KVM prerequisite | Existing Ubuntu 24.04.5 Droplet. Read CPU capabilities and device attributes, then queried `KVM_GET_API_VERSION` on `/dev/kvm`. | KVM device and CPU flag present. Query returned 12. File descriptor closed with no VM created. | PASS for KVM API. Guest boot UNVERIFIED. [Host details](HOST_CAPABILITY_REPORT.md) |
+| Controller and preview fixtures | Fedora, Node 22.23.4, Relay `dc881eb`. `node --test pwa/test/previews.test.mjs pwa/test/server.test.mjs pwa/test/session-http.test.mjs pwa/test/session-restart.test.mjs pwa/test/session-store.test.mjs` | Expected private routing, owner denial, replay, Stop and durable state protection. 28 tests passed. Fixtures use local processes and temporary data. | PASS for local fixtures. Repeat on selected runtime and phone. |
+| Transfer and fence fixtures | Fedora, Python 3.14.8, Relay `dc881eb`. `python3 -m unittest relay_lib.test_manifest relay_lib.test_relayignore relay_lib.test_transfer_plan relay_lib.test_publication relay_lib.test_writer_fence` | Expected manifest/policy checks, intact recovery and safe refusal for concurrent writers. 17 tests passed. Tests used temporary workspace data. | PASS for local fixtures. Repeat against matching guest helper and native platforms. |
+| Fresh controller and archive baseline | Prior local audit at `dc881eb`. Started the controller in a fresh temporary state directory with synthetic owner identity. Produced the same `git archive` twice. | Schema v3 initialized with an empty registry, first workspace registered, different or missing owner returned 401, and source archives were byte-identical. Temporary controller state was removed. | PASS for initialization and archive. A versioned installer and clean guest run are pending. |
+| Codex device-code capability | Prior read-only VM check on Codex 0.162.1. Inspected CLI help and generated protocol schema in a temporary directory. | Expected CLI flag and App Server device-code type. Both observed. Temporary schema removed. | PASS for capability. A real login and PWA integration remain NOT RUN. |
+| Reel Generation handoff | Maintainer VM and Fedora desktop, 5 December. Reviewed live SQLite, completed import and both endpoint manifests. | Two completed Codex turns, maintainer-observed phone reconnect, 242 verified files in acknowledged first plain import. Initial writer verification required increasing the helper's file limit. | PASS for the completed owner workflow. Descriptor preflight and managed-pilot acceptance remain open. |
+| Descriptor pressure | Fedora, Python 3.14.8, Relay `dc881eb`. Used a temporary directory with one exported file and 100 dependency files. Lowered only the fixture process's `RLIMIT_NOFILE` to 64 and ran `WriterFence`. | Expected safe refusal. Observed `writer_unverified`. Original files remained intact. Restored the limit and removed the fixture. | PASS for reproduction. Improve preflight and diagnosis without weakening the fence. [RLY-003](https://github.com/apooravmalik/Relay/issues/6) |
+| Guest boot, isolation and full beta stack | Selected disposable runtime and two test instances. | Expected independent state, private access, isolation, clean teardown and complete Relay journey. Candidate runtime installation and guest tests are pending approval. | NOT RUN. Review exact commands, resource impact and cleanup before installing a candidate. |
+
+No workload benchmarks or 8 GiB capacity results are recorded. See
+[resource plan](RESOURCE_BENCHMARKS.md).

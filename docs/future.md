@@ -5,30 +5,43 @@ the repository. It distinguishes unfinished acceptance of implemented work
 from new product capabilities. Each active item should have a GitHub issue; see
 [open problems](open-problems.md) for the current map.
 
-## Immediate: finish the current private product
+## P0 — Research and qualify the managed beta
 
-1. **Deploy the persistent-session controller to the normal phone URL.** The
-   live route still points to the older disconnect-cancels-turn controller.
-   Install/verify cgroup delegation, matching desktop helper, shared guards,
-   rollback, and the real normal URL. Finish physical-phone disconnect/replay,
-   explicit Stop, and recovery acceptance. Tracked by [RLY-023 / #2](https://github.com/apooravmalik/Relay/issues/2).
-2. **Validate real handoff recovery on supported systems.** Exercise plain/Git
-   round trips, merge conflict review, crashes at publication boundaries,
-   candidate helper compatibility, native macOS/Linux, and physical phone.
-   Tracked by [RLY-020 / #23](https://github.com/apooravmalik/Relay/issues/23),
-   [RLY-024 / #26](https://github.com/apooravmalik/Relay/issues/26), and related
-   handoff issues.
-3. **Make repeat pulls incremental and resumable.** Transfer changed files
-   without giving up complete manifest verification, encrypted recovery,
-   writer fences, and atomic publication. Tracked by [RLY-017 / #20](https://github.com/apooravmalik/Relay/issues/20).
-4. **Validate storage and database recovery.** Test quotas, disk exhaustion,
-   artifact expiry, key backup/restore, and application-consistent DB snapshots.
-   Tracked by [RLY-021 / #24](https://github.com/apooravmalik/Relay/issues/24).
-5. **Close small-screen reliability items.** Verify send/reopen feedback and
-   recovery controls on physical phones; continue observing the process cleanup
-   fixture. See [RLY-022 / #25](https://github.com/apooravmalik/Relay/issues/25),
-   [RLY-026 / #27](https://github.com/apooravmalik/Relay/issues/27), and
-   [RLY-027 / #28](https://github.com/apooravmalik/Relay/issues/28).
+The goal is to onboard two external developers with independent single-owner
+Relay instances and their own Codex accounts. Evaluate isolated guests on the
+existing Droplet first. Separate VMs, tester-provided VMs and hosted sandboxes
+are comparison options. Each architecture must pass the same Relay,
+isolation, recovery and cost gates.
+
+| Stage | Required evidence |
+| --- | --- |
+| Host and runtime | Record the live version, sanitized resource baseline and KVM capability. Shortlist runtimes that can run the full Ubuntu, systemd, delegated-cgroup, Codex and SSH stack. |
+| Disposable proof | Start with one synthetic guest. Measure boot, idle and workload costs, then exercise the actual phone, Codex and handoff flow. Qualify independent filesystems, private networking and teardown before increasing concurrency. |
+| Isolation and capacity | Verify cross-guest and host access denials, separate identities and state, and bounded resource use. Reserve host and recovery headroom before modeling 50/25/25. |
+| Provisioning and onboarding | Define a small operator provisioner, private guest enrollment, trusted desktop pairing and owner-only Connect Codex. Use assisted CLI device login as a fallback. |
+| Release and pilot | Package the matched build, verify clean install, backup and rollback, exercise share-safe diagnostics, and onboard one tester before expanding to two. |
+
+The existing 4 GiB host is a measured baseline. The 8 GiB host and concurrent
+tester capacity are estimates until tested. The live service remains the
+maintainer's single-owner environment. Runtime installation, networking
+changes, host resizing, or moving the maintainer's state require a separate
+review of commands, resource impact and rollback.
+
+See the [recommendation](research/managed-beta/RECOMMENDATION.md),
+[experiment plan](research/managed-beta/EXPERIMENT_PLAN.md),
+[release gates](research/managed-beta/BETA_RELEASE_GATES.md), and
+[issue map](open-problems.md).
+
+## P1 — Continue independent reliability and UI work
+
+- Exercise send/reopen latency, recovery controls and preview readiness on
+  physical phones. Continue monitoring the process cleanup fixture.
+  [RLY-022](https://github.com/apooravmalik/Relay/issues/25) · [RLY-026](https://github.com/apooravmalik/Relay/issues/27) · [RLY-027](https://github.com/apooravmalik/Relay/issues/28)
+- Make repeat pulls incremental and resumable with the existing manifest,
+  writer fence, publication and recovery guarantees. [RLY-017](https://github.com/apooravmalik/Relay/issues/20)
+- Expand database, storage recovery and native desktop coverage. Preserve
+  application-consistent database backup/restore as its own acceptance test.
+  [RLY-021](https://github.com/apooravmalik/Relay/issues/24)
 
 ## Next product capabilities
 
@@ -53,19 +66,21 @@ from new product capabilities. Each active item should have a GitHub issue; see
   path instead of asking users to run a local Bash checkout. See
   [RLY-013 / #16](https://github.com/apooravmalik/Relay/issues/16).
 
-## Separate, gated architecture
+## P2 — Central platform
 
-Multi-user onboarding and shared compute need tenant identity, authorization,
-revocation, isolated execution, per-tenant credentials/storage, quotas, audit,
-and adversarial isolation tests. Firecracker experiments are lab work and are
-not a safe shortcut to a shared service. Keep both behind their dedicated
-issues: [RLY-010 / #13](https://github.com/apooravmalik/Relay/issues/13) and
-[RLY-011 / #14](https://github.com/apooravmalik/Relay/issues/14).
+Centralized multi-user accounts, a cross-tenant workspace API, billing, and
+provider-independent orchestration remain later product work. The pilot uses
+instance-specific owners and credentials. The isolation research is P0, while
+the centralized authorization design remains P2.
+[Isolation research](https://github.com/apooravmalik/Relay/issues/13) ·
+[Centralized onboarding](https://github.com/apooravmalik/Relay/issues/14)
 
 ## Existing planning sources
 
-- [`BETA_ROADMAP.md`](reference/BETA_ROADMAP.md): assisted self-hosted beta sequence
-  and exit gates.
+- The [managed-beta research plan](research/managed-beta/RECOMMENDATION.md)
+  records the current direction and qualification work.
+- [`BETA_ROADMAP.md`](reference/BETA_ROADMAP.md) preserves the earlier assisted
+  bring-your-own-VM plan and its fallback gates.
 - [`PWA_NEXT_STEPS.md`](reference/PWA_NEXT_STEPS.md): detailed mobile UX/streaming
   checklist.
 - [`RELAY_GIT_HANDOFF_BUILD_PLAN.md`](reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md):

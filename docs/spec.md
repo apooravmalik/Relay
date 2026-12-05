@@ -1,7 +1,8 @@
 # Relay backend and frontend specification
 
-**Implementation reference:** `main` at `76d54f7`. This page documents the
-checked-in system, not every aspirational feature.
+**Implementation reference:** `main` at `dc881eb`. The deployed controller
+and the proposed managed-beta architecture are tracked separately.
+[Deployment](deployment.md) · [Product roadmap](future.md)
 
 ## Components
 
@@ -56,8 +57,9 @@ budgets are 64 MiB per session and 1 GiB total.
 The intended production process driver uses delegated Linux cgroup v2, without
 a process-group fallback. It must persist its startup fence and prove owned
 process cleanup before a terminal state releases the workspace guard. If that
-proof is missing, the state remains `UNCERTAIN`. The current normal deployment
-does not have the required delegation; see [deployment](deployment.md).
+proof is missing, the state remains `UNCERTAIN`. The normal deployment was
+verified with delegation on 6 December. Candidate runtimes must verify the
+same process ownership and cleanup independently. [Deployment](deployment.md)
 
 ### Workspace and preview services
 
@@ -67,7 +69,9 @@ and uploads. `.relayignore` `protect` rules hide contents from scoped views and
 AI requests; `exclude` rules omit data from transfer, with exclude taking
 precedence. Preview helpers validate a loopback listener and HTTP response and
 publish privately through Tailscale; session-owned preview routes are cleaned
-up before task completion.
+up before task completion. An operator can configure separately managed
+workspace preview routes. Those routes use the preview application's own
+lifecycle and Tailnet policy. [Preview setup](deployment.md#service-and-private-access)
 
 ### Desktop transfer CLI and VM helper
 

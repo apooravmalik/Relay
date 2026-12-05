@@ -1,5 +1,9 @@
 # Relay: UI exploration and developer beta roadmap
 
+**6 December 2026 update.** This is the earlier bring-your-own-VM plan.
+The [current roadmap](../future.md) prioritizes research for two managed,
+isolated instances, with this approach available as the fallback.
+
 Updated 7 November 2026. This is a proposed sequence, not a statement that
 the listed work is complete. The existing detailed checklists remain in
 [PWA_NEXT_STEPS.md](PWA_NEXT_STEPS.md) and

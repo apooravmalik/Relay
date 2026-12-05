@@ -1,11 +1,13 @@
 # Deployment and system design
 
-**Current deployment statement:** the repository contains a deployment recipe
-and a V1.4 candidate, but release acceptance is not complete. On 30 November
-2026 the normal phone URL was confirmed to target the older controller on
-`127.0.0.1:4388`; a separate candidate uses `4389`. See the
-[incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md). A checkout
-at current `main` does not mean that the normal URL is running it.
+**Deployment verified 6 December 2026.** The normal private route reaches the
+persistent-session controller on loopback port `4388`. The active service has
+`Delegate=yes` and uses a release directory named for `a9f30ab`. The running
+backend and `dc881eb` have the same backend blob, the served JavaScript matches
+`dc881eb`, and the deployed preview map is instance-specific. The main checkout
+and served files have separate provenance. The 30 November disconnect incident
+describes the older deployment. See [progress](progress.md) and the
+[incident record](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md).
 
 ## System design
 
@@ -135,10 +137,24 @@ different permissions.
    uncertain, restore the matching application/state pair and keep pending
    sessions and handoff journals blocked until reconciled.
 
-The live service owns active work. Never restart it from its own active Codex
-conversation. The 30 November [incident report](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
-records the current mismatch and why deployment must use a separate
-administrative connection.
+Use a separate administrative connection for service upgrades. The
+[30 November incident](reference/RELAY_MOBILE_DISCONNECT_INCIDENT_2026_11_30.md)
+records how the older deployment interrupted active work.
+
+## Managed-beta instance design
+
+The proposed pilot installs a separate controller and helper pair inside each
+qualified guest, with a fresh state directory, registry, workspace roots,
+private network identity, SSH keys, Codex login and recovery identity. The
+host-level provisioner owns VM lifecycle and resource admission. The guest
+has no dependency on the maintainer's controller, state or credentials.
+
+The installed controller assumes Codex is already signed in. A tester can
+use the official CLI device flow. An owner-scoped PWA sign-in is planned.
+The private preview, SSH and PWA boundaries each require verification, and
+the current service account's Docker permissions are specific to the
+maintainer install. [Provisioner design](research/managed-beta/PROVISIONER_DESIGN.md) ·
+[Security model](research/managed-beta/SECURITY_THREAT_MODEL.md)
 
 ## State, backup, and recovery
 

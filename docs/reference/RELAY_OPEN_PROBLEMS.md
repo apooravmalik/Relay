@@ -1,6 +1,7 @@
 # Relay — Open Problems and Validation Backlog
 
-**Last reviewed:** 27 November 2026 (older entries retain their historical status except where updated below)
+**Last reviewed 6 December 2026 for managed-beta scope.** Older entries retain
+their dated evidence. [Current index](../open-problems.md)
 
 This is the working list of problems found while testing the Mac → VM → phone
 workflow. A problem is closed only after it has reproducible test evidence; a
@@ -67,6 +68,13 @@ workspace.
 **Remaining work:** strengthen writer coordination, space/resource limits,
 export retention, filesystem-race handling and platform coverage. Keep the
 requirement that the destination path is absent, including an empty directory.
+
+**6 December managed-beta scope.** The Reel first import passed preview and
+then hit a writer descriptor limit. Excluded dependencies still contribute to
+fencing cost. Add descriptor and staging/disk preflight, specific error codes
+and share-safe diagnosis, and validate the destination/help path. Preserve
+verified hashes, writer fences and the absent-destination rule.
+[Issue #6](https://github.com/apooravmalik/Relay/issues/6)
 
 ### RLY-004 · Push conflict semantics need a formal preflight
 
@@ -137,6 +145,12 @@ and trust boundaries unclear.
 portable binary, explicit `bin` command, versioned release artifact,
 configuration/bootstrap flow, and a separate secure VM enrollment step. Keep
 the transfer protocol independent of npm so non-Node users are not excluded.
+
+**6 December managed-beta scope.** Compare an archive, shell installer, NPX
+launcher and native packaging. Verify clean Fedora pairing, trusted SSH host
+keys, local SSH and age identity generation, scoped public-key enrollment,
+doctor, tool and helper compatibility, and upgrade/rollback.
+[Issue #16](https://github.com/apooravmalik/Relay/issues/16)
 
 ### RLY-015 · Multi-file publication is not atomic across the whole workspace
 
@@ -310,6 +324,13 @@ crash coverage, an independent disposable-VM test or native macOS correctness.
 **Remaining work:** test every transaction boundary, concurrent writers, disk
 exhaustion and native macOS/Linux behavior on separate disposable systems.
 
+**6 December managed-beta scope.** Exercise per-guest resource pressure and
+recovery with the selected runtime, bounded synthetic CPU/memory/process
+pressure, descriptor limits, disk quotas, staging and retention. Verify
+originals, checkpoint and encrypted artifacts stay recoverable through
+interruption or lost acknowledgment.
+[Issue #23](https://github.com/apooravmalik/Relay/issues/23)
+
 ### RLY-021 · Live database consistency is not guaranteed by file hashes
 
 **Status:** Open
@@ -392,7 +413,8 @@ actual interrupted turns. See the [incident report](RELAY_MOBILE_DISCONNECT_INCI
 for evidence, access limits and deployment/device acceptance steps. Issue #2 is
 already open; posting these findings was blocked by GitHub integration HTTP 403.
 
-**Status:** Open — candidate and partial browser verification only
+**Status:** Open. Candidate verification and a live owner reconnect/import
+exist. Independent release and isolated-runtime acceptance remain.
 
 The candidate passed a two-minute browser closure without an event subscriber,
 browser-simulated offline/reconnect, Stop during writes, guarded initial plain
@@ -423,6 +445,12 @@ Record the candidate revision, versions, device, session identities, event
 evidence, and receipts without exposing private output. See
 [the V1.4 E2E plan](RELAY_V1_4_SESSION_E2E_TEST_PLAN.md).
 
+**6 December managed-beta scope.** The regular route now serves the
+persistent controller with delegated cgroups. Re-run phone, Codex, preview,
+shared helper guards, plain/Git repeat transfer, recovery and rollback cases
+on the exact matched release and chosen isolation runtime.
+[Issue #2](https://github.com/apooravmalik/Relay/issues/2)
+
 ### RLY-024 · Candidate workspace registry is shared with the live PWA
 
 **Status:** Candidate registry and configured helper verified for guarded initial plain and Git imports; broader coverage remains
@@ -444,6 +472,12 @@ configuration; against the real candidate it refused plain and Git imports while
 Codex tasks were writing and imported after verified Stop. Repeat transfers under
 the candidate guard remain unverified. Old helpers and arbitrary same-user SSH
 remain outside this supported boundary.
+
+**6 December managed-beta scope.** Initialize independent disposable guest
+state, registries, roots, helpers and recovery identities. Verify repeat
+plain/Git transfers, conflict/review, interruption and acknowledged checkpoint
+recovery with each guest's matching helper. Confirm guest state stays isolated.
+[Issue #26](https://github.com/apooravmalik/Relay/issues/26)
 
 ### RLY-005 · Preview URLs depend on a fragile development-server contract
 
@@ -534,29 +568,49 @@ secure cleanup and optional secret-reference workflows, and avoid logging
 secret values. Do not use `.gitignore` as the transfer policy. See
 [workspace data policy](VM_WORKSPACE_DATA_POLICY.md).
 
-## P2 — Operating the service beyond one user
+## P0 — Managed beta qualification
 
 ### RLY-010 · Shared compute and Firecracker isolation are not product-ready
 
-**Status:** P2 lab only
+**Status:** P0 research and disposable qualification. External access depends
+on successful capacity, isolation and lifecycle tests.
 
-Firecracker is appropriate for isolated tenant runners, but it is not a
-replacement for the trusted persistent personal workspace VM. Per-user CPU,
-memory, disk, network, lifecycle, image, and credential boundaries must be
-enforced before any tenant receives a runner.
+Firecracker was the original runner candidate. Compare it with Incus VM,
+QEMU/KVM, Microsandbox, Kata, gVisor, unprivileged containers and independent
+VM alternatives. Per-user CPU, memory, disk, network, lifecycle, image and
+credential boundaries must be established before an external tester receives
+an instance.
 
 **Failure path:** a tenant VM exhausts host CPU/memory/disk, reaches another
 tenant or host control socket, or keeps an abandoned runner alive and consuming
 cost.
 
-**Required fix:** finish the Firecracker checkpoints with cgroups, jailer
-identities, network namespaces, quotas, teardown, host/guest isolation tests,
-and a scheduler. Do not onboard users or transfer real workspaces/credentials
-until those tests pass.
+**Required evidence:** qualify guest boot, full Relay compatibility, network
+and credential boundaries, resource ceilings, and clean teardown on disposable
+instances. Compare actual headroom and control-plane cost with independent VMs
+or BYOVM. [Issue #13](https://github.com/apooravmalik/Relay/issues/13) ·
+[Runtime comparison](../research/managed-beta/RUNTIME_COMPARISON.md)
+
+### RLY-028 · Automate isolated environment provisioning
+
+Use an operator-only installer after runtime qualification. Validate fresh
+state, service and helper installation, private enrollment, resource limits,
+health, lifecycle, measured setup time, rollback and complete cleanup.
+[Issue #33](https://github.com/apooravmalik/Relay/issues/33)
+
+### RLY-029 · Owner-scoped Connect Codex
+
+Use official per-owner device authorization and guest-local Codex credential
+storage. Cover login status, expiry, retry, restart, cancellation, logout,
+revocation and independent tenant safety. Retain assisted CLI sign-in.
+[Issue #34](https://github.com/apooravmalik/Relay/issues/34)
+
+## P2 — Central multi-user platform
 
 ### RLY-011 · Current PWA access model is single-owner, not beta onboarding
 
-**Status:** Planned
+**Status:** P2 for centralized accounts. Pilot onboarding uses separate
+single-owner instances and scoped credentials.
 
 The deployed PWA is private to the owner's Tailnet. It does not yet have a
 multi-user identity, workspace authorization, quota, billing, audit, or
@@ -565,9 +619,11 @@ revocation model.
 **Failure path:** exposing the current PWA to other users could give someone
 access to another user's workspace, preview, logs, or Codex conversation.
 
-**Required fix:** introduce a tenant model before beta: authenticated identity,
-per-tenant workspace registry, isolated runner, scoped credentials, audit trail,
-resource quotas, and immediate revocation.
+**Required fix for a centralized platform:** authenticated identity, per-tenant
+workspace registry, isolated runner, scoped credentials, audit trail, quotas
+and immediate revocation. For the pilot, test private per-instance enrollment,
+SSH and preview authorization, distinct state and revocation.
+[Issue #14](https://github.com/apooravmalik/Relay/issues/14)
 
 ## Verification queue
 
@@ -583,8 +639,8 @@ resource quotas, and immediate revocation.
 4. Address product work separately: controlled phone sync/terminal, durable
    ownership, model compatibility, environment handoff and CLI packaging
    (RLY-001–002, RLY-006–009, RLY-013). Validate preview readiness (RLY-005).
-5. Keep multi-user onboarding and Firecracker isolation gated until their
-   dedicated architecture and security validation are complete (RLY-010–011).
+5. Qualify guest isolation, capacity and a packaged release before bringing
+   two developers onto managed infrastructure (RLY-010, RLY-028–029).
 
 ## Closed / do not re-open without a new reproduction
 
