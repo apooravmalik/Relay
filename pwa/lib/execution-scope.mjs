@@ -70,7 +70,13 @@ export class ExecutionScopes {
     if (!lines.length || !pids.length || lines.some((line) => !/pid=\d+/.test(line))) return false;
     const relative = scope.directory.slice('/sys/fs/cgroup'.length);
     for (const pid of pids) {
-      const group = (await readFile(`/proc/${pid}/cgroup`, 'utf8')).split('\n').find((line) => line.startsWith('0::'))?.slice(3);
+      let group;
+      try {
+        group = (await readFile(`/proc/${pid}/cgroup`, 'utf8')).split('\n').find((line) => line.startsWith('0::'))?.slice(3);
+      } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
+        throw error;
+      }
       if (group !== relative && !group?.startsWith(`${relative}/`)) return false;
     }
     return true;
@@ -80,7 +86,7 @@ export class ExecutionScopes {
     if (initial.stopped) return initial;
     // cgroup.kill covers descendants, including setsid/double-fork children.
     await writeFile(path.join(scope.directory, 'cgroup.kill'), '1');
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 50; attempt++) {
       const evidence = await this.verify(scope);
       if (evidence.stopped) return evidence;
       await sleep(50);
