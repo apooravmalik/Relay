@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
+import { once } from 'node:events';
 import { ExecutionScopes } from '../lib/execution-scope.mjs';
 
 test('delegated cgroup contains a detached server after its parent dies and proves cleanup', { skip: process.env.RELAY_TEST_DELEGATED_CGROUP !== '1' }, async () => {
@@ -25,9 +26,14 @@ test('delegated cgroup contains a detached server after its parent dies and prov
     assert.ok(info, 'fixture server must start');
     assert.match(execFileSync('ss', ['-ltnH', `sport = :${info.port}`], { encoding: 'utf8' }), new RegExp(`127\\.0\\.0\\.1:${info.port}`));
     assert.equal(await (await fetch(`http://127.0.0.1:${info.port}`)).text(), 'scope-fixture');
+    assert.equal(await scopes.ownsPort(scope, info.port), true);
+    const parentExited = once(child, 'exit');
     child.kill('SIGKILL');
+    await parentExited;
     assert.equal((await scopes.verify(scope)).stopped, false);
+    assert.equal(await scopes.ownsPort(scope, info.port), true);
     assert.equal((await scopes.stop(scope)).stopped, true);
+    assert.equal(await scopes.ownsPort(scope, info.port), false);
     await assert.rejects(fetch(`http://127.0.0.1:${info.port}`));
   } finally { await scopes.stop(scope); await scopes.remove(scope); if (child.exitCode === null) child.kill(); await rm(directory, { recursive: true, force: true }); }
 });

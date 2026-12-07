@@ -86,7 +86,7 @@ export class SessionManager extends EventEmitter {
       if (!reservation.created) { await lock.release(); return reservation.session; }
     } catch (error) { await lock?.release(); throw error; }
     finally { await gate.release(); }
-    const active = { lock, scope: null, threadId: input.threadId, turnId: null, cancelTimer: null };
+    const active = { lock, scope: null, threadId: input.threadId, turnId: null, cancelTimer: null, previewControllers: new Map() };
     this.active.set(reservation.session.id, active);
     active.watchdog = setInterval(async () => {
       if (active.finishing || active.checkingLock || (active.lock.alive() && this.singleton.alive())) return;
@@ -141,6 +141,7 @@ export class SessionManager extends EventEmitter {
     }
     try {
       active.finishing = true;
+      for (const controller of active.previewControllers.values()) controller.abort(new Error('Task is finishing.'));
       this.store.update(id, { phase: 'finishing' });
       this.store.append(id, 'phase', { phase: 'finishing' }); this.signal(id);
     } catch { this.fatal = true; }
@@ -175,16 +176,35 @@ export class SessionManager extends EventEmitter {
     this.store.get(id, owner, workspaceId);
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new SessionError('Invalid preview port.', 400);
     const active = this.active.get(id);
-    if (!active || active.finishing) throw new SessionError('Previews are available only while this task is active.');
+    if (!active || active.finishing || this.store.raw(id).state === 'CANCEL_REQUESTED') throw new SessionError('Previews are available only while this task is active.');
     const work = (active.previewWork || Promise.resolve()).catch(() => {}).then(async () => {
-      if (active.finishing || !await this.scopes.ownsPort(active.scope, port)) throw new SessionError('This listener is not owned by the active task.');
+      if (active.finishing || this.store.raw(id).state === 'CANCEL_REQUESTED') throw new SessionError('Task is finishing; its preview cannot be published.');
       const existing = this.store.db.prepare('SELECT * FROM preview_ports WHERE port=?').get(port);
       if (existing && existing.session_id !== id) throw new SessionError('Preview port belongs to another session.');
-      if (existing?.url) return { port, url: existing.url };
+      if (existing?.url) {
+        if (!await this.scopes.ownsPort(active.scope, port)) throw new SessionError('This listener is not owned by the active task.');
+        return { port, url: existing.url };
+      }
       if (!existing) await this.checkPreview(port);
-      if (active.finishing) throw new SessionError('Task is finishing; its preview cannot be published.');
+      if (active.finishing || this.store.raw(id).state === 'CANCEL_REQUESTED') throw new SessionError('Task is finishing; its preview cannot be published.');
       this.store.db.prepare('INSERT OR IGNORE INTO preview_ports(port,session_id) VALUES(?,?)').run(port, id);
-      const preview = await this.openPreview(port);
+      if (this.store.db.prepare('SELECT session_id FROM preview_ports WHERE port=?').get(port)?.session_id !== id) throw new SessionError('Preview port belongs to another session.');
+      const controller = new AbortController();
+      active.previewControllers.set(port, controller);
+      let preview;
+      try {
+        preview = await this.openPreview(port, {
+          signal: controller.signal,
+          checkOwnership: async () => !active.finishing && this.store.raw(id).state !== 'CANCEL_REQUESTED' && await this.scopes.ownsPort(active.scope, port),
+        });
+        controller.signal.throwIfAborted();
+        if (active.finishing || this.store.raw(id).state === 'CANCEL_REQUESTED' || !await this.scopes.ownsPort(active.scope, port)) throw new SessionError('Task no longer owns this preview.');
+        controller.signal.throwIfAborted();
+      } catch (error) {
+        await this.stopPreview(port);
+        this.store.db.prepare('DELETE FROM preview_ports WHERE port=? AND session_id=?').run(port, id);
+        throw error;
+      } finally { active.previewControllers.delete(port); }
       this.store.db.prepare('UPDATE preview_ports SET url=? WHERE port=? AND session_id=?').run(preview.url, port, id);
       this.event(id, { type: 'preview', ...preview });
       return preview;
@@ -202,9 +222,19 @@ export class SessionManager extends EventEmitter {
     const row = this.store.db.prepare('SELECT * FROM preview_ports WHERE port=?').get(port);
     if (!row) throw new SessionError('Session preview not found.', 404);
     this.store.get(row.session_id, owner, workspaceId);
-    await this.stopPreview(port);
-    this.store.db.prepare('DELETE FROM preview_ports WHERE port=? AND session_id=?').run(port, row.session_id);
-    return { port, status: 'stopped' };
+    const active = this.active.get(row.session_id);
+    active?.previewControllers.get(port)?.abort(new Error('Preview startup was cancelled.'));
+    const work = (active?.previewWork || Promise.resolve()).catch(() => {}).then(async () => {
+      // Serialize removal with publication. A failed startup may already have
+      // released this port, allowing a different session to reserve it.
+      if (this.store.db.prepare('SELECT session_id FROM preview_ports WHERE port=?').get(port)?.session_id === row.session_id) {
+        await this.stopPreview(port);
+        this.store.db.prepare('DELETE FROM preview_ports WHERE port=? AND session_id=?').run(port, row.session_id);
+      }
+      return { port, status: 'stopped' };
+    });
+    if (active) active.previewWork = work;
+    return work;
   }
   async stop(owner, workspaceId, id) {
     await this.ensure();
@@ -214,6 +244,7 @@ export class SessionManager extends EventEmitter {
     this.store.transition(id, 'CANCEL_REQUESTED'); this.signal(id);
     const active = this.active.get(id);
     if (!active) throw new SessionError('No live execution handle. Inspect recovery.');
+    for (const controller of active.previewControllers.values()) controller.abort(new Error('Task was stopped.'));
     void this.sendInterrupt(id);
     if (!active.cancelTimer) {
       active.cancelTimer = setTimeout(async () => {

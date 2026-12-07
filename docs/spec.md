@@ -67,8 +67,15 @@ same process ownership and cleanup independently. [Deployment](deployment.md)
 workspace IDs, Git metadata, file browsing, changes, diffs, policy filtering,
 and uploads. `.relayignore` `protect` rules hide contents from scoped views and
 AI requests; `exclude` rules omit data from transfer, with exclude taking
-precedence. Preview helpers validate a loopback listener and HTTP response and
-publish privately through Tailscale; session-owned preview routes are cleaned
+precedence. Task preview publication waits one second, then polls the loopback HTTP
+endpoint every second for up to 60 seconds. Two consecutive responses below
+HTTP 500 are required; redirects are not followed. Listener privacy and task
+cgroup ownership are rechecked before publication through Tailscale. Stop,
+preview removal, and task completion cancel pending publication; a cancelled
+or failed Serve command is rolled back. Dev servers remain in their existing
+task cgroup so task finalization stops all descendants before releasing the
+workspace guard. Removing a preview removes its route; it does not stop the
+whole task. Session-owned preview routes are cleaned
 up before task completion. An operator can configure separately managed
 workspace preview routes. Those routes use the preview application's own
 lifecycle and Tailnet policy. [Preview setup](deployment.md#service-and-private-access)
