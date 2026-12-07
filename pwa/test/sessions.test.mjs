@@ -93,3 +93,85 @@ test('preview is owned while active and removed before successful finalization',
   assert.ok(removed); assert.equal(manager.store.raw(session.id).state, 'COMPLETED');
   await assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /only while/);
 }));
+
+test('task Stop cancels readiness and clears the preview reservation', async () => fixture(async ({ manager, started, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  const checking = deferred();
+  let publications = 0, removals = 0;
+  manager.openPreview = async (port, { signal, checkOwnership }) => {
+    assert.equal(await checkOwnership(), true);
+    checking.resolve();
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    publications++;
+  };
+  manager.stopPreview = async () => { removals++; };
+  const rejected = assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /stopped/);
+  await checking.promise;
+  await manager.stop('owner', workspace.id, session.id);
+  await rejected;
+  assert.equal(publications, 0); assert.equal(removals, 1);
+  assert.equal(manager.store.db.prepare('SELECT COUNT(*) AS n FROM preview_ports').get().n, 0);
+  await assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /only while/);
+}));
+
+test('preview removal cancels in-flight readiness and allows a later retry', async () => fixture(async ({ manager, started, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  const checking = deferred();
+  manager.openPreview = async (port, { signal }) => {
+    checking.resolve();
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  };
+  const rejected = assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /cancelled/);
+  await checking.promise;
+  assert.equal((await manager.removePreview('owner', workspace.id, 8765)).status, 'stopped');
+  await rejected;
+  assert.equal(manager.store.db.prepare('SELECT COUNT(*) AS n FROM preview_ports').get().n, 0);
+  manager.openPreview = async (port) => ({ port, url: 'https://private.example/' });
+  assert.equal((await manager.preview('owner', workspace.id, session.id, 8765)).port, 8765);
+}));
+
+test('task completion cancels readiness before releasing its workspace guard', async () => fixture(async ({ manager, started, complete, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  const checking = deferred();
+  manager.openPreview = async (port, { signal }) => {
+    checking.resolve();
+    await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  };
+  manager.stopPreview = async () => { assert.ok(manager.store.db.prepare('SELECT 1 FROM workspace_guards').get()); };
+  const rejected = assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /finishing/);
+  await checking.promise;
+  const work = manager.active.get(session.id).work;
+  complete.resolve({ status: 'completed' });
+  await work; await rejected;
+  assert.equal(manager.store.raw(session.id).state, 'COMPLETED');
+  assert.equal(manager.store.db.prepare('SELECT COUNT(*) AS n FROM preview_ports').get().n, 0);
+}));
+
+test('failed preview cleanup preserves its reservation and quarantines the workspace', async () => fixture(async ({ manager, started, complete, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  manager.openPreview = async () => { throw new Error('Readiness failed'); };
+  manager.stopPreview = async () => { throw new Error('Serve cleanup failed'); };
+  await assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /cleanup failed/);
+  assert.ok(manager.store.db.prepare('SELECT 1 FROM preview_ports').get());
+  const work = manager.active.get(session.id).work;
+  complete.resolve({ status: 'completed' }); await work;
+  assert.equal(manager.store.raw(session.id).state, 'UNCERTAIN');
+  assert.ok(manager.store.db.prepare('SELECT 1 FROM workspace_guards').get());
+}));
+
+test('a new preview waits for an in-flight removal before publishing again', async () => fixture(async ({ manager, started, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  await manager.preview('owner', workspace.id, session.id, 8765);
+  const removing = deferred(), release = deferred();
+  manager.stopPreview = async () => { removing.resolve(); await release.promise; };
+  const removal = manager.removePreview('owner', workspace.id, 8765);
+  await removing.promise;
+  let published = false;
+  manager.openPreview = async (port) => { published = true; return { port, url: 'https://private.example/' }; };
+  const retry = manager.preview('owner', workspace.id, session.id, 8765);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(published, false);
+  release.resolve(); await removal; await retry;
+  assert.equal(published, true);
+  assert.ok(manager.store.db.prepare('SELECT url FROM preview_ports WHERE port=?').get(8765).url);
+}));

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
+import { promisify } from 'node:util';
+import { createPreviewManager } from '../lib/previews.mjs';
 import { createRelayServer } from '../server.mjs';
 
 // An explicitly injected test process group exercises real sockets/writes and RPC.
@@ -41,6 +43,9 @@ class ProcessFixtureScopes {
       throw error;
     }
   }
+  async ownsPort(scope, port) {
+    return !(await this.verify(scope)).stopped && JSON.parse(await readFile(path.join(scope.directory, 'server.json'), 'utf8')).port === port;
+  }
   async remove() {}
 }
 async function until(work) { for (let n = 0; n < 200; n++) { const result = await work().catch(() => null); if (result) return result; await sleep(25); } throw new Error('Fixture barrier timed out'); }
@@ -48,7 +53,18 @@ async function until(work) { for (let n = 0; n < 200; n++) { const result = awai
 for (const outcome of ['complete', 'stop']) test(`real process task survives HTTP disconnect and ${outcome} closes its server before unlock`, async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'relay-process-e2e-'));
   const stateDirectory = path.join(directory, 'controller');
+  const publications = [];
+  const previews = createPreviewManager({ initialDelayMs: 0, pollIntervalMs: 10, startupTimeoutMs: 5000,
+    run: async (file, args, options) => {
+      if (file === 'ss') return promisify(execFile)(file, args, options);
+      publications.push(args);
+      return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
+    },
+  });
   const server = createRelayServer({ allowLocalDevelopment: true,
+    openPreview: (port, options) => previews.open(port, options),
+    stopPreview: (port) => previews.stop(port),
+    assertPreviewAvailable: async () => {},
     sessionOptions: { stateDirectory, scopes: new ProcessFixtureScopes(directory) },
     findWorkspace: async (id) => id === 'w1' ? { id, path: directory } : null,
     listModels: async () => [],
@@ -65,6 +81,9 @@ for (const outcome of ['complete', 'stop']) test(`real process task survives HTT
     const listener = execFileSync('ss', ['-ltnH', `sport = :${info.port}`], { encoding: 'utf8' });
     assert.ok(listener.includes(`127.0.0.1:${info.port}`));
     assert.equal(await (await fetch(`http://127.0.0.1:${info.port}`)).text(), 'relay-task-fixture');
+    const previewResponse = await fetch(`${base}/api/workspaces/w1/preview`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port: info.port, sessionId: session.id }) });
+    assert.equal(previewResponse.status, 201, await previewResponse.text());
+    assert.ok(publications.some((args) => args.includes('--bg')));
     const stream = await fetch(`${base}/api/workspaces/w1/sessions/${session.id}/events?after=0`); await stream.body.cancel();
     const before = (await readFile(path.join(scope, 'heartbeat'), 'utf8')).length;
     await until(async () => (await readFile(path.join(scope, 'heartbeat'), 'utf8')).length > before);
@@ -77,6 +96,8 @@ for (const outcome of ['complete', 'stop']) test(`real process task survives HTT
     assert.equal(final.state, outcome === 'stop' ? 'INTERRUPTED' : 'COMPLETED', `Session reason: ${final.reason || '(none)'}`);
     await assert.rejects(fetch(`http://127.0.0.1:${info.port}`));
     assert.equal(server.sessions.store.db.prepare('SELECT COUNT(*) AS n FROM workspace_guards').get().n, 0);
+    assert.equal(server.sessions.store.db.prepare('SELECT COUNT(*) AS n FROM preview_ports').get().n, 0);
+    assert.equal(publications.at(-1).at(-1), 'off');
   } finally {
     if (session && server.sessions.active.has(session.id)) { await writeFile(path.join(directory, session.id, 'finish'), 'finish'); await server.sessions.active.get(session.id).work; }
     server.closeAllConnections(); await new Promise((done) => server.close(done)); await server.sessions.close(); await rm(directory, { recursive: true, force: true });
