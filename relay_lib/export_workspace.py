@@ -31,13 +31,25 @@ def error(code, message):
     raise RuntimeError(code + ': ' + message)
 
 
+def hash_staged_blob(root, stream):
+    """Write an unbuffered staged blob into git's object database and return its oid.
+
+    The stream must be unbuffered (buffering=0). A buffered reader's seek(0) does not
+    rewind the OS file offset, so git would read from EOF and fail with a short read
+    (issue #39). Rewind the descriptor explicitly before handing it to git.
+    """
+    os.lseek(stream.fileno(), 0, os.SEEK_SET)
+    return run_git(root, 'hash-object', '-w', '--stdin', stdin=stream).stdout.decode().strip()
+
+
 def run_git(root, *args, check=True, env=None, output=subprocess.PIPE, stdin=None, input=None):
     clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1')
     if env: clean.update(env)
     result = subprocess.run(['git', '-C', str(root), *args], stdout=output, stderr=subprocess.PIPE, env=clean, stdin=stdin, input=input)
     if check and result.returncode:
-        error('unsupported_git_state', 'Git could not read the workspace safely.')
+        detail = result.stderr.decode('utf-8', 'replace').strip().replace('\n', ' ')[:300]
+        error('unsupported_git_state', 'Git could not read the workspace safely.' + (f' git: {detail}' if detail else ''))
     return result
 
 
@@ -1560,13 +1572,14 @@ def prepare_git_index(root, directory, old, new):
             error('invalid_request', 'Unsafe Git index entry.')
         if oid not in old_oids:
             blob = directory / 'blobs' / oid
-            with os.fdopen(os.open(blob, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            # Unbuffered: a buffered reader's seek(0) does not rewind the OS file offset,
+            # so git would read from EOF (issue #39). Rewind the descriptor explicitly.
+            with os.fdopen(os.open(blob, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb', buffering=0) as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     error('transfer_incomplete', 'Invalid staged Git blob.')
                 if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
                     error('unsupported_git_state', 'Git LFS content is not supported.')
-                stream.seek(0)
-                actual = run_git(root, 'hash-object', '-w', '--stdin', stdin=stream).stdout.decode().strip()
+                actual = hash_staged_blob(root, stream)
             if actual != oid:
                 error('transfer_incomplete', 'Staged Git blob checksum differs.')
         records.extend((entry['mode'] + ' ' + oid + '\t').encode() + os.fsencode(path) + b'\0')

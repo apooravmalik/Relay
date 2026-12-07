@@ -644,6 +644,31 @@ SSH and preview authorization, distinct state and revocation.
 
 ## Closed / do not re-open without a new reproduction
 
+### Issue #39 · Git handoff failed with a generic `unsupported_git_state` on new blobs
+
+**Status:** Fixed locally on 7 December 2026; regression test added. [Issue #39](https://github.com/apooravmalik/Relay/issues/39)
+
+**Symptom:** a pull resume failed with `unsupported_git_state: Git could not read
+the workspace safely.` The real error was hidden. Git reported `short read while
+indexing` when it hashed a staged blob that was new to the destination.
+
+**Cause:** `prepare_git_index` read the first 43 bytes of a buffered reader, then
+called `seek(0)`. On a buffered reader that does not rewind the OS file offset, so
+`git hash-object --stdin` started at EOF. `run_git` also discarded Git's stderr.
+
+**Fix:** `hash_staged_blob()` in `relay_lib/export_workspace.py` opens the blob
+unbuffered and rewinds the descriptor with `os.lseek` before hashing. `run_git`
+now includes the first 300 characters of Git's stderr in its error.
+
+**Verification:** `relay_lib/test_hash_staged_blob.py` passes. The old buffered
+pattern fails with the same `short read` error. After the fix, the pending VM
+pull resumed successfully and the paired snapshot reached the VM commit
+`44f8e67`.
+
+**When a generic error appears:** read the stderr from the underlying Git call
+first. Any code that passes a Python file object to a subprocess must use an
+unbuffered stream or a fresh file descriptor, and add a regression test.
+
 - Untracked files are included in the current Git handoff path in both
   directions; this was tested with a mobile-created file.
 - The VM, Mac, and phone can connect privately through Tailscale; public SSH is

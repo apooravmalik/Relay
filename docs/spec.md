@@ -136,6 +136,9 @@ otherwise it remains uncertain and blocks managed writes and handoffs.
 
 ## Desktop CLI and workspace handoffs
 
+See [PC setup for Relay VM pulls](relay-setup.md) for package dependencies,
+SSH prerequisites, and first-time pairing.
+
 Supported command families include `doctor`, `push`, `connect`, `pull`, `merge`,
 and `artifacts`. `push`/`pull` support an initial Git workflow and a registered
 workspace workflow. The registered workflow supports first import of plain or
@@ -143,7 +146,7 @@ eligible Git workspaces, repeat plain/Git handoffs, dry runs, identity-bound
 plans, recovery, and explicit merge review. It is not a general filesystem
 sync service.
 
-Typical first Git handoff:
+Legacy first Git handoff for an unmanaged VM:
 
 ```bash
 ./relay doctor --vm relay-v0
@@ -179,9 +182,11 @@ conflict actions. Pending operations support inspect/resume/rollback or the
 corresponding import/update recovery command; reuse the original helper and
 operation identity.
 
-The CLI is currently a checkout-local Bash script. The legacy `--project`
-pull emits a patch and does not include Git-ignored changes. Use the registered
-workspace workflow for ignored runtime data and repeat transfers.
+The Bash CLI runs directly from the checkout or from the private desktop
+tarball built with `npm pack`. See the [CLI quick start](../README.md#local-cli-quick-start)
+for installation. The legacy `--project` pull emits a patch and does not
+include Git-ignored changes. Use the registered workspace workflow for ignored
+runtime data and repeat transfers.
 
 Managed publication stages and verifies a complete replacement, then exchanges
 the directory atomically on supported Linux filesystems. Original and proposed
