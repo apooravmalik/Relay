@@ -57,7 +57,7 @@ test('PWA exposes a hierarchical plain-folder picker and per-turn chat model con
 });
 
 test('chat composer puts uploads and model settings behind a future-ready add menu', () => {
-  assert.match(markup, /id="file-upload"/);
+  assert.match(markup, /id="file-upload"[^>]*accept="[^"]*\.zip/);
   assert.match(markup, /id="add-menu"/);
   assert.match(markup, /id="composer-menu"/);
   assert.match(markup, /id="open-model-settings"/);
