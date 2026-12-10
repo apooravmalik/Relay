@@ -1,6 +1,6 @@
 # Relay onboarding checklist
 
-Status checked against repo docs and code, 10 December 2026 (updated after ADR 0001 and the guest install and Tailscale results).
+Status checked against repo docs and code, 10 December 2026 (updated after ADR 0001, the Firecracker E2E run and its teardown; see FIRECRACKER_E2E_RESULTS).
 Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tested (gap noted) · `[ ]` not started.
 
 ## A. Acquisition and authentication
@@ -16,14 +16,14 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 ## B. Infrastructure and provisioning
 - [ ] B01 — Choose Relay-hosted infrastructure or BYOVM. BYOVM is the current path and the fallback.
 - [~] B02 — Qualify isolated guest runtime on current infrastructure. **Decided: Firecracker first, QEMU fallback (ADR 0001, 10 Dec).** Firecracker passed persistence (F0), jailer/netns network (F1), guest build, Relay install (service refuses to start without key file) and the Tailscale join. Incus dropped. Open: Relay login, Codex turns and transfer phases P1–P9 have not run inside the guest; no per-guest limits or capacity numbers.
-- [~] B03 — Separate guest disk, identity, services and credentials. Persistent disk works; guest registry (RLY-024) verified only for initial imports.
+- [~] B03 — Separate guest disk, identity, services and credentials. Persistent disk, own registry and helper state (RLY-024), own Tailscale identity and access key verified on one guest (10 Dec); no second guest yet.
 - [~] B04 — Enforce CPU, RAM, disk and process limits. cgroup delegation exists; per-guest limits not enforced or measured.
 - [ ] B05 — Automated, versioned Relay installation (provisioner is a design only, RLY-028)
 - [~] B06 — Private networking and secure device enrollment. SSH over `tailscale serve --tcp` and the PWA over `serve --https` both work in userspace mode (10 Dec).  Guest joined the beta tailnet as a tagged node (userspace networking, DERP only, no `tailscale0`) and the desktop pinged it (47–78 ms). `tailscale serve` for the PWA, SSH path and the per-tester enrollment flow are not done.
 - [ ] B07 — Provisioning progress, health checks, retries and cleanup
 - [ ] B08 — Capacity admission and waitlist fallback
-- [ ] B09 — Start, stop, backup, restore and teardown
-- [~] B10 — Cross-tenant and host-access isolation tests. F1 checked guest reachability only.
+- [~] B09 — Start, stop, backup, restore and teardown. Start, stop and teardown were done by hand on one guest, with persistent hard-linked disks (10 Dec). Backup and restore are not done, and nothing is scripted.
+- [~] B10 — Cross-tenant and host-access isolation tests. F1 checked guest reachability only; E2E run used one guest, beta tailnet still allow-all.
 - [ ] B11 — BYOVM installation and diagnostics
 - [ ] B12 — Clearly disclose development-only hosted environment policy
 
@@ -100,7 +100,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [ ] G11 — Compress dormant free workspaces for 60-day retention
 - [ ] G12 — Recurring reminder emails before expiry
 - [ ] G13 — Export during dormancy/cooldown without using development allowance
-- [ ] G14 — Secure deletion, revocation and residual artifact cleanup
+- [~] G14 — Secure deletion, revocation and residual artifact cleanup. Manual teardown removed disks, keys and desktop access (10 Dec); node deletion and provider session revocation still need an operator.
 
 ## H. Activation, retention and rewards
 - [ ] H01 — Ask users what they want to accomplish
