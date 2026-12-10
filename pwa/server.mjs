@@ -30,6 +30,7 @@ import { SessionManager } from './lib/sessions.mjs';
 import { SessionError, terminalStates } from './lib/session-store.mjs';
 import { hiddenThreadIds, hideThread } from './lib/preferences.mjs';
 import { openPreview, stopPreview, assertPreviewAvailable } from './lib/previews.mjs';
+import { ACCESS_KEY_OWNER, LOGIN_PATHS, createAccessKeyAuth } from './lib/access-key.mjs';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 const publicDirectory = path.join(currentDirectory, 'public');
@@ -48,17 +49,18 @@ const securityHeaders = {
   'X-Frame-Options': 'DENY',
 };
 
-function writeJson(response, statusCode, body) {
+function writeJson(response, statusCode, body, headers = {}) {
   response.writeHead(statusCode, {
     ...securityHeaders,
     'Cache-Control': 'no-store',
     'Content-Type': 'application/json; charset=utf-8',
+    ...headers,
   });
   response.end(JSON.stringify(body));
 }
 
-function writeError(response, statusCode, error) {
-  writeJson(response, statusCode, { error });
+function writeError(response, statusCode, error, headers) {
+  writeJson(response, statusCode, { error }, headers);
 }
 
 function staticPath(pathname) {
@@ -137,6 +139,53 @@ function ownerFor(request, options) {
   return expected;
 }
 
+function isCrossOriginMutation(request) {
+  if (['GET', 'HEAD'].includes(request.method)) return false;
+  const origin = request.headers.origin;
+  let crossOrigin = false;
+  try { if (origin) crossOrigin = new URL(origin).host !== request.headers.host; } catch { crossOrigin = true; }
+  return crossOrigin || request.headers['sec-fetch-site'] === 'cross-site';
+}
+
+const accessKeyHeaders = { 'X-Relay-Auth': 'access-key' };
+
+// Access-key mode only. Returns the owner for an authenticated request, or null
+// after writing the response (login page, login/logout routes, 401 or redirect).
+async function accessKeyGate(auth, request, response) {
+  let pathname;
+  try { pathname = new URL(request.url, 'http://relay.local').pathname; } catch { writeError(response, 400, 'Invalid request path.'); return null; }
+  if (LOGIN_PATHS.has(pathname)) {
+    if (request.method !== 'GET') { writeError(response, 405, 'Method not allowed.'); return null; }
+    await serveStatic(pathname === '/login' ? '/login.html' : pathname, response);
+    return null;
+  }
+  if (pathname === '/api/auth/login') {
+    if (request.method !== 'POST') { writeError(response, 405, 'Method not allowed.'); return null; }
+    let key = '';
+    try { const body = await requestBody(request); if (typeof body?.key === 'string') key = body.key; } catch { /* counts as a failed attempt */ }
+    const result = await auth.login(request.socket.remoteAddress || 'unknown', key);
+    if (result.status === 'limited') writeError(response, 429, 'Too many attempts. Try again later.', { ...accessKeyHeaders, 'Retry-After': String(result.retryAfter) });
+    else if (result.status === 'denied') writeError(response, 401, 'Access key was not accepted.', accessKeyHeaders);
+    else writeJson(response, 200, { status: 'ok' }, { 'Set-Cookie': result.cookie });
+    return null;
+  }
+  if (!auth.authenticated(request)) {
+    if (pathname === '/api' || pathname.startsWith('/api/') || !['GET', 'HEAD'].includes(request.method)) {
+      writeError(response, 401, 'Sign in with the test access key.', accessKeyHeaders);
+    } else {
+      response.writeHead(302, { ...securityHeaders, 'Cache-Control': 'no-store', Location: '/login' });
+      response.end();
+    }
+    return null;
+  }
+  if (pathname === '/api/auth/logout') {
+    if (request.method !== 'POST') { writeError(response, 405, 'Method not allowed.'); return null; }
+    writeJson(response, 200, { status: 'logged_out' }, { 'Set-Cookie': auth.logout(request) });
+    return null;
+  }
+  return ACCESS_KEY_OWNER;
+}
+
 function sseEvent(response, type, data) {
   response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 }
@@ -213,7 +262,19 @@ export function createRelayServer(dependencies = {}) {
     openPreview: dependencies.openPreview ?? openPreview,
     stopPreview: dependencies.stopPreview ?? stopPreview,
   };
-  if (!options.ownerLogin && !options.allowLocalDevelopment) {
+  // Test-only access-key mode: null (off) unless RELAY_AUTH_MODE=access-key.
+  // Throws on an unknown RELAY_AUTH_MODE value or an unsafe access-key setup.
+  const accessKey = dependencies.accessKeyAuth !== undefined ? dependencies.accessKeyAuth : createAccessKeyAuth({
+    env: dependencies.authEnv ?? process.env,
+    ownerLogin: options.ownerLogin,
+    allowLocalDevelopment: options.allowLocalDevelopment,
+    machineIdFile: dependencies.machineIdFile,
+    readCgroup: dependencies.readCgroup,
+    partitionOwnerUid: dependencies.partitionOwnerUid,
+    now: dependencies.authNow,
+    log: dependencies.authLog,
+  });
+  if (!accessKey && !options.ownerLogin && !options.allowLocalDevelopment) {
     throw new Error('RELAY_ALLOWED_TAILSCALE_LOGIN is required unless RELAY_ALLOW_LOCAL_DEV=1.');
   }
 
@@ -228,13 +289,15 @@ export function createRelayServer(dependencies = {}) {
     validateInput: async (input) => options.validateModelSelection(await options.listModels(), input),
   });
   const server = createServer(async (request, response) => {
-    const login = ownerFor(request, options);
-    if (!login) return writeError(response, 401, 'Relay is available only to the configured Tailnet owner.');
-    if (!['GET', 'HEAD'].includes(request.method)) {
-      const origin = request.headers.origin;
-      let crossOrigin = false;
-      try { if (origin) crossOrigin = new URL(origin).host !== request.headers.host; } catch { crossOrigin = true; }
-      if (crossOrigin || request.headers['sec-fetch-site'] === 'cross-site') return writeError(response, 403, 'Cross-origin mutations are not allowed.');
+    let login;
+    if (accessKey) {
+      if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
+      login = await accessKeyGate(accessKey, request, response);
+      if (!login) return;
+    } else {
+      login = ownerFor(request, options);
+      if (!login) return writeError(response, 401, 'Relay is available only to the configured Tailnet owner.');
+      if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
     }
     const url = new URL(request.url, 'http://relay.local');
     let parts;
@@ -242,6 +305,7 @@ export function createRelayServer(dependencies = {}) {
     const isApi = parts[0] === 'api';
     if (!isApi) {
       if (request.method !== 'GET') return writeError(response, 405, 'Method not allowed.');
+      if (!accessKey && LOGIN_PATHS.has(url.pathname)) return writeError(response, 404, 'Not found.');
       return serveStatic(url.pathname, response);
     }
 
@@ -398,4 +462,4 @@ export async function startRelayServer() {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startRelayServer().catch(() => { console.error('Relay controller startup failed. Inspect session storage and deployment prerequisites.'); process.exitCode = 1; });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startRelayServer().catch((error) => { console.error(error?.code === 'ACCESS_KEY_STARTUP_REFUSED' ? error.message : 'Relay controller startup failed. Inspect session storage and deployment prerequisites.'); process.exitCode = 1; });

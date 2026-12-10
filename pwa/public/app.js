@@ -44,6 +44,7 @@ function element(name, className, text) {
 async function api(url, options) {
   const response = await fetch(url, { headers: { Accept: 'application/json', ...(options?.headers || {}) }, ...options });
   if (!response.ok) {
+    if (response.status === 401 && response.headers.get('X-Relay-Auth') === 'access-key') location.assign('/login');
     const body = await response.json().catch(() => ({}));
     const error = new Error(body.error || 'Relay controller is unavailable.');
     error.status = response.status;

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#07111f">
+    <meta name="robots" content="noindex">
+    <link rel="stylesheet" href="/login.css">
+    <title>Relay test sign-in</title>
+  </head>
+  <body>
+    <main class="login-shell">
+      <p class="brand">Relay<span>_</span></p>
+      <h1>Test sign-in</h1>
+      <p class="hint">This Relay instance is in test mode. Enter the access key you were given.</p>
+      <form id="login-form" autocomplete="off" novalidate>
+        <label for="access-key">Access key</label>
+        <input id="access-key" name="access-key" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+        <button id="login-submit" class="primary" type="submit">Sign in</button>
+        <p id="login-error" class="error" role="alert" aria-live="assertive"></p>
+      </form>
+    </main>
+    <script type="module" src="/login.js"></script>
+  </body>
+</html>
