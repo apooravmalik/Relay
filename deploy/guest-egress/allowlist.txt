@@ -1,0 +1,21 @@
+# Guest egress allowlist for the Firecracker test guest (core-proxy.mjs).
+#
+# DISCOVERY LIST: these entries are unverified until the discovery run confirms
+# which hosts Codex and Tailscale actually contact. Every addition is an
+# operator decision made by editing this file and restarting the core proxy.
+# The proxy logs denied hosts but never adds them here automatically.
+#
+# Format: "[group]" starts a group (logged as "group"). Plain lines are exact,
+# lowercase hostnames. "re:" lines are regexes that must be anchored with ^ and $.
+# Only port 443 is ever allowed, whatever is listed here.
+
+[codex]
+auth.openai.com
+chatgpt.com
+api.openai.com
+
+[tailscale]
+controlplane.tailscale.com
+login.tailscale.com
+acme-v02.api.letsencrypt.org
+re:^derp[0-9a-z-]*\.tailscale\.com$
