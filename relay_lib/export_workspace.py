@@ -2040,6 +2040,10 @@ def dispatch_handoff(root, workspace_id, action, request):
         return result
 
 
+# Keep in step with package.json; relay preflight compares it with the CLI.
+HELPER_VERSION = '0.1.0-alpha.0'
+
+
 def main():
     try:
         workspace_id, action = sys.argv[1:3]
@@ -2055,6 +2059,9 @@ def main():
                 error('helper_upgrade_required', 'Install or configure the VM-side Relay handoff helper before connecting this CLI.')
         if action == 'list':
             print(json.dumps({'schema_version': 1, 'workspaces': [{'id': hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16], 'name': root.name} for root in workspace_roots()]}, ensure_ascii=True))
+            return
+        if action == 'version':
+            print(json.dumps({'schema_version': 1, 'helper_version': HELPER_VERSION}, ensure_ascii=True))
             return
         root = resolve_workspace(workspace_id)
         if action in ('git_begin', 'git_apply', 'git_ack_push', 'git_prepare_pull', 'git_ack_pull', 'batch_begin', 'batch_apply', 'push_one', 'checkpoint', 'git_rollback', 'batch_rollback'):
