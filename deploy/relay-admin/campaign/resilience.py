@@ -22,6 +22,7 @@ def main():
     args = p.parse_args()
     c = Cycle(args.tag, 'releases/' + args.sha, args.sha, TS / 'work')
     admin = 'cd ~/relay-fleet && ./relay-admin '
+    second = 'upg' + args.sha[:4]  # the second release is a real, separate copy (see the copy step below)
     results = []
 
     def record(label, ok, detail=''):
@@ -32,8 +33,8 @@ def main():
 
     def lcurl(path, data=None):
         """HTTP status from inside the guest (loopback): no tailnet HTTPS request, so no certificate order."""
-        extra = (" -H 'Content-Type: application/json' -d '%s'" % json.dumps(data)) if data else ''
-        done = gssh("curl -s -o /dev/null -m 8 -w %%{http_code}%s http://127.0.0.1:4388%s" % (extra, path), timeout=40)
+        extra = " -H 'Content-Type: application/json' --data-binary @-" if data else ''
+        done = run(['ssh', *c.ssh_opts(), 'relay@' + c.ctx['dns'], "curl -s -o /dev/null -m 8 -w %%{http_code}%s http://127.0.0.1:4388%s" % (extra, path)], timeout=40, input=json.dumps(data) if data else None)
         return done.stdout.strip()[-3:]
 
     def wait_health(seconds=180):
@@ -50,7 +51,9 @@ def main():
         done = host(admin + 'start --name %s %s' % (c.name, extra)); assert done.returncode == 0, done.stderr[-200:]
 
     def sums(base='~/.relay-test/workspaces/plain-sample'):
-        return gssh('cd %s && sha256sum .env README.md hello.txt 2>&1' % base).stdout
+        """Exact content hashes; a missing or changed file changes the string (filenames alone prove nothing)."""
+        out = gssh('cd %s && for f in .env README.md hello.txt; do sha256sum "$f" 2>&1 || echo "MISSING $f"; done' % base).stdout
+        return out.strip() if 'MISSING' not in out and 'No such' not in out and out.count('  ') >= 3 else 'UNREADABLE: ' + out
 
     try:
         for label, fn in (('build', c.build), ('start', c.start), ('join', c.join), ('ssh', c.ssh)):
@@ -79,7 +82,7 @@ def main():
             done = c.relay('pull', '--workspace', ws['plain-sample'], '--into', str(dest), '--vm', c.name, '--include-secrets', '--json')
             if done.returncode == 0:
                 manifest_ok = (dest / 'plain-sample' / 'hello.txt').read_text().endswith('\n')
-                record('pull during concurrent writes', manifest_ok, 'succeeded; copy verified against its manifest')
+                record('pull during concurrent writes', manifest_ok, 'succeeded; copy ends cleanly (no manifest comparison made)')
             else:
                 refused = 'writer_conflict' in done.stdout or 'source_changed' in done.stdout
                 record('pull during concurrent writes', refused and not (dest / 'plain-sample').exists(), 'refused cleanly: ' + done.stdout[-120:])
@@ -117,22 +120,26 @@ def main():
             SSH_CONFIG.write_text(c.ctx['config_backup']); os.chmod(SSH_CONFIG, 0o600)
 
         # 5. kill + restart persistence
+        before_kill = sums()
         t = time.time(); restart(); up = wait_health(240)
         record('restart after a kill: healthy again', up is not None, '%ss after start' % round(time.time() - t, 1))
-        record('data identical after the kill', 'hello.txt' in sums(), '')
+        record('data identical after the kill (exact hashes)', before_kill.startswith('UNREADABLE') is False and sums() == before_kill, before_kill[:40])
         record('login works after the restart', lcurl('/api/auth/login', {'key': c.key}) == '200')
 
         # 6. upgrade and rollback
         host(admin + 'stop --name %s' % c.name)
-        done = host(admin + 'upgrade --name %s --release releases/%s --sha upg0001' % (c.name, args.sha)); record('upgrade installs a second release', done.returncode == 0, done.stderr[-100:])
+        host('rm -rf ~/relay-fleet/releases/%s && cp -a ~/relay-fleet/releases/%s ~/relay-fleet/releases/%s && echo "// second release marker" >> ~/relay-fleet/releases/%s/pwa/server.mjs' % (second, args.sha, second, second))
+        pre_upgrade = sums()
+        done = host(admin + 'upgrade --name %s --release releases/%s --sha %s' % (c.name, second, second)); record('upgrade installs a second release', done.returncode == 0, done.stderr[-100:])
         host(admin + 'start --name %s' % c.name); wait_health(240)
-        record('service runs from the new release', 'upg0001' in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
+        record('service runs from the new release', second in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
         record('login works on the upgraded release', lcurl('/api/auth/login', {'key': c.key}) == '200')
         host(admin + 'stop --name %s' % c.name)
         done = host(admin + 'upgrade --name %s --release releases/%s --sha %s' % (c.name, args.sha, args.sha)); record('rollback to the first release', done.returncode == 0)
         host(admin + 'start --name %s' % c.name); wait_health(240)
-        record('service back on the original release', args.sha in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout and 'upg0001' not in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
-        record('data unchanged by upgrade and rollback', sums() == golden or 'hello.txt' in sums(), '')
+        record('service back on the original release', args.sha in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout and second not in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
+        record('data unchanged by upgrade and rollback (exact hashes)', not pre_upgrade.startswith('UNREADABLE') and sums() == pre_upgrade, pre_upgrade[:40])
+        host('rm -rf ~/relay-fleet/releases/%s' % second)
 
         # 7. backup and restore
         gssh('echo marker-before-backup > ~/.relay-test/workspaces/plain-sample/backup-marker.txt; sync', timeout=30)
@@ -146,7 +153,8 @@ def main():
         host(admin + 'start --name %s' % c.name); up = wait_health(240)
         after = gssh('cd ~/.relay-test/workspaces/plain-sample; cat backup-marker.txt 2>&1; ls later.txt 2>&1').stdout
         record('restored guest has the backed-up state', up is not None and 'marker-before-backup' in after and 'only-after-backup' not in after and 'No such file' in after, after.strip().replace('\n', ' | ')[:100])
-        record('restored guest kept its tailnet identity', up is not None, c.ctx['dns'])
+        ident = gssh('tailscale status --json 2>/dev/null | jq -r .Self.DNSName').stdout.strip().rstrip('.')
+        record('restored guest kept its tailnet identity', up is not None and ident == c.ctx['dns'], ident)
 
         # 8. nothing secret in any log
         host(admin + 'stop --name %s' % c.name)
@@ -154,9 +162,10 @@ def main():
         leak.write_text('\n'.join([c.key, 'tskey-auth-', 'scrypt$', 'PRIVATE KEY', (TS / 'access-key2.txt').read_text().strip()]) + '\n'); os.chmod(leak, 0o600)
         run(['scp', '-q', str(leak), 'relay-do-v0:relay-fleet/.in/leak.txt']); leak.unlink()
         g = '~/relay-fleet/guests/%s' % c.name
-        scan = host('cd %s && for f in serial.log fc.log; do echo "$f $(grep -c -F -f ~/relay-fleet/.in/leak.txt $f 2>/dev/null)"; done; mkdir -p /tmp/rs.$$ && cd /tmp/rs.$$ && for f in heartbeat.log journal-export.txt boot.log; do debugfs -R "dump /$f $f" %s/results.img >/dev/null 2>&1; echo "$f $(grep -c -F -f ~/relay-fleet/.in/leak.txt $f 2>/dev/null)"; done; cd; rm -rf /tmp/rs.$$; shred -u ~/relay-fleet/.in/leak.txt' % (g, g)).stdout
+        scan = host('cd %s && for f in serial.log fc.log; do [ -f $f ] && echo "$f $(grep -c -F -f ~/relay-fleet/.in/leak.txt $f)"; done; mkdir -p /tmp/rs.$$ && cd /tmp/rs.$$ && for f in heartbeat.log journal-export.txt boot.log; do debugfs -R "dump /$f $f" %s/results.img >/dev/null 2>&1; echo "$f $(grep -c -F -f ~/relay-fleet/.in/leak.txt $f 2>/dev/null)"; done; cd; rm -rf /tmp/rs.$$; shred -u ~/relay-fleet/.in/leak.txt' % (g, g)).stdout
         counts = {l.split()[0]: int(l.split()[1]) for l in scan.strip().splitlines() if len(l.split()) == 2}
-        record('no key, record or private key in guest logs', counts and all(v == 0 for v in counts.values()), counts)
+        needed = {'serial.log', 'fc.log', 'heartbeat.log', 'journal-export.txt', 'boot.log'}
+        record('no key, record or private key in any guest log (all 5 scanned)', set(counts) == needed and all(v == 0 for v in counts.values()), counts)
     except SystemExit:
         pass
     finally:

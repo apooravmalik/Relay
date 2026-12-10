@@ -22,8 +22,8 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [~] B06 — Private networking and secure device enrollment. SSH over `tailscale serve --tcp` and the PWA over `serve --https` both work in userspace mode (10 Dec).  Guest joined the beta tailnet as a tagged node (userspace networking, DERP only, no `tailscale0`) and the desktop pinged it (47–78 ms). `tailscale serve` for the PWA, SSH path and the per-tester enrollment flow are not done.
 - [~] B07 — Provisioning progress, health checks, retries and cleanup. Boot progress and health are reported to the console and results disk, a failed build leaves no half-built guest, and teardown is verified. No retry logic and no progress shown to a tester.
 - [ ] B08 — Capacity admission and waitlist fallback
-- [x] B09 — Start, stop, backup, restore and teardown. All five scripted and exercised (3 full cycles, 1 kill/restart, 1 verified backup and restore, 5 teardowns with no leftovers). Backups are not scheduled.
-- [x] B10 — Cross-tenant and host-access isolation tests. Default-deny policy applied (10 Dec). With two guests running each saw 0 tailnet peers, could not reach the other guest, the operator, the host gateway, the other slot's proxy or the internet directly, and accepted only its own credentials. Limits: one host, and the tailnet probes have no positive control because no allowed guest-to-peer path exists.
+- [x] B09 — Start, stop, backup, restore and teardown. All five scripted and exercised (full cycles, a kill/restart, a verified backup and restore, teardowns with no leftovers; fixes after review were exercised on the host only). Backups are not scheduled.
+- [x] B10 — Cross-tenant and host-access isolation tests. Default-deny policy applied (10 Dec). With two guests running each saw 0 tailnet peers, could not reach the other guest, the operator, the host gateway, the other slot's proxy or the internet directly, and accepted only its own credentials. Limits: one host; the tailnet probes have no positive control; the other-slot proxy probe was blocked by the guest's own routing, and a per-slot firewall rule added after review enforces it but has not been probed live.
 - [ ] B11 — BYOVM installation and diagnostics
 - [ ] B12 — Clearly disclose development-only hosted environment policy
 
@@ -34,7 +34,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [x] C04 — Create a new project directly from phone
 - [~] C05 — One-command versioned NPX installation. Private tarball and packaging check exist; `npx` open (RLY-013).
 - [ ] C06 — Expiring, owner-bound desktop pairing
-- [x] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` passed live (exit 0, no warnings) against 3 real guests, and `ssh.pinned` caught an overriding `Host *` block in tests. The nologin and changed-host-key cases were only fake-SSH tested.
+- [x] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` passed live (exit 0, no warnings) in 2 recorded cycles, and `ssh.pinned` caught an overriding `Host *` block in tests. The nologin and changed-host-key cases were only fake-SSH tested.
 - [ ] C08 — Project discovery within approved directories
 - [~] C09 — Transfer preview, exclusions and estimated size. Preview shows destination, exclusions, blockers; size estimate unconfirmed.
 - [~] C10 — Explicit consent before transferring secrets. Push and pull now list sensitive files (names and sizes) and need a typed `yes`; non-interactive runs need `--include-secrets`. Opt-out through `.relayignore` is manual: writing it on one side after pairing causes POLICY_MISMATCH, and on a plain folder a push would delete the file on the VM. Automatic opt-out needs a policy design decision.
@@ -100,7 +100,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [ ] G11 — Compress dormant free workspaces for 60-day retention
 - [ ] G12 — Recurring reminder emails before expiry
 - [ ] G13 — Export during dormancy/cooldown without using development allowance
-- [~] G14 — Secure deletion, revocation and residual artifact cleanup. `relay-admin destroy` removes disks, backups, jail and proxy slot, and logs were scanned for secrets (none). Ephemeral tailnet nodes stay listed offline for a long time, and reusable auth keys need manual revocation.
+- [~] G14 — Secure deletion, revocation and residual artifact cleanup. `relay-admin destroy` removes disks, backups, jail and proxy slot, and the serial, journal and boot logs were scanned for secrets (none found; the VMM log is now kept so it can be scanned next run). Ephemeral tailnet nodes stay listed offline for a long time, and reusable auth keys need manual revocation.
 
 ## H. Activation, retention and rewards
 - [ ] H01 — Ask users what they want to accomplish
@@ -134,11 +134,11 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 
 ## J. Beta release and validation
 - [ ] J01 — Establish fresh main-branch test baseline (last recorded, Nov: 27 Python / 42 PWA tests; stale)
-- [~] J02 — Deploy reviewed release and verify rollback path. Upgrade to a second release and rollback verified on a guest with data unchanged; production deployment not exercised.
+- [~] J02 — Deploy reviewed release and verify rollback path. Upgrade and rollback were exercised between two copies of the same release (service switched each time); data-unchanged was not proven by that run. Production deployment not exercised.
 - [x] J03 — Provision two independent disposable test environments. Two guests (slots 0 and 1) provisioned, run together, killed, restarted and destroyed.
 - [x] J04 — Test access boundaries using independent credentials. Each guest refused the other's access key, session cookie and SSH key; host keys differ.
 - [ ] J05 — Complete real phone-to-VM-to-desktop workflow
-- [~] J06 — Confirm no silent data loss in supported handoffs. Hash and Git-state checks matched on 3 cycles plus the disk-full and writer cases; repeat Git handoff and merge not run.
+- [~] J06 — Confirm no silent data loss in supported handoffs. Hash and Git-state checks matched in 2 recorded cycles, and the disk-full and writer cases behaved correctly; repeat Git handoff and merge not run.
 - [ ] J07 — Test export, restore and offboarding
 - [ ] J08 — Onboard one or two external developer testers
 - [ ] J09 — Observe onboarding friction and genuine repeat usage

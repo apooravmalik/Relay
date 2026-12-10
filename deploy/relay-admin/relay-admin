@@ -39,6 +39,8 @@ NETNS = 'relaylab'
 FC_UID, FC_GID = 997, 993  # relaylab:kvm, owner of the firecracker process and of the guest disks
 NAME_RE = re.compile(r'^relay-[a-z0-9][a-z0-9-]{1,30}$')
 SHA_RE = re.compile(r'^[0-9a-f]{7,40}$')
+LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,39}$')  # release label: a commit id or a short name
+MAX_SLOT = 15
 TAG = 'tag:relay-beta'
 FIRECRACKER = 'firecracker-v1.10.1-x86_64'
 
@@ -57,6 +59,7 @@ def sh(*cmd, check=True, sudo=False, capture=True, **kw):
 
 # ---- addressing: one /30 per slot, slot 0 is the original rlab0 ----
 def slot_net(slot):
+    if not isinstance(slot, int) or not 0 <= slot <= MAX_SLOT: die('slot must be between 0 and %d' % MAX_SLOT)
     base = 4 * slot
     return {'tap': 'rlab%d' % slot, 'host_ip': '192.168.253.%d' % (base + 1), 'guest_ip': '192.168.253.%d' % (base + 2),
             'mac': 'AA:FC:00:00:00:%02X' % (2 + base), 'front_unit': 'relay-egress-front-s%d' % slot if slot else 'relay-egress-front2'}
@@ -283,6 +286,14 @@ def cmd_net_up(args):
         sh('ip', 'netns', 'exec', NETNS, 'ip', 'addr', 'add', n['host_ip'] + '/30', 'dev', n['tap'], sudo=True)
     sh('ip', 'netns', 'exec', NETNS, 'ip', 'link', 'set', n['tap'], 'up', sudo=True)
     sh('ip', 'netns', 'exec', NETNS, 'sysctl', '-q', 'net.ipv4.ip_forward=0', sudo=True)
+    # A guest may only talk to its own host address: the weak-host model would otherwise accept traffic for any local address.
+    nft = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False)
+    if nft.returncode:
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'table', 'inet', 'relaylab', sudo=True)
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'chain', 'inet', 'relaylab', 'input', '{ type filter hook input priority 0 ; policy accept ; }', sudo=True)
+        nft = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False)
+    if 'iifname "%s"' % n['tap'] not in nft.stdout:
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'rule', 'inet', 'relaylab', 'input', 'iifname', '"%s"' % n['tap'], 'ip', 'daddr', '!=', n['host_ip'], 'drop', sudo=True)
     if args.slot and sh('systemctl', 'is-active', n['front_unit'], check=False).stdout.strip() != 'active':
         sh('systemd-run', '--unit=' + n['front_unit'], '-p', 'User=relaylab', '-p', 'Group=relaylab', '-p', 'NetworkNamespacePath=/run/netns/' + NETNS,
            '-p', 'MemoryMax=128M', '-p', 'Environment=FRONT_LISTEN=%s:3128' % n['host_ip'], '-p', 'Environment=PROXY_SOCKET=/run/relay-egress/core.sock',
@@ -307,6 +318,8 @@ def cmd_build(args):
     if gdir.exists(): die('guest exists: %s (destroy it first)' % args.name)
     FLEET.mkdir(parents=True, exist_ok=True); os.chmod(FLEET, 0o700)
     net = slot_net(args.slot)
+    for other in sorted((FLEET / 'guests').glob('*/spec.json')) if (FLEET / 'guests').exists() else []:
+        if json.loads(other.read_text()).get('slot') == args.slot: die('slot %d is already used by %s' % (args.slot, other.parent.name))
     gdir.mkdir(parents=True); os.chmod(gdir, 0o770)
     root = gdir / 'root.img'; results = gdir / 'results.img'
     sh('cp', '--sparse=always', str(BASE / BASE_ROOT), str(root)); sh('cp', '--sparse=always', str(BASE / 'results.img'), str(results))
@@ -384,7 +397,7 @@ ID={name}; G={gdir}; A={assets}; J={jail}
 R=$J/{fc}/$ID/root
 rm -rf $J/{fc}/$ID; mkdir -p $R
 cp --sparse=always $A/vmlinux-6.1.102 $R/vmlinux
-chown {uid}:{gid} $G/root.img $G/results.img; chmod 664 $G/root.img $G/results.img
+chown {uid}:{gid} $G/root.img $G/results.img; chmod 660 $G/root.img $G/results.img
 ln $G/root.img $R/root.img; ln $G/results.img $R/results.img
 cp --sparse=always {base}/inject.img $R/inject.img
 cp $G/fc-config.json $R/cfg.json
@@ -392,10 +405,15 @@ cp $G/fc-config.json $R/cfg.json
 chown {uid}:{gid} $R/vmlinux $R/inject.img $R/cfg.json $R/fc.log
 : > $G/serial.log; chown {owner} $G/serial.log
 ( $A/jailer-v1.10.1-x86_64 --id $ID --exec-file $A/{fc} --uid {uid} --gid {gid} --chroot-base-dir $J --netns /run/netns/{ns} --new-pid-ns -- --config-file /cfg.json 2>&1 | stdbuf -o0 head -c 8388608 >> $G/serial.log ) &
-for i in $(seq 1 50); do pgrep -f "firecracker.*--id $ID" >/dev/null && break; sleep 0.2; done
-while pgrep -f "firecracker.*--id $ID" >/dev/null; do sleep 0.5; done
+for i in $(seq 1 50); do pgrep -f "firecracker.*--id $ID( |$)" >/dev/null && break; sleep 0.2; done
+while pgrep -f "firecracker.*--id $ID( |$)" >/dev/null; do sleep 0.5; done
 wait || true
-cp $R/fc.log $G/fc.log; chown {owner} $G/fc.log
+'''
+
+POSTSTOP = '''#!/bin/bash
+# Runs on every stop, including a kill that ends launch.sh early: keep the VMM log, drop the jail (and its disk hard links).
+J={jail}; ID={name}; G={gdir}
+cp $J/{fc}/$ID/root/fc.log $G/fc.log 2>/dev/null && chown {owner} $G/fc.log
 rm -rf $J/{fc}/$ID
 '''
 
@@ -432,17 +450,22 @@ def cmd_start(args):
     script = gdir / 'launch.sh'
     script.write_text(LAUNCH.format(name=args.name, gdir=gdir, assets=ASSETS, jail=JAIL, fc=FIRECRACKER, uid=FC_UID, gid=FC_GID, base=BASE, ns=NETNS, owner=owner))
     script.chmod(0o750)
+    post = gdir / 'poststop.sh'
+    post.write_text(POSTSTOP.format(name=args.name, gdir=gdir, jail=JAIL, fc=FIRECRACKER, owner=owner)); post.chmod(0o750)
     sh('systemd-run', '--unit=' + unit(args.name), '-p', 'MemoryMax=%dM' % args.mem_max, '-p', 'MemoryHigh=%dM' % (args.mem_max - 250), '-p', 'TasksMax=256',
-       '-p', 'CPUQuota=100%', '-p', 'RuntimeMaxSec=%d' % args.runtime_sec, '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=10', 'bash', str(script), sudo=True)
-    time.sleep(2)
-    print(json.dumps({'started': args.name, 'unit': unit(args.name), 'active': active(args.name)}))
+       '-p', 'CPUQuota=100%', '-p', 'RuntimeMaxSec=%d' % args.runtime_sec, '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=10', '-p', 'ExecStopPost=/bin/bash %s' % post, 'bash', str(script), sudo=True)
+    running = False
+    for _ in range(40):  # the unit is active as soon as launch.sh runs; wait for the VMM itself
+        if sh('pgrep', '-f', 'firecracker.*--id %s( |$)' % args.name, check=False).stdout.strip(): running = True; break
+        time.sleep(0.5)
+    print(json.dumps({'started': args.name, 'unit': unit(args.name), 'active': active(args.name) and running}))
     return 0
 
 
 def cmd_stop(args):
     sh('systemctl', 'stop', unit(args.name), sudo=True, check=False)
     for _ in range(20):
-        if not sh('pgrep', '-f', 'firecracker.*--id ' + args.name, check=False).stdout.strip(): break
+        if not sh('pgrep', '-f', 'firecracker.*--id %s( |$)' % args.name, check=False).stdout.strip(): break
         time.sleep(0.5)
     sh('systemctl', 'reset-failed', unit(args.name), sudo=True, check=False)
     print(json.dumps({'stopped': args.name}))
@@ -473,6 +496,7 @@ def require_stopped(name):
 
 def cmd_upgrade(args):
     """Install another release next to the current one and point the service at it. Roll back by running it with the old --sha."""
+    if not LABEL_RE.match(args.sha): die('--sha must be a release label of letters, digits, dot, dash or underscore')
     spec = load_spec(args.name); gdir = require_stopped(args.name)
     release = Path(args.release)
     for needed in ('pwa/server.mjs', 'deploy/relay-handoff'):
@@ -512,6 +536,9 @@ def cmd_restore(args):
     if not (src / 'root.img').is_file(): die('not a backup: %s' % src)
     for part in ('root.img', 'results.img'):
         sh('cp', '--sparse=always', '--remove-destination', str(src / part), str(gdir / part))  # new inode: no stale hard links
+    if (src / 'spec.json').is_file(): shutil.copy2(src / 'spec.json', gdir / 'spec.json')  # the manifest must match the image
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('restored image did not verify: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
     print(json.dumps({'restored': args.name, 'from': str(src)}))
     return 0
 
