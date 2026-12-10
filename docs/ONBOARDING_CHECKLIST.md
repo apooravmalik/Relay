@@ -70,11 +70,11 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [ ] E10 — Explain unsupported system dependencies, services and volumes (RLY-008)
 
 ## F. Agents and development interface
-- [ ] F01 — Owner-scoped Connect Codex flow (designed, RLY-029)
-- [ ] F02 — Official device-code authentication, cancellation and retry (designed)
+- [~] F01 — Owner-scoped Connect Codex flow. Built (`5d11575`, PWA home-screen card) and used for a real device login on the Firecracker guest (10 Dec). The account had no Codex entitlement, so no AI turn has run.
+- [~] F02 — Official device-code authentication, cancellation and retry. Device-code login completed through the PWA on the guest; cancel, retry, expiry and sign-out are covered by unit tests but not yet exercised by a person on the guest.
 - [~] F03 — Bring-your-own AI credentials; no bundled inference
 - [ ] F04 — Manual coding and terminal without Codex authentication
-- [ ] F05 — AI coding gated on appropriate provider authentication
+- [ ] F05 — AI coding gated on appropriate provider authentication. Finding: the card reports "Signed in" for an account that cannot use Codex; add an entitlement check before enabling AI tasks.
 - [ ] F06 — Import selected skills, instructions, preferences and MCP settings
 - [ ] F07 — Separate secure agent credential migration policy
 - [~] F08 — Persistent sessions with reconnect and recovery. V1.4 implemented; acceptance (RLY-023) open.

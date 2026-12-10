@@ -210,3 +210,9 @@ Record time lost, manual steps, whether it needed root or the user, and a fix id
 - Root-cause fix: the launcher (`launch12.sh`) hard-links the guest's disks into the jail instead of copying them in and out, so guest writes (certificate, Tailscale state, logs) land in the host file and survive a kill or timeout. It also removes the 8 GB copy per boot and most of the memory pressure.
 - Rules for the onboarding script: never discard a guest disk that holds a certificate; request the certificate once per guest and persist it; use a unique, stable hostname per guest; set the hostname inside the guest before `serve`; budget at most a handful of boots per hostname per week until the certificate persists.
 - The desktop (shared node) learned the new name after a short delay; use `getent hosts <name>` to confirm before opening it in a browser.
+
+## 15. Run log: Connect Codex in the PWA (10 Dec 2026)
+
+- The Connect Codex card (commit `5d11575`) produced a verification link and one-time code on the guest; the owner completed the device login in a browser and the PWA reported signed in. This is the first real run of the owner-scoped flow (P2).
+- Friction: the signed-in account did not include Codex, so AI tasks cannot run. "Signed in" only proves ChatGPT authentication, not Codex entitlement. The card should check entitlement (for example through the app-server account read or a cheap probe) and say so, instead of leaving the user to find out on the first task.
+- P4 (real Codex turn) is blocked until an eligible account or an API-key login is used.
