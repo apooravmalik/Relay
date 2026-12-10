@@ -216,3 +216,26 @@ Record time lost, manual steps, whether it needed root or the user, and a fix id
 - The Connect Codex card (commit `5d11575`) produced a verification link and one-time code on the guest; the owner completed the device login in a browser and the PWA reported signed in. This is the first real run of the owner-scoped flow (P2).
 - Friction: the signed-in account did not include Codex, so AI tasks cannot run. "Signed in" only proves ChatGPT authentication, not Codex entitlement. The card should check entitlement (for example through the app-server account read or a cheap probe) and say so, instead of leaving the user to find out on the first task.
 - P4 (real Codex turn) is blocked until an eligible account or an API-key login is used.
+
+## 16. Run log: SSH path and transfer phases on the guest (10 Dec 2026)
+
+Setup added to the persistent guest disk (`root.g1.img`): key-only sshd on loopback (`10-relay-beta.conf`, `ssh.socket` listens on 127.0.0.1:22), `relay` user shell changed from `nologin` to `/bin/bash`, `authorized_keys` for a new dedicated test key (`~/.ssh/relay_beta_ed25519`), `relay-handoff` helper linked at `~/.relay-v0/bin` with an env file pointing at the guest's own registry and controller state (RLY-024), two seeded sample workspaces (`plain-sample` with a synthetic `.env`; `git-sample` with a staged change, a different worktree change and an untracked file), and `tailscale serve --bg --tcp=2222 tcp://127.0.0.1:22`.
+
+| Phase | Result |
+| --- | --- |
+| SSH over `serve --tcp` in userspace mode | PASS. Strict host-key checking against the fingerprint the guest printed on its console (`SHA256:IvpMMUfz…`). Desktop alias `relay-beta-1` added to `~/.ssh/config` with a separate known-hosts file. |
+| P7 plain pull | PASS. Dry run, then apply into a new folder; SHA-256 of `.env`, `README.md`, `hello.txt` match the guest. |
+| P7 plain push | PASS. Edit plus a new file pushed (2 files); guest copy matches by SHA-256. |
+| P8 conflict | PASS. Same file edited on both sides: `pull --update` and `push` dry runs both report `CONFLICT` for `hello.txt`; the real push is refused (`push_failed: CONFLICT`); both copies unchanged (hashes before and after identical). Plain folders have no merge command, so the user must reconcile by hand. Not tested: a pull during an active Codex turn (no turn could run). |
+| P9 Git pull | PASS. HEAD, index blob id, staged vs worktree split and the untracked file all match the guest. Repeat Git push/merge not run. |
+| P4 Codex turn | STUB. The signed-in ChatGPT account has no Codex access. |
+| P3, P5, P6 (PWA workspaces, API, changes/diff) | Pending the owner's browser check. |
+
+Friction found:
+1. The `relay` account had no login shell, so every SSH command failed with "This account is currently not available". The helper path needs a real shell for the service user (or a forced-command design).
+2. The `relay` CLI finds hosts only through `~/.ssh/config` aliases (or Lima), so onboarding must write a Host block and a pinned known-hosts entry; the host-key fingerprint must reach the tester through a trusted channel (here: guest console / operator).
+3. sshd is socket-activated on Ubuntu 24.04; `ListenAddress` is ignored, so the loopback binding needs a `ssh.socket` drop-in.
+4. Host keys did not exist in the image (cloud-init disabled): generate them at first boot with `ssh-keygen -A` and print the fingerprint for pinning.
+5. The first pull copies `.env` with no consent prompt (checklist C10).
+6. Plain-folder conflicts only say `CONFLICT`; there is no guided resolution (checklist D05).
+7. The dry run for `pull --update` and `push` is separate and easy to skip; a single `relay status` view would help.

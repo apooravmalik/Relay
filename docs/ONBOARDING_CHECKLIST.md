@@ -19,7 +19,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [~] B03 — Separate guest disk, identity, services and credentials. Persistent disk works; guest registry (RLY-024) verified only for initial imports.
 - [~] B04 — Enforce CPU, RAM, disk and process limits. cgroup delegation exists; per-guest limits not enforced or measured.
 - [ ] B05 — Automated, versioned Relay installation (provisioner is a design only, RLY-028)
-- [~] B06 — Private networking and secure device enrollment. Guest joined the beta tailnet as a tagged node (userspace networking, DERP only, no `tailscale0`) and the desktop pinged it (47–78 ms). `tailscale serve` for the PWA, SSH path and the per-tester enrollment flow are not done.
+- [~] B06 — Private networking and secure device enrollment. SSH over `tailscale serve --tcp` and the PWA over `serve --https` both work in userspace mode (10 Dec).  Guest joined the beta tailnet as a tagged node (userspace networking, DERP only, no `tailscale0`) and the desktop pinged it (47–78 ms). `tailscale serve` for the PWA, SSH path and the per-tester enrollment flow are not done.
 - [ ] B07 — Provisioning progress, health checks, retries and cleanup
 - [ ] B08 — Capacity admission and waitlist fallback
 - [ ] B09 — Start, stop, backup, restore and teardown
@@ -45,7 +45,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 ## D. Workspace continuity and reliability
 - [x] D01 — Preserve committed, staged, unstaged and untracked files
 - [x] D02 — Preserve selected ignored runtime/configuration files
-- [~] D03 — Verified plain and Git round-trip handoffs. Exercised over SSH; release-level acceptance open.
+- [~] D03 — Verified plain and Git round-trip handoffs. Exercised over SSH; on the Firecracker guest (10 Dec): plain pull and push and a Git pull verified by hash, conflict refusal verified. Repeat Git handoff and release-level acceptance open.
 - [~] D04 — Atomic publication, checkpoints and durable writer ownership. Atomic exchange and SQLite reservations merged; writer fence deployment validation pending.
 - [~] D05 — Conflict detection and reviewed merge recovery. Reviewed history workflow exists; plain repeat pulls refuse divergence.
 - [ ] D06 — Incremental, resumable transfers (RLY-017 planned)
