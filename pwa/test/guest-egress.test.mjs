@@ -372,11 +372,13 @@ test('end to end through the front relay; idle tunnels are closed', async () => 
 // ---------------------------------------------------------------------------
 // Front relay listen address
 
-test('front relay accepts only host addresses inside 192.168.253.0/30', () => {
+test('front relay accepts only /30 host addresses inside 192.168.253.0/24', () => {
   assert.deepEqual(parseFrontListen('192.168.253.1:3128'), { host: '192.168.253.1', port: 3128 });
   assert.deepEqual(parseFrontListen('192.168.253.2:8080'), { host: '192.168.253.2', port: 8080 });
   assert.deepEqual(parseFrontListen(), { host: '192.168.253.1', port: 3128 });
-  for (const bad of ['192.168.253.0:3128', '192.168.253.3:3128', '192.168.253.4:3128', '192.168.252.1:3128', '127.0.0.1:3128', '0.0.0.0:3128', '8.8.8.8:3128', '10.0.0.1:3128', '[::1]:3128', 'localhost:3128', '192.168.253.1', '192.168.253.1:0', '192.168.253.1:70000', ':3128']) {
+  assert.deepEqual(parseFrontListen('192.168.253.5:3128'), { host: '192.168.253.5', port: 3128 });
+  assert.deepEqual(parseFrontListen('192.168.253.6:3128'), { host: '192.168.253.6', port: 3128 });
+  for (const bad of ['192.168.253.0:3128', '192.168.253.3:3128', '192.168.253.4:3128', '192.168.253.7:3128', '192.168.254.1:3128', '192.168.252.1:3128', '127.0.0.1:3128', '0.0.0.0:3128', '8.8.8.8:3128', '10.0.0.1:3128', '[::1]:3128', 'localhost:3128', '192.168.253.1', '192.168.253.1:0', '192.168.253.1:70000', ':3128']) {
     assert.throws(() => parseFrontListen(bad), (error) => error.code === 'FRONT_LISTEN_REFUSED', bad);
   }
 });

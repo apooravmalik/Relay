@@ -16,14 +16,14 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 ## B. Infrastructure and provisioning
 - [ ] B01 — Choose Relay-hosted infrastructure or BYOVM. BYOVM is the current path and the fallback.
 - [~] B02 — Qualify isolated guest runtime on current infrastructure. **Decided: Firecracker first, QEMU fallback (ADR 0001, 10 Dec).** Firecracker passed persistence (F0), jailer/netns network (F1), guest build, Relay install (service refuses to start without key file) and the Tailscale join. Incus dropped. Open: Relay login, Codex turns and transfer phases P1–P9 have not run inside the guest; no per-guest limits or capacity numbers.
-- [~] B03 — Separate guest disk, identity, services and credentials. Persistent disk, own registry and helper state (RLY-024), own Tailscale identity and access key verified on one guest (10 Dec); no second guest yet.
-- [~] B04 — Enforce CPU, RAM, disk and process limits. cgroup delegation exists; per-guest limits not enforced or measured.
-- [ ] B05 — Automated, versioned Relay installation (provisioner is a design only, RLY-028)
+- [x] B03 — Separate guest disk, identity, services and credentials. Two guests ran at once with their own disk, tailnet identity, host key, partition file, access key and SSH key; each refused the other's credentials (campaign, 10 Dec).
+- [~] B04 — Enforce CPU, RAM, disk and process limits. Enforced per guest with cgroup caps (1450 MiB, 100% CPU, 256 tasks) and an 8 GiB disk; measured 0.7-0.8 GiB per guest, two guests plus production fit on the 3.9 GiB host (about 2.2 GiB left). Disk-full behaved correctly. OOM and fork-bomb behaviour not tested.
+- [~] B05 — Automated, versioned Relay installation. `deploy/relay-admin/relay-admin build` creates a guest from a pinned release in 7 s with no hand edits and verifies the image. The base image (OS, Node, Tailscale, age, Codex) is still built by hand and no release manifest exists.
 - [~] B06 — Private networking and secure device enrollment. SSH over `tailscale serve --tcp` and the PWA over `serve --https` both work in userspace mode (10 Dec).  Guest joined the beta tailnet as a tagged node (userspace networking, DERP only, no `tailscale0`) and the desktop pinged it (47–78 ms). `tailscale serve` for the PWA, SSH path and the per-tester enrollment flow are not done.
-- [ ] B07 — Provisioning progress, health checks, retries and cleanup
+- [~] B07 — Provisioning progress, health checks, retries and cleanup. Boot progress and health are reported to the console and results disk, a failed build leaves no half-built guest, and teardown is verified. No retry logic and no progress shown to a tester.
 - [ ] B08 — Capacity admission and waitlist fallback
-- [~] B09 — Start, stop, backup, restore and teardown. Start, stop and teardown were done by hand on one guest, with persistent hard-linked disks (10 Dec). Backup and restore are not done, and nothing is scripted.
-- [~] B10 — Cross-tenant and host-access isolation tests. F1 checked guest reachability only; E2E run used one guest, beta tailnet still allow-all.
+- [x] B09 — Start, stop, backup, restore and teardown. All five scripted and exercised (full cycles, a kill/restart, a verified backup and restore, teardowns with no leftovers; fixes after review were exercised on the host only). Backups are not scheduled.
+- [x] B10 — Cross-tenant and host-access isolation tests. Default-deny policy applied (10 Dec). With two guests running each saw 0 tailnet peers, could not reach the other guest, the operator, the host gateway, the other slot's proxy or the internet directly, and accepted only its own credentials. Limits: one host; the tailnet probes have no positive control; the other-slot proxy probe was blocked by the guest's own routing, and a per-slot firewall rule added after review enforces it but has not been probed live.
 - [ ] B11 — BYOVM installation and diagnostics
 - [ ] B12 — Clearly disclose development-only hosted environment policy
 
@@ -34,7 +34,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [x] C04 — Create a new project directly from phone
 - [~] C05 — One-command versioned NPX installation. Private tarball and packaging check exist; `npx` open (RLY-013).
 - [ ] C06 — Expiring, owner-bound desktop pairing
-- [~] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` implemented and fake-SSH tested (local tools incl. `age`, SSH classification, helper, version, disk, workspaces) with consent-gated `relay setup-host`; live guest run pending. Legacy `relay doctor` unchanged.
+- [x] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` passed live (exit 0, no warnings) in 2 recorded cycles, and `ssh.pinned` caught an overriding `Host *` block in tests. The nologin and changed-host-key cases were only fake-SSH tested.
 - [ ] C08 — Project discovery within approved directories
 - [~] C09 — Transfer preview, exclusions and estimated size. Preview shows destination, exclusions, blockers; size estimate unconfirmed.
 - [~] C10 — Explicit consent before transferring secrets. Push and pull now list sensitive files (names and sizes) and need a typed `yes`; non-interactive runs need `--include-secrets`. Opt-out through `.relayignore` is manual: writing it on one side after pairing causes POLICY_MISMATCH, and on a plain folder a push would delete the file on the VM. Automatic opt-out needs a policy design decision.
@@ -46,12 +46,12 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [x] D01 — Preserve committed, staged, unstaged and untracked files
 - [x] D02 — Preserve selected ignored runtime/configuration files
 - [~] D03 — Verified plain and Git round-trip handoffs. Exercised over SSH; on the Firecracker guest (10 Dec): plain pull and push and a Git pull verified by hash, conflict refusal verified. Repeat Git handoff and release-level acceptance open.
-- [~] D04 — Atomic publication, checkpoints and durable writer ownership. Atomic exchange and SQLite reservations merged; writer fence deployment validation pending.
+- [~] D04 — Atomic publication, checkpoints and durable writer ownership. Atomic exchange and SQLite reservations merged; the writer fence refused a pull during live writes on a real guest (10 Dec). Deployment validation under a live Codex turn pending.
 - [~] D05 — Conflict detection and reviewed merge recovery. Reviewed history workflow exists; plain repeat pulls refuse divergence.
 - [ ] D06 — Incremental, resumable transfers (RLY-017 planned)
 - [~] D07 — Encrypted recovery artifacts and safe rollback. Merged in PR #31; deployment/platform validation remains.
 - [x] D08 — Fix staged-blob stale-offset failure (#39). Fixed locally 7 Dec 2026 with regression test.
-- [~] D09 — Test network interruptions, disk exhaustion and concurrent writers. Fault-injection fixtures exist; disk-full and concurrent writers unproven.
+- [~] D09 — Test network interruptions, disk exhaustion and concurrent writers. Live on a guest: disk full (push fails clearly, workspace intact, `--resume` completes after space is freed) and a concurrent writer (pull refused with `writer_conflict`, nothing partial left). Network interruption not tested live.
 - [~] D10 — Validate native Linux and macOS; qualify Windows support. Linux only.
 - [ ] D11 — Consistent supported database backup and restoration (RLY-021)
 - [ ] D12 — Export workspace and environment manifest
@@ -100,7 +100,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [ ] G11 — Compress dormant free workspaces for 60-day retention
 - [ ] G12 — Recurring reminder emails before expiry
 - [ ] G13 — Export during dormancy/cooldown without using development allowance
-- [~] G14 — Secure deletion, revocation and residual artifact cleanup. Manual teardown removed disks, keys and desktop access (10 Dec); node deletion and provider session revocation still need an operator.
+- [~] G14 — Secure deletion, revocation and residual artifact cleanup. `relay-admin destroy` removes disks, backups, jail and proxy slot, and the serial, journal and boot logs were scanned for secrets (none found; the VMM log is now kept so it can be scanned next run). Ephemeral tailnet nodes stay listed offline for a long time, and reusable auth keys need manual revocation.
 
 ## H. Activation, retention and rewards
 - [ ] H01 — Ask users what they want to accomplish
@@ -134,11 +134,11 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 
 ## J. Beta release and validation
 - [ ] J01 — Establish fresh main-branch test baseline (last recorded, Nov: 27 Python / 42 PWA tests; stale)
-- [ ] J02 — Deploy reviewed release and verify rollback path
-- [ ] J03 — Provision two independent disposable test environments
-- [ ] J04 — Test access boundaries using independent credentials
+- [~] J02 — Deploy reviewed release and verify rollback path. Upgrade and rollback were exercised between two copies of the same release (service switched each time); data-unchanged was not proven by that run. Production deployment not exercised.
+- [x] J03 — Provision two independent disposable test environments. Two guests (slots 0 and 1) provisioned, run together, killed, restarted and destroyed.
+- [x] J04 — Test access boundaries using independent credentials. Each guest refused the other's access key, session cookie and SSH key; host keys differ.
 - [ ] J05 — Complete real phone-to-VM-to-desktop workflow
-- [ ] J06 — Confirm no silent data loss in supported handoffs
+- [~] J06 — Confirm no silent data loss in supported handoffs. Hash and Git-state checks matched in 2 recorded cycles, and the disk-full and writer cases behaved correctly; repeat Git handoff and merge not run.
 - [ ] J07 — Test export, restore and offboarding
 - [ ] J08 — Onboard one or two external developer testers
 - [ ] J09 — Observe onboarding friction and genuine repeat usage

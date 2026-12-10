@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Operator provisioner for Relay managed-beta guests (Firecracker). Runs on the Relay VM host.
+
+Replaces the hand-edited disk images of the first E2E run (docs/research/managed-beta/FIRECRACKER_E2E_RESULTS.md).
+Secrets are only ever taken from files (never argv, env or stdin), written into the guest image and
+removed from the host staging area. The manifest (spec.json) holds no secrets.
+
+  relay-admin doctor
+  relay-admin net-up   --slot N
+  relay-admin build    --name NAME --slot N --release DIR --sha SHA --key-record FILE --ssh-pubkey FILE --authkey FILE
+  relay-admin start    --name NAME [--authkey FILE] [--mem-max MiB] [--runtime-sec S]
+  relay-admin stop     --name NAME
+  relay-admin status   [--name NAME]
+  relay-admin destroy  --name NAME
+
+State root: ~/relay-fleet (override RELAY_FLEET). Base images: ~/guest-build (override RELAY_BASE_DIR).
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path.home()
+FLEET = Path(os.environ.get('RELAY_FLEET', HOME / 'relay-fleet'))
+BASE = Path(os.environ.get('RELAY_BASE_DIR', HOME / 'guest-build'))
+BASE_ROOT = os.environ.get('RELAY_BASE_ROOT', 'root.relay-installed.img')
+ASSETS = Path('/srv/relaylab/assets')
+JAIL = Path('/srv/relaylab/jail')
+NETNS = 'relaylab'
+FC_UID, FC_GID = 997, 993  # relaylab:kvm, owner of the firecracker process and of the guest disks
+NAME_RE = re.compile(r'^relay-[a-z0-9][a-z0-9-]{1,30}$')
+SHA_RE = re.compile(r'^[0-9a-f]{7,40}$')
+LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,39}$')  # release label: a commit id or a short name
+MAX_SLOT = 15
+TAG = 'tag:relay-beta'
+FIRECRACKER = 'firecracker-v1.10.1-x86_64'
+
+
+def die(message, code=1):
+    print('relay-admin: ' + message, file=sys.stderr)
+    sys.exit(code)
+
+
+def sh(*cmd, check=True, sudo=False, capture=True, **kw):
+    cmd = (['sudo', '-n'] if sudo else []) + list(cmd)
+    done = subprocess.run(cmd, capture_output=capture, text=True, **kw)
+    if check and done.returncode: die('%s failed: %s' % (' '.join(shlex.quote(c) for c in cmd[:4]), (done.stderr or done.stdout).strip()[:300]))
+    return done
+
+
+# ---- addressing: one /30 per slot, slot 0 is the original rlab0 ----
+def slot_net(slot):
+    if not isinstance(slot, int) or not 0 <= slot <= MAX_SLOT: die('slot must be between 0 and %d' % MAX_SLOT)
+    base = 4 * slot
+    return {'tap': 'rlab%d' % slot, 'host_ip': '192.168.253.%d' % (base + 1), 'guest_ip': '192.168.253.%d' % (base + 2),
+            'mac': 'AA:FC:00:00:00:%02X' % (2 + base), 'front_unit': 'relay-egress-front-s%d' % slot if slot else 'relay-egress-front2'}
+
+
+def guest_dir(name): return FLEET / 'guests' / name
+
+
+def load_spec(name):
+    path = guest_dir(name) / 'spec.json'
+    if not path.is_file(): die('unknown guest: %s' % name)
+    return json.loads(path.read_text())
+
+
+# ---- debugfs command builder ----
+class Image:
+    """Collect debugfs commands; every write sets owner and mode explicitly."""
+
+    def __init__(self): self.cmds = []; self.stage = Path(tempfile.mkdtemp(prefix='.stage.', dir=FLEET)); os.chmod(self.stage, 0o700); self.n = 0
+
+    def mkdir(self, path, mode=0o755, uid=0, gid=0):
+        self.cmds += ['mkdir ' + path, 'sif %s uid %d' % (path, uid), 'sif %s gid %d' % (path, gid), 'sif %s mode 0%o' % (path, 0o40000 | mode)]
+
+    def put(self, path, data, mode=0o644, uid=0, gid=0):
+        self.n += 1
+        src = self.stage / ('f%04d' % self.n)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(src, flags, 0o600), 'wb') as handle: handle.write(data if isinstance(data, bytes) else data.encode())
+        self.cmds += ['rm ' + path, 'write %s %s' % (src, path), 'sif %s uid %d' % (path, uid), 'sif %s gid %d' % (path, gid), 'sif %s mode 0%o' % (path, 0o100000 | mode)]
+
+    def link(self, path, target): self.cmds += ['rm ' + path, 'symlink %s %s' % (path, target)]
+    def raw(self, line): self.cmds.append(line)
+
+    def apply(self, image):
+        script = self.stage / 'cmds'
+        script.write_text('\n'.join(self.cmds) + '\n')
+        log = sh('debugfs', '-w', '-f', str(script), str(image), check=False)
+        errors = [line for line in (log.stdout + log.stderr).splitlines()
+                  if re.search(r'(?i)(error|failed|no space|not enough)', line) and not re.search(r'(?i)File not found|ext2fs_unlink|already exists|File exists', line)]
+        return errors
+
+    def cleanup(self): shutil.rmtree(self.stage, ignore_errors=True)
+
+
+def read_back(image, path):
+    done = sh('debugfs', '-R', 'cat ' + path, str(image), check=False)
+    return done.stdout
+
+
+def stat_mode(image, path):
+    out = sh('debugfs', '-R', 'stat ' + path, str(image), check=False).stdout
+    mode = re.search(r'Mode:\s+(\d+)', out); user = re.search(r'User:\s+(\d+)\s+Group:\s+(\d+)', out)
+    return (mode.group(1), user.group(1), user.group(2)) if mode and user else None
+
+
+# ---- templates ----
+def network_unit(net):
+    return '[Match]\nName=eth0\n\n[Network]\nAddress=%s/30\nDHCP=no\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nDNSSEC=no\nLLMNR=no\nMulticastDNS=no\n' % net['guest_ip']
+
+
+def proxy_dropin(net):
+    p = 'http://%s:3128' % net['host_ip']
+    return '[Service]\nEnvironment=HTTPS_PROXY=%s\nEnvironment=HTTP_PROXY=%s\nEnvironment=NO_PROXY=127.0.0.1,localhost,::1\n' % (p, p)
+
+
+def pwa_unit(sha, net):
+    p = 'http://%s:3128' % net['host_ip']
+    return f'''[Unit]
+Description=Relay test PWA (access-key mode, test guest only)
+After=network.target relay-guest-firstboot.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/relay/{sha}
+EnvironmentFile=/etc/relay-test-pwa.env
+Environment=RELAY_SYSTEMD_UNIT=relay-test-pwa.service
+Environment=HTTPS_PROXY={p}
+Environment=HTTP_PROXY={p}
+Environment=NO_PROXY=127.0.0.1,localhost,::1
+ExecStart=/usr/local/bin/node /opt/relay/{sha}/pwa/server.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/relay/.relay-test
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+
+BOOT_SERVICE = '''[Unit]
+Description=Relay guest boot: sshd, sample workspaces, tailnet join, serve
+After=tailscaled.service relay-test-pwa.service relay-guest-results.service network.target
+Wants=tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/relay-guest-boot.sh
+Restart=no
+
+[Install]
+WantedBoot=multi-user.target
+'''.replace('WantedBoot', 'WantedBy')
+
+
+def boot_script(name, sha):
+    return f'''#!/bin/bash
+# Relay guest boot (generated by relay-admin). Prints RTS| lines to the serial console; never prints keys.
+HOST={name}
+SHA={sha}
+K=/etc/relay-test/tailscale-authkey
+say() {{ echo "RTS|$*" > /dev/ttyS0; echo "RTS|$*" >> /mnt/results/boot.log 2>/dev/null; }}
+say "boot host=$HOST uptime=$(cut -d' ' -f1 /proc/uptime)"
+ssh-keygen -A >/dev/null 2>&1
+systemctl daemon-reload; systemctl restart ssh.socket 2>/dev/null; systemctl start ssh.service 2>/dev/null
+say "SSHFP: $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>&1 | cut -c1-120)"
+say "sshd listen: $(ss -ltn 2>/dev/null | grep -c '127.0.0.1:22 ') loopback, $(ss -ltn 2>/dev/null | grep -c '0.0.0.0:22 ') all"
+runuser -u relay -- /usr/local/sbin/relay-seed.sh; say "seed rc=$? workspaces=$(ls /home/relay/.relay-test/workspaces 2>&1 | tr '\\n' ' ')"
+for i in $(seq 1 60); do systemctl is-active -q tailscaled && tailscale status >/dev/null 2>&1; [ $? -le 1 ] && break; sleep 1; done
+STATE=$(tailscale status --json 2>/dev/null | jq -r .BackendState 2>/dev/null)
+say "tailscaled=$(systemctl is-active tailscaled) backend=${{STATE:-none}}"
+if [ "$STATE" != Running ] && [ -s $K ]; then
+  OUT=$(timeout 150 tailscale up --auth-key=file:$K --hostname=$HOST --advertise-tags={TAG} --ssh=false --accept-dns=false --timeout=120s 2>&1); RC=$?
+  say "tailscale up rc=$RC $(echo "$OUT" | tr '\\n' ' ' | cut -c1-200)"
+fi
+[ -e $K ] && {{ shred -u $K 2>/dev/null || rm -f $K; sync; say "authkey removed: $(ls $K 2>&1 | cut -c1-60)"; }}
+for i in $(seq 1 90); do [ "$(tailscale status --json 2>/dev/null | jq -r .BackendState 2>/dev/null)" = Running ] && break; sleep 1; done
+say "backend wait ${{i}}s"
+say "SELF: $(tailscale status --json 2>/dev/null | jq -c '{{host:.Self.HostName,dns:.Self.DNSName,tags:.Self.Tags,certdomains:.CertDomains,ips:.Self.TailscaleIPs}}')"
+OUT=$(timeout 120 tailscale serve --bg --https=443 http://127.0.0.1:4388 2>&1); say "serve https rc=$? $(echo "$OUT" | tr '\\n' ' ' | cut -c1-300)"
+OUT=$(timeout 60 tailscale serve --bg --tcp=2222 tcp://127.0.0.1:22 2>&1); say "serve tcp rc=$? $(echo "$OUT" | tr '\\n' ' ' | cut -c1-200)"
+
+# Optional isolation probes: /etc/relay-test/probe.txt lines "<kind> <host> <port> <label>", kind = ts (tailnet) or ip (direct).
+if [ -s /etc/relay-test/probe.txt ]; then
+  while read -r kind phost pport label; do
+    [ -z "$kind" ] && continue
+    S=$(date +%s.%N)
+    ERR=
+    if [ "$kind" = ts ]; then timeout 6 tailscale nc "$phost" "$pport" </dev/null >/tmp/probe.out 2>&1; RC=$?; ERR=$(head -c 90 /tmp/probe.out | tr '\\n' ' ')
+    else timeout 6 bash -c "exec 3<>/dev/tcp/$phost/$pport" 2>/dev/null; RC=$?; fi
+    E=$(date +%s.%N)
+    say "PROBE $label $kind $phost:$pport rc=$RC secs=$(printf '%.1f' $(echo "$E - $S" | bc)) err=[$ERR]"
+  done < /etc/relay-test/probe.txt
+  say "PROBE peers=$(tailscale status --json 2>/dev/null | jq '.Peer // {{}} | length')"
+  say "PROBE done"
+fi
+
+while true; do
+  say "HEALTH pwa=$(systemctl is-active relay-test-pwa) code=$(curl -s -o /dev/null -w %{{http_code}} http://127.0.0.1:4388/api/health) ts=$(tailscale status --json 2>/dev/null | jq -r .BackendState)"
+  sleep 30
+done
+'''
+
+
+SEED = r'''#!/bin/bash
+# Runs as the relay user at boot. Idempotent: helper link and two sample workspaces.
+set -u
+SHA=%(sha)s; W=/home/relay/.relay-test/workspaces
+mkdir -p /home/relay/.relay-v0/bin "$W"
+ln -sfn /opt/relay/$SHA/deploy/relay-handoff /home/relay/.relay-v0/bin/relay-handoff
+cp -f /opt/relay/relay-handoff.env /home/relay/.relay-v0/bin/relay-handoff.env 2>/dev/null
+if [ ! -d "$W/plain-sample" ]; then
+  mkdir -p "$W/plain-sample" && cd "$W/plain-sample"
+  printf 'hello from the guest\n' > hello.txt; printf '# Plain sample\n' > README.md; printf 'SECRET_FOR_TEST=1\n' > .env
+fi
+if [ ! -d "$W/git-sample/.git" ]; then
+  mkdir -p "$W/git-sample" && cd "$W/git-sample"
+  git init -q -b main && git config user.email relay-beta@example.invalid && git config user.name "Relay Beta"
+  printf 'line1\n' > app.txt; git add app.txt; git commit -qm "initial"
+  printf 'line1\nstaged\n' > app.txt; git add app.txt; printf 'line1\nstaged\nworktree\n' > app.txt; printf 'new\n' > untracked.txt
+fi
+printf '{"roots":["%%s/plain-sample","%%s/git-sample"]}\n' "$W" "$W" > /home/relay/.relay-test/workspaces.json
+'''
+
+SSHD_CONF = '# Relay beta guest: key-only, loopback-only sshd (published by tailscale serve --tcp).\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers relay\n'
+SSH_SOCKET = '[Socket]\nListenStream=\nListenStream=127.0.0.1:22\n'
+HANDOFF_ENV = 'RELAY_WORKSPACE_REGISTRY_FILE=/home/relay/.relay-test/workspaces.json\nRELAY_CONTROLLER_STATE_DIR=/home/relay/.relay-test/controller\n'
+TAILSCALED_DEFAULT = 'PORT="41641"\nFLAGS="--tun=userspace-networking"\nTS_NO_LOGS_NO_SUPPORT=true\n'
+
+
+def add_tree(image, root, dest, skip=('.git', 'node_modules', '__pycache__', 'test')):
+    """Mirror a release directory under dest, files root:root, executables 0755."""
+    image.mkdir(dest)
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith('test'))
+        rel = os.path.relpath(current, root)
+        base = dest if rel == '.' else dest + '/' + rel
+        if rel != '.': image.mkdir(base)
+        for file in sorted(files):
+            source = Path(current) / file
+            if source.is_symlink(): continue
+            mode = 0o755 if os.access(source, os.X_OK) else 0o644
+            image.put(base + '/' + file, source.read_bytes(), mode)
+
+
+# ---- commands ----
+def cmd_doctor(args):
+    problems = []
+    for tool in ('debugfs', 'e2fsck', 'ip', 'systemd-run', 'jq'):
+        if not shutil.which(tool): problems.append('missing tool: ' + tool)
+    for path in (BASE / BASE_ROOT, BASE / 'inject.img', BASE / 'results.img'):
+        if not path.is_file(): problems.append('missing base: %s' % path)
+    if sh('ip', 'netns', 'list', check=False).stdout.find(NETNS) < 0: problems.append('netns %s missing (run net-up)' % NETNS)
+    mem = int(re.search(r'MemAvailable:\s+(\d+)', Path('/proc/meminfo').read_text()).group(1)) // 1024
+    disk = shutil.disk_usage(FLEET if FLEET.exists() else HOME).free // 2**20
+    print(json.dumps({'ok': not problems, 'problems': problems, 'mem_available_mib': mem, 'disk_free_mib': disk, 'guests': sorted(p.name for p in (FLEET / 'guests').glob('*')) if (FLEET / 'guests').exists() else []}))
+    return 1 if problems else 0
+
+
+def cmd_net_up(args):
+    n = slot_net(args.slot)
+    if NETNS not in sh('ip', 'netns', 'list', check=False).stdout: sh('ip', 'netns', 'add', NETNS, sudo=True)
+    links = sh('ip', 'netns', 'exec', NETNS, 'ip', '-br', 'link', sudo=True).stdout
+    if n['tap'] not in links:
+        sh('ip', 'netns', 'exec', NETNS, 'ip', 'tuntap', 'add', n['tap'], 'mode', 'tap', 'user', str(FC_UID), 'group', str(FC_GID), sudo=True)
+        sh('ip', 'netns', 'exec', NETNS, 'ip', 'addr', 'add', n['host_ip'] + '/30', 'dev', n['tap'], sudo=True)
+    sh('ip', 'netns', 'exec', NETNS, 'ip', 'link', 'set', n['tap'], 'up', sudo=True)
+    sh('ip', 'netns', 'exec', NETNS, 'sysctl', '-q', 'net.ipv4.ip_forward=0', sudo=True)
+    # A guest may only talk to its own host address: the weak-host model would otherwise accept traffic for any local address.
+    nft = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False)
+    if nft.returncode:
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'table', 'inet', 'relaylab', sudo=True)
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'chain', 'inet', 'relaylab', 'input', '{ type filter hook input priority 0 ; policy accept ; }', sudo=True)
+        nft = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False)
+    if 'iifname "%s"' % n['tap'] not in nft.stdout:
+        sh('ip', 'netns', 'exec', NETNS, 'nft', 'add', 'rule', 'inet', 'relaylab', 'input', 'iifname', '"%s"' % n['tap'], 'ip', 'daddr', '!=', n['host_ip'], 'drop', sudo=True)
+    if args.slot and sh('systemctl', 'is-active', n['front_unit'], check=False).stdout.strip() != 'active':
+        sh('systemd-run', '--unit=' + n['front_unit'], '-p', 'User=relaylab', '-p', 'Group=relaylab', '-p', 'NetworkNamespacePath=/run/netns/' + NETNS,
+           '-p', 'MemoryMax=128M', '-p', 'Environment=FRONT_LISTEN=%s:3128' % n['host_ip'], '-p', 'Environment=PROXY_SOCKET=/run/relay-egress/core.sock',
+           '/usr/local/bin/node', '/usr/local/lib/relay-egress/front-relay.mjs', sudo=True)
+    print(json.dumps({'slot': args.slot, **{k: n[k] for k in ('tap', 'host_ip', 'guest_ip')}}))
+    return 0
+
+
+def cmd_build(args):
+    if not NAME_RE.match(args.name): die('name must match %s' % NAME_RE.pattern)
+    if not SHA_RE.match(args.sha): die('--sha must be a hex commit id')
+    release = Path(args.release)
+    for needed in ('pwa/server.mjs', 'relay', 'deploy/relay-handoff', 'package.json'):
+        if not (release / needed).exists(): die('release is missing %s' % needed)
+    for path in (args.key_record, args.ssh_pubkey, args.authkey):
+        if not Path(path).is_file(): die('file not found: %s' % path)
+    record = Path(args.key_record).read_text().strip()
+    if not record.startswith('scrypt$'): die('--key-record is not a scrypt record')
+    authkey = Path(args.authkey).read_text().strip()
+    if not authkey.startswith('tskey-'): die('--authkey does not look like a Tailscale key')
+    gdir = guest_dir(args.name)
+    if gdir.exists(): die('guest exists: %s (destroy it first)' % args.name)
+    FLEET.mkdir(parents=True, exist_ok=True); os.chmod(FLEET, 0o700)
+    net = slot_net(args.slot)
+    for other in sorted((FLEET / 'guests').glob('*/spec.json')) if (FLEET / 'guests').exists() else []:
+        if json.loads(other.read_text()).get('slot') == args.slot: die('slot %d is already used by %s' % (args.slot, other.parent.name))
+    gdir.mkdir(parents=True); os.chmod(gdir, 0o770)
+    root = gdir / 'root.img'; results = gdir / 'results.img'
+    sh('cp', '--sparse=always', str(BASE / BASE_ROOT), str(root)); sh('cp', '--sparse=always', str(BASE / 'results.img'), str(results))
+    image = Image()
+    try:
+        add_tree(image, release, '/opt/relay/' + args.sha)
+        image.put('/opt/relay/relay-handoff.env', HANDOFF_ENV)
+        image.put('/etc/systemd/system/relay-test-pwa.service', pwa_unit(args.sha, net))
+        image.link('/etc/systemd/system/multi-user.target.wants/relay-test-pwa.service', '/etc/systemd/system/relay-test-pwa.service')
+        image.put('/etc/relay-test/key.scrypt', record + '\n', 0o600, 1001, 988)
+        # The PWA refuses to start unless partition_id == sha256(machine-id + salt) (pwa/lib/access-key.mjs partitionIdFor).
+        machine_id, salt = secrets.token_hex(16), secrets.token_hex(32)
+        partition = {'partition_id': hashlib.sha256((machine_id + salt).encode()).hexdigest(), 'salt': salt}
+        image.put('/etc/relay-test-partition', json.dumps(partition) + '\n', 0o644)
+        image.put('/etc/relay-test/tailscale-authkey', authkey, 0o600)
+        image.put('/etc/default/tailscaled', TAILSCALED_DEFAULT)
+        image.mkdir('/etc/systemd/system/tailscaled.service.d')
+        image.put('/etc/systemd/system/tailscaled.service.d/10-proxy.conf', proxy_dropin(net))
+        image.link('/etc/systemd/system/multi-user.target.wants/tailscaled.service', '/lib/systemd/system/tailscaled.service')
+        image.put('/etc/systemd/network/10-eth0.network', network_unit(net))
+        image.put('/etc/machine-id', machine_id + '\n')
+        image.put('/etc/hostname', args.name + '\n')
+        image.put('/usr/local/sbin/relay-guest-boot.sh', boot_script(args.name, args.sha), 0o755)
+        image.put('/etc/systemd/system/relay-guest-boot.service', BOOT_SERVICE)
+        image.link('/etc/systemd/system/multi-user.target.wants/relay-guest-boot.service', '/etc/systemd/system/relay-guest-boot.service')
+        image.put('/usr/local/sbin/relay-seed.sh', SEED % {'sha': args.sha}, 0o755)
+        image.mkdir('/etc/ssh/sshd_config.d')
+        image.put('/etc/ssh/sshd_config.d/10-relay-beta.conf', SSHD_CONF)
+        image.mkdir('/etc/systemd/system/ssh.socket.d')
+        image.put('/etc/systemd/system/ssh.socket.d/listen.conf', SSH_SOCKET)
+        image.mkdir('/home/relay/.ssh', 0o700, 1001, 988)
+        image.put('/home/relay/.ssh/authorized_keys', Path(args.ssh_pubkey).read_text().strip() + '\n', 0o600, 1001, 988)
+        passwd = read_back(root, '/etc/passwd')
+        shell = re.sub(r'^(relay:.*):/usr/sbin/nologin$', r'\1:/bin/bash', passwd, flags=re.M)
+        if 'relay:x:1001:988::/home/relay:/bin/bash' not in shell: die('unexpected /etc/passwd layout in the base image')
+        image.put('/etc/passwd', shell, 0o644)
+        errors = image.apply(root)
+        if errors: die('debugfs reported errors: %s' % errors[:3])
+        problems = []
+        for path, want in (('/etc/relay-test/key.scrypt', ('0600', '1001', '988')), ('/etc/relay-test/tailscale-authkey', ('0600', '0', '0')),
+                           ('/home/relay/.ssh/authorized_keys', ('0600', '1001', '988')), ('/usr/local/sbin/relay-guest-boot.sh', ('0755', '0', '0')),
+                           ('/opt/relay/%s/pwa/server.mjs' % args.sha, ('0644', '0', '0')), ('/opt/relay/%s/deploy/relay-handoff' % args.sha, ('0755', '0', '0'))):
+            got = stat_mode(root, path)
+            if got != want: problems.append('%s: %s != %s' % (path, got, want))
+        if read_back(root, '/etc/relay-test/key.scrypt').strip() != record: problems.append('key record round trip failed')
+        if sh('e2fsck', '-fn', str(root), check=False).returncode: problems.append('e2fsck reports problems')
+        if problems: die('image verification failed: %s' % problems)
+    except BaseException:
+        shutil.rmtree(gdir, ignore_errors=True)  # never leave a half-built guest behind
+        raise
+    finally:
+        image.cleanup()
+    spec = {'schema_version': 1, 'name': args.name, 'slot': args.slot, 'sha': args.sha, 'net': {k: net[k] for k in ('tap', 'host_ip', 'guest_ip', 'mac')},
+            'tag': TAG, 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'dns_name': None}
+    (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
+    print(json.dumps({'built': args.name, 'slot': args.slot, 'sha': args.sha, 'root_used': sh('du', '-sh', str(root)).stdout.split()[0]}))
+    return 0
+
+
+def firecracker_config(spec):
+    n = spec['net']
+    return {'boot-source': {'kernel_image_path': '/vmlinux', 'boot_args': 'console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw fstab=no cloud-init=disabled'},
+            'drives': [{'drive_id': 'rootfs', 'path_on_host': '/root.img', 'is_root_device': True, 'is_read_only': False, 'cache_type': 'Writeback', 'io_engine': 'Sync'},
+                       {'drive_id': 'inject', 'path_on_host': '/inject.img', 'is_root_device': False, 'is_read_only': True, 'io_engine': 'Sync'},
+                       {'drive_id': 'results', 'path_on_host': '/results.img', 'is_root_device': False, 'is_read_only': False, 'cache_type': 'Writeback', 'io_engine': 'Sync'}],
+            'machine-config': {'vcpu_count': 1, 'mem_size_mib': 1024, 'smt': False},
+            'network-interfaces': [{'iface_id': 'eth0', 'host_dev_name': n['tap'], 'guest_mac': n['mac']}],
+            'logger': {'log_path': '/fc.log', 'level': 'Info', 'show_level': True, 'show_log_origin': False}}
+
+
+LAUNCH = '''#!/bin/bash
+# Generated by relay-admin: runs as root under systemd-run. Hard-links the guest disks into the jail so writes persist.
+set -eu
+ID={name}; G={gdir}; A={assets}; J={jail}
+R=$J/{fc}/$ID/root
+rm -rf $J/{fc}/$ID; mkdir -p $R
+cp --sparse=always $A/vmlinux-6.1.102 $R/vmlinux
+chown {uid}:{gid} $G/root.img $G/results.img; chmod 660 $G/root.img $G/results.img
+ln $G/root.img $R/root.img; ln $G/results.img $R/results.img
+cp --sparse=always {base}/inject.img $R/inject.img
+cp $G/fc-config.json $R/cfg.json
+: > $R/fc.log
+chown {uid}:{gid} $R/vmlinux $R/inject.img $R/cfg.json $R/fc.log
+: > $G/serial.log; chown {owner} $G/serial.log
+( $A/jailer-v1.10.1-x86_64 --id $ID --exec-file $A/{fc} --uid {uid} --gid {gid} --chroot-base-dir $J --netns /run/netns/{ns} --new-pid-ns -- --config-file /cfg.json 2>&1 | stdbuf -o0 head -c 8388608 >> $G/serial.log ) &
+for i in $(seq 1 50); do pgrep -f "firecracker.*--id $ID( |$)" >/dev/null && break; sleep 0.2; done
+while pgrep -f "firecracker.*--id $ID( |$)" >/dev/null; do sleep 0.5; done
+wait || true
+'''
+
+POSTSTOP = '''#!/bin/bash
+# Runs on every stop, including a kill that ends launch.sh early: keep the VMM log, drop the jail (and its disk hard links).
+J={jail}; ID={name}; G={gdir}
+cp $J/{fc}/$ID/root/fc.log $G/fc.log 2>/dev/null && chown {owner} $G/fc.log
+rm -rf $J/{fc}/$ID
+'''
+
+
+def unit(name): return 'rlab-' + name
+
+
+def active(name): return sh('systemctl', 'is-active', unit(name), check=False).stdout.strip() == 'active'
+
+
+def cmd_start(args):
+    spec = load_spec(args.name); gdir = guest_dir(args.name)
+    if active(args.name): die('guest already running')
+    cmd_net_up(argparse.Namespace(slot=spec['slot']))
+    # A killed guest leaves an unreplayed journal; replay it first or the guest would undo the edits below at boot.
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('e2fsck failed on the guest image: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
+    if args.authkey:
+        key = Path(args.authkey).read_text().strip()
+        if not key.startswith('tskey-'): die('--authkey does not look like a Tailscale key')
+        image = Image()
+        try:
+            image.put('/etc/relay-test/tailscale-authkey', key, 0o600)
+            if image.apply(gdir / 'root.img'): die('could not place the auth key')
+        finally: image.cleanup()
+    probe = Image()
+    try:
+        if args.probe_file: probe.put('/etc/relay-test/probe.txt', Path(args.probe_file).read_text(), 0o644)
+        else: probe.raw('rm /etc/relay-test/probe.txt')
+        probe.apply(gdir / 'root.img')
+    finally: probe.cleanup()
+    (gdir / 'fc-config.json').write_text(json.dumps(firecracker_config(spec)))
+    owner = '%d:%d' % (os.getuid(), os.getgid())
+    script = gdir / 'launch.sh'
+    script.write_text(LAUNCH.format(name=args.name, gdir=gdir, assets=ASSETS, jail=JAIL, fc=FIRECRACKER, uid=FC_UID, gid=FC_GID, base=BASE, ns=NETNS, owner=owner))
+    script.chmod(0o750)
+    post = gdir / 'poststop.sh'
+    post.write_text(POSTSTOP.format(name=args.name, gdir=gdir, jail=JAIL, fc=FIRECRACKER, owner=owner)); post.chmod(0o750)
+    sh('systemd-run', '--unit=' + unit(args.name), '-p', 'MemoryMax=%dM' % args.mem_max, '-p', 'MemoryHigh=%dM' % (args.mem_max - 250), '-p', 'TasksMax=256',
+       '-p', 'CPUQuota=100%', '-p', 'RuntimeMaxSec=%d' % args.runtime_sec, '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=10', '-p', 'ExecStopPost=/bin/bash %s' % post, 'bash', str(script), sudo=True)
+    running = False
+    for _ in range(40):  # the unit is active as soon as launch.sh runs; wait for the VMM itself
+        if sh('pgrep', '-f', 'firecracker.*--id %s( |$)' % args.name, check=False).stdout.strip(): running = True; break
+        time.sleep(0.5)
+    print(json.dumps({'started': args.name, 'unit': unit(args.name), 'active': active(args.name) and running}))
+    return 0
+
+
+def cmd_stop(args):
+    sh('systemctl', 'stop', unit(args.name), sudo=True, check=False)
+    for _ in range(20):
+        if not sh('pgrep', '-f', 'firecracker.*--id %s( |$)' % args.name, check=False).stdout.strip(): break
+        time.sleep(0.5)
+    sh('systemctl', 'reset-failed', unit(args.name), sudo=True, check=False)
+    print(json.dumps({'stopped': args.name}))
+    return 0
+
+
+def cmd_status(args):
+    names = [args.name] if args.name else sorted(p.name for p in (FLEET / 'guests').glob('*')) if (FLEET / 'guests').exists() else []
+    out = []
+    for name in names:
+        spec = load_spec(name); serial = guest_dir(name) / 'serial.log'
+        text = serial.read_text(errors='replace') if serial.exists() else ''
+        health = re.findall(r'RTS\|HEALTH[^\n]*', text)
+        self_line = re.findall(r'RTS\|SELF: ([^\n]*)', text)
+        out.append({'name': name, 'slot': spec['slot'], 'sha': spec['sha'], 'running': active(name), 'last_health': health[-1] if health else None,
+                    'self': json.loads(self_line[-1]) if self_line and self_line[-1].startswith('{') else None})
+    print(json.dumps(out))
+    return 0
+
+
+def require_stopped(name):
+    if active(name): die('stop the guest first: relay-admin stop --name %s' % name)
+    gdir = guest_dir(name)
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('e2fsck failed: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
+    return gdir
+
+
+def cmd_upgrade(args):
+    """Install another release next to the current one and point the service at it. Roll back by running it with the old --sha."""
+    if not LABEL_RE.match(args.sha): die('--sha must be a release label of letters, digits, dot, dash or underscore')
+    spec = load_spec(args.name); gdir = require_stopped(args.name)
+    release = Path(args.release)
+    for needed in ('pwa/server.mjs', 'deploy/relay-handoff'):
+        if not (release / needed).exists(): die('release is missing %s' % needed)
+    existing = sh('debugfs', '-R', 'ls /opt/relay/' + args.sha, str(gdir / 'root.img'), check=False).stdout
+    image = Image()
+    try:
+        if 'server.mjs' not in sh('debugfs', '-R', 'ls /opt/relay/%s/pwa' % args.sha, str(gdir / 'root.img'), check=False).stdout:
+            add_tree(image, release, '/opt/relay/' + args.sha)
+        image.put('/etc/systemd/system/relay-test-pwa.service', pwa_unit(args.sha, spec['net']))
+        image.put('/usr/local/sbin/relay-seed.sh', SEED % {'sha': args.sha}, 0o755)
+        errors = image.apply(gdir / 'root.img')
+        if errors: die('debugfs reported errors: %s' % errors[:3])
+        if args.sha not in read_back(gdir / 'root.img', '/etc/systemd/system/relay-test-pwa.service'): die('unit was not updated')
+    finally: image.cleanup()
+    previous, spec['sha'] = spec['sha'], args.sha
+    (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
+    print(json.dumps({'upgraded': args.name, 'from': previous, 'to': args.sha}))
+    return 0
+
+
+def cmd_backup(args):
+    gdir = require_stopped(args.name)
+    dest = FLEET / 'backups' / args.name / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    dest.mkdir(parents=True, mode=0o700)
+    for part in ('root.img', 'results.img', 'spec.json'): sh('cp', '--sparse=always', str(gdir / part), str(dest / part))
+    check = sh('e2fsck', '-fn', str(dest / 'root.img'), check=False)
+    if check.returncode: die('backup copy did not verify: %s' % check.stdout[-200:])
+    print(json.dumps({'backup': str(dest), 'verified': True}))
+    return 0
+
+
+def cmd_restore(args):
+    gdir = guest_dir(args.name)
+    if active(args.name): die('stop the guest first')
+    src = Path(args.backup)
+    if not (src / 'root.img').is_file(): die('not a backup: %s' % src)
+    for part in ('root.img', 'results.img'):
+        sh('cp', '--sparse=always', '--remove-destination', str(src / part), str(gdir / part))  # new inode: no stale hard links
+    if (src / 'spec.json').is_file(): shutil.copy2(src / 'spec.json', gdir / 'spec.json')  # the manifest must match the image
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('restored image did not verify: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
+    print(json.dumps({'restored': args.name, 'from': str(src)}))
+    return 0
+
+
+def cmd_destroy(args):
+    spec = load_spec(args.name)
+    cmd_stop(args)
+    sh('rm', '-rf', str(JAIL / FIRECRACKER / args.name), sudo=True, check=False)
+    shutil.rmtree(guest_dir(args.name), ignore_errors=True)
+    shutil.rmtree(FLEET / 'backups' / args.name, ignore_errors=True)  # backups carry the guest identity too
+    if spec['slot'] and args.release_slot:
+        n = slot_net(spec['slot'])
+        sh('systemctl', 'stop', n['front_unit'], sudo=True, check=False)
+        sh('ip', 'netns', 'exec', NETNS, 'ip', 'link', 'del', n['tap'], sudo=True, check=False)
+    print(json.dumps({'destroyed': args.name, 'manual': ['delete the node in the tailnet admin console if it is still listed', 'remove desktop SSH aliases and pinned keys for this guest']}))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='relay-admin', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True)
+    sub.add_parser('doctor')
+    s = sub.add_parser('net-up'); s.add_argument('--slot', type=int, required=True)
+    s = sub.add_parser('build')
+    for a in ('--name', '--release', '--sha', '--key-record', '--ssh-pubkey', '--authkey'): s.add_argument(a, required=True)
+    s.add_argument('--slot', type=int, required=True)
+    s = sub.add_parser('start'); s.add_argument('--name', required=True); s.add_argument('--authkey'); s.add_argument('--probe-file')
+    s.add_argument('--mem-max', type=int, default=1450); s.add_argument('--runtime-sec', type=int, default=3600)
+    s = sub.add_parser('stop'); s.add_argument('--name', required=True)
+    s = sub.add_parser('status'); s.add_argument('--name')
+    s = sub.add_parser('upgrade'); s.add_argument('--name', required=True); s.add_argument('--release', required=True); s.add_argument('--sha', required=True)
+    s = sub.add_parser('backup'); s.add_argument('--name', required=True)
+    s = sub.add_parser('restore'); s.add_argument('--name', required=True); s.add_argument('--backup', required=True)
+    s = sub.add_parser('destroy'); s.add_argument('--name', required=True); s.add_argument('--release-slot', action='store_true')
+    args = p.parse_args(argv)
+    if getattr(args, 'name', None) and not NAME_RE.match(args.name): die('invalid guest name')
+    return {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy, 'upgrade': cmd_upgrade, 'backup': cmd_backup, 'restore': cmd_restore}[args.command](args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

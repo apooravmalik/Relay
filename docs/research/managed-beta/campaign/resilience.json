@@ -1,0 +1,172 @@
+{
+  "guest": "relay-beta-r102239",
+  "sha": "d26db2e",
+  "ok": true,
+  "checks": [
+    {
+      "check": "setup: build",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "setup: start",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "setup: join",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "setup: ssh",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "setup: PWA healthy (checked inside the guest)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "wrong keys: 401s, then 429",
+      "ok": true,
+      "detail": "['401', '401', '401', '401', '401', '429', '429']"
+    },
+    {
+      "check": "correct key works after the window",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "crashed (SIGKILL) PWA restarts on its own",
+      "ok": true,
+      "detail": "9.4s"
+    },
+    {
+      "check": "pull during concurrent writes",
+      "ok": true,
+      "detail": "refused cleanly: : \"writer_conflict\", \"message\": \"External writer activity interrupted the handoff. Stop writers and inspect recovery.\"}\n"
+    },
+    {
+      "check": "disk filled",
+      "ok": true,
+      "detail": "98% used"
+    },
+    {
+      "check": "PWA stays up with a full disk",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "guest disk really full",
+      "ok": true,
+      "detail": "0 KiB free"
+    },
+    {
+      "check": "push to a full guest fails clearly",
+      "ok": true,
+      "detail": "n device: '/home/relay/.relay-v0/batch-pushes'\"}\nrelay: pause independent editors, watchers and database writers until publication finishes\n"
+    },
+    {
+      "check": "guest workspace intact after failed write",
+      "ok": true,
+      "detail": "line1 | staged | worktree"
+    },
+    {
+      "check": "recovers after space is freed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "new push is held until the failed one is resumed",
+      "ok": true,
+      "detail": "ersion\": 1, \"error\": \"push_failed\", \"message\": \"RECOVERY_REQUIRED: resume the pending push first.\"}\n"
+    },
+    {
+      "check": "--resume completes the interrupted push",
+      "ok": true,
+      "detail": "ba3b3c5ded4daa.age\", \"remote_recovery_path\": \"/home/relay/.relay-v0/artifacts/vm-d65bcb72cd2c4ce0baba3b3c5ded4daa.age\"}\n"
+    },
+    {
+      "check": "guest has the pushed content after resume",
+      "ok": true,
+      "detail": "edited while the guest disk is full"
+    },
+    {
+      "check": "restart after a kill: healthy again",
+      "ok": true,
+      "detail": "31.4s after start"
+    },
+    {
+      "check": "data identical after the kill",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "login works after the restart",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "upgrade installs a second release",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "service runs from the new release",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "login works on the upgraded release",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "rollback to the first release",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "service back on the original release",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "data unchanged by upgrade and rollback",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "backup verified",
+      "ok": true,
+      "detail": "{\"backup\": \"/home/relay/relay-fleet/backups/relay-beta-r102239/20261210T171513Z\", \"verified\": true}\n"
+    },
+    {
+      "check": "restore from backup",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "restored guest has the backed-up state",
+      "ok": true,
+      "detail": "marker-before-backup | ls: cannot access 'later.txt': No such file or directory"
+    },
+    {
+      "check": "restored guest kept its tailnet identity",
+      "ok": true,
+      "detail": "relay-beta-r102239.tailde561a.ts.net"
+    },
+    {
+      "check": "no key, record or private key in guest logs",
+      "ok": true,
+      "detail": "{'serial.log': 0, 'heartbeat.log': 0, 'journal-export.txt': 0, 'boot.log': 0}"
+    },
+    {
+      "check": "teardown removed guest, backups and processes",
+      "ok": true,
+      "detail": "['/home/relay/relay-fleet/backups:', '/home/relay/relay-fleet/guests:', '0']"
+    }
+  ]
+}

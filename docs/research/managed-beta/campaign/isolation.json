@@ -1,0 +1,302 @@
+{
+  "names": {
+    "A": "relay-beta-i102221a",
+    "B": "relay-beta-i102221b"
+  },
+  "checks": [
+    {
+      "check": "build relay-beta-i102221a",
+      "ok": true,
+      "detail": "{\"built\": \"relay-beta-i102221a\", \"slot\": 0, \"sha\": \"d26db2e\", \"root_used\": \"2.3G\"}\n"
+    },
+    {
+      "check": "build relay-beta-i102221b",
+      "ok": true,
+      "detail": "{\"built\": \"relay-beta-i102221b\", \"slot\": 1, \"sha\": \"d26db2e\", \"root_used\": \"2.3G\"}\n"
+    },
+    {
+      "check": "start relay-beta-i102221a",
+      "ok": true,
+      "detail": "1\", \"guest_ip\": \"192.168.253.2\"}\n{\"started\": \"relay-beta-i102221a\", \"unit\": \"rlab-relay-beta-i102221a\", \"active\": true}\n"
+    },
+    {
+      "check": "start relay-beta-i102221b",
+      "ok": true,
+      "detail": "5\", \"guest_ip\": \"192.168.253.6\"}\n{\"started\": \"relay-beta-i102221b\", \"unit\": \"rlab-relay-beta-i102221b\", \"active\": true}\n"
+    },
+    {
+      "check": "both guests joined with their own identity",
+      "ok": true,
+      "detail": "{'A': ('relay-beta-i102221a.tailde561a.ts.net', '100.74.62.88'), 'B': ('relay-beta-i102221b.tailde561a.ts.net', '100.117.97.61')}"
+    },
+    {
+      "check": "two guests up at once in 29s",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "production unchanged with two guests running",
+      "ok": true,
+      "detail": "['580301', '401']"
+    },
+    {
+      "check": "restart relay-beta-i102221a from saved identity",
+      "ok": true,
+      "detail": ".168.253.2\"}\n{\"started\": \"relay-beta-i102221a\", \"unit\": \"rlab-relay-beta-i102221a\", \"active\": true}\n"
+    },
+    {
+      "check": "restart relay-beta-i102221b from saved identity",
+      "ok": true,
+      "detail": ".168.253.6\"}\n{\"started\": \"relay-beta-i102221b\", \"unit\": \"rlab-relay-beta-i102221b\", \"active\": true}\n"
+    },
+    {
+      "check": "A kept its identity across a kill",
+      "ok": true,
+      "detail": "relay-beta-i102221a.tailde561a.ts.net."
+    },
+    {
+      "check": "A cannot reach other-guest-pwa",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach other-guest-ssh",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach operator-ssh",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach operator-https",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach other-guest-local-proxy",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach other-slot-front",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A cannot reach host-gateway-ssh",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A probe own-front-CONTROL (must connect)",
+      "ok": true,
+      "detail": "rc=0"
+    },
+    {
+      "check": "A cannot reach direct-internet",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "A probes completed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "B kept its identity across a kill",
+      "ok": true,
+      "detail": "relay-beta-i102221b.tailde561a.ts.net."
+    },
+    {
+      "check": "B cannot reach other-guest-pwa",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B cannot reach other-guest-ssh",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B cannot reach operator-ssh",
+      "ok": true,
+      "detail": "rc=1 0.1s"
+    },
+    {
+      "check": "B cannot reach operator-https",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B cannot reach other-guest-local-proxy",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B cannot reach other-slot-front",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B cannot reach host-gateway-ssh",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B probe own-front-CONTROL (must connect)",
+      "ok": true,
+      "detail": "rc=0"
+    },
+    {
+      "check": "B cannot reach direct-internet",
+      "ok": true,
+      "detail": "rc=1 0.0s"
+    },
+    {
+      "check": "B probes completed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "A: own access key signs in",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "B: own access key signs in",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "A refuses the other guest's access key",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "A refuses the other guest's session cookie",
+      "ok": true,
+      "detail": "401"
+    },
+    {
+      "check": "B refuses the other guest's access key",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "B refuses the other guest's session cookie",
+      "ok": true,
+      "detail": "401"
+    },
+    {
+      "check": "A accepts its own SSH key",
+      "ok": true,
+      "detail": "relay-beta-i102221a"
+    },
+    {
+      "check": "A refuses the other guest's SSH key",
+      "ok": true,
+      "detail": "relay@relay-beta-i102221a.tailde561a.ts.net: Permission denied (publickey)."
+    },
+    {
+      "check": "B accepts its own SSH key",
+      "ok": true,
+      "detail": "relay-beta-i102221b"
+    },
+    {
+      "check": "B refuses the other guest's SSH key",
+      "ok": true,
+      "detail": "relay@relay-beta-i102221b.tailde561a.ts.net: Permission denied (publickey)."
+    },
+    {
+      "check": "guests have different host keys",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "teardown left no guest or firecracker process",
+      "ok": true,
+      "detail": "['0']"
+    }
+  ],
+  "host_resources_two_guests": "Mem:            3915        1448         141           4        2621        2467\nrelay-beta-i102221a 822MiB\nrelay-beta-i102221b 697MiB\n 16:53:08 up 34 days, 20:54,  3 users,  load average: 0.29, 0.36, 0.28",
+  "probes_A": {
+    "other-guest-pwa": [
+      1,
+      0.0
+    ],
+    "other-guest-ssh": [
+      1,
+      0.0
+    ],
+    "operator-ssh": [
+      1,
+      0.0
+    ],
+    "operator-https": [
+      1,
+      0.0
+    ],
+    "other-guest-local-proxy": [
+      1,
+      0.0
+    ],
+    "other-slot-front": [
+      1,
+      0.0
+    ],
+    "host-gateway-ssh": [
+      1,
+      0.0
+    ],
+    "own-front-CONTROL": [
+      0,
+      0.0
+    ],
+    "direct-internet": [
+      1,
+      0.0
+    ]
+  },
+  "probes_B": {
+    "other-guest-pwa": [
+      1,
+      0.0
+    ],
+    "other-guest-ssh": [
+      1,
+      0.0
+    ],
+    "operator-ssh": [
+      1,
+      0.1
+    ],
+    "operator-https": [
+      1,
+      0.0
+    ],
+    "other-guest-local-proxy": [
+      1,
+      0.0
+    ],
+    "other-slot-front": [
+      1,
+      0.0
+    ],
+    "host-gateway-ssh": [
+      1,
+      0.0
+    ],
+    "own-front-CONTROL": [
+      0,
+      0.0
+    ],
+    "direct-internet": [
+      1,
+      0.0
+    ]
+  },
+  "host_resources_after_restart": "Mem:            3915        1678         109           4        2422        2236\nrelay-beta-i102221a 684MiB\nrelay-beta-i102221b 687MiB",
+  "ok": true
+}
