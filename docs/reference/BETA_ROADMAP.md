@@ -4,8 +4,10 @@
 The [current roadmap](../future.md) prioritizes research for two managed,
 isolated instances, with this approach available as the fallback.
 
-Updated 7 November 2026. This is a proposed sequence, not a statement that
-the listed work is complete. The existing detailed checklists remain in
+Originally drafted 7 November 2026; reconciled 8 November 2026. This is a
+proposed sequence, not a statement that the listed work is complete. The
+phone-led RAG exercise and first import have since been tested; see
+[current progress](CURRENT_PROGRESS.md). The detailed checklists remain in
 [PWA_NEXT_STEPS.md](PWA_NEXT_STEPS.md) and
 [RELAY_OPEN_PROBLEMS.md](RELAY_OPEN_PROBLEMS.md).
 
@@ -39,8 +41,8 @@ storage boundaries, quotas, auditability and isolation testing.
 
 ## Milestone 2: make conversation and streaming dependable
 
-- [ ] Review and test existing uncommitted UI/streaming changes; determine
-  what is already fixed before implementing more.
+- [ ] Review the remaining streaming and reconnect gaps against the current
+  deployed UI and phone-test findings before implementing more.
 - [ ] Verify current Codex behavior on browser disconnect and controller or
   app-server restart. Track turns server-side where supported, enforce a
   single writer, and make lifecycle and failure states explicit.
@@ -60,8 +62,10 @@ storage boundaries, quotas, auditability and isolation testing.
 - [ ] Test staged, unstaged, binary, untracked, renamed and ignored files,
   divergent commits, concurrent edits and interrupted transfers on supported
   systems. Provide a safe dry-run and a recovery guide.
-- [ ] Show the user what will transfer; improve secret detection and document
-  that ignored files and environment state are not transferred automatically.
+- [ ] Show the user what will transfer and manage the lifecycle of intentionally
+  included private files. First import includes ignored files and project data;
+  complete environment reconstruction and external-volume transfer remain open.
+  Follow [the data policy](VM_WORKSPACE_DATA_POLICY.md).
 
 ## Milestone 4: self-hosted beta onboarding and operations
 

@@ -1,9 +1,21 @@
 # VM workspace pull: implementation design
 
 **Date:** 8 November 2026  
-**Status:** Proposed implementation; no new transfer code deployed  
+**Status:** Historical design proposal; first-import code is implemented  
 **Related:** [testing PRD](RELAY_TESTING_PRD.md), RLY-003, RLY-012 and RLY-014 in
 [the open-problems log](RELAY_OPEN_PROBLEMS.md).
+
+> **Current status, 8 November 2026:** The CLI now implements an initial VM
+> workspace import and was tested on Linux, including a real plain RAG workspace
+> and a Qdrant snapshot restore. This document records the original proposal,
+> not a guarantee that every protocol detail or release test below is complete.
+> In particular, current Git reconstruction uses exported index blobs rather
+> than the proposed dirty patches; symlinks are rejected; export expiry/quota
+> and automatic writer coordination are not implemented; and macOS/Windows
+> remain unverified. [Current progress](CURRENT_PROGRESS.md) describes the
+> implementation and evidence. [Workspace data policy](VM_WORKSPACE_DATA_POLICY.md)
+> supersedes the original exclusion and secret-blocking rules in section 7:
+> ignored files, `.env`, keys and database artifacts are intentionally included.
 
 ## 1. User contract
 
