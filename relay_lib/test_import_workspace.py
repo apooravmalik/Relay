@@ -50,10 +50,11 @@ class ImportPreviewTests(unittest.TestCase):
             yield artifacts.decrypt_archive(path, store, Path(temporary))
 
     def run_relay(self, *args):
-        return subprocess.run([str(RELAY), 'pull', *args], env=self.env, capture_output=True, text=True)
+        # These tests are about transfers, not consent; consent has its own tests (test_consent.py).
+        return subprocess.run([str(RELAY), 'pull', '--include-secrets', *args], env=self.env, capture_output=True, text=True)
 
     def run_push(self, project, path, *extra):
-        return subprocess.run([str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--file', path, '--json', *extra], env=self.env, capture_output=True, text=True)
+        return subprocess.run([str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--file', path, '--json', '--include-secrets', *extra], env=self.env, capture_output=True, text=True)
 
     def enable_managed_handoffs(self):
         controller = self.base / 'controller'
@@ -206,7 +207,7 @@ class ImportPreviewTests(unittest.TestCase):
         project = self.dest / 'source'
         (project / 'first').write_text('new')
         (project / 'second').write_text('new')
-        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json']
+        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json', '--include-secrets']
         preview = subprocess.run([*command, '--dry-run'], env=self.env, capture_output=True, text=True)
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertEqual(json.loads(preview.stdout)['local_changes'], {'first':'modified', 'second':'modified'})
@@ -227,7 +228,7 @@ class ImportPreviewTests(unittest.TestCase):
         (project / '.env').write_text('TOKEN=new')
         (project / 'newdir').mkdir()
         (project / 'newdir' / 'large').write_bytes(b'x' * (11 * 1024 * 1024))
-        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json']
+        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json', '--include-secrets']
         pushed = subprocess.run(command, env=self.env, capture_output=True, text=True)
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertNotIn('TOKEN=', pushed.stdout + pushed.stderr)
@@ -402,7 +403,7 @@ class ImportPreviewTests(unittest.TestCase):
         project = self.dest / 'source'
         (project / 'one').write_text('new')
         (project / 'two').write_text('new')
-        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json']
+        command = [str(RELAY), 'push', '--workspace', self.workspace_id, '--project', str(project), '--json', '--include-secrets']
         self.env['RELAY_TEST_INTERRUPT'] = '1'
         failed = subprocess.run(command, env=self.env, capture_output=True, text=True)
         self.assertNotEqual(failed.returncode, 0)
@@ -855,7 +856,7 @@ class ImportPreviewTests(unittest.TestCase):
         key = ['--workspace', self.workspace_id, '--project', str(project), '--json']
 
         def cli(command, *options, expected=0):
-            result = subprocess.run([str(RELAY), command, *key, *options], env=self.env, capture_output=True, text=True)
+            result = subprocess.run([str(RELAY), command, *key, *(['--include-secrets'] if command in ('push', 'pull') else []), *options], env=self.env, capture_output=True, text=True)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
             self.assertNotIn('PRIVATE_', result.stdout)
             return json.loads(result.stdout)

@@ -84,4 +84,20 @@ The observed DigitalOcean VM reports KVM, not Firecracker; the successful image 
 
 ## Results
 
-For each gate record: date, VM and kernel, workspace ID (not credentials), app and Qdrant versions, Compose/build output, document/point counts, snapshot digest, PC restore query, PWA/browser/device, pass/fail, and exact error. Stop and report failed prerequisites; do not mark later steps as passed merely because earlier commands completed.
+Results observed on 8 November 2026:
+
+| Gate | Result and limit |
+|---|---|
+| Phone workspace and app | User reported completing the phone-led RAG exercise. The VM chat reported deterministic retrieval, citations, abstention and cold backup/restore; provider calls were mocked. |
+| VM containers | Docker 29.1.3 built and ran the app and Qdrant. System Compose and Buildx were absent; the chat used temporary Compose and Docker's legacy builder. |
+| Plain PC import | Passed: 101 files and 550,118,683 bytes verified against the captured manifest; the imported folder has no `.git`. The local `rag-lab-test/` is Git-ignored. |
+| Qdrant snapshot | VM/PC SHA-256 matched. A fresh local Qdrant v1.16.2 restored the snapshot with 38 points and returned the known observatory and Relay lab answers with citations without re-ingestion. |
+| Imported RAG app | 11 unit tests, image build and real ingestion/retrieval/source/abstention integration passed. Desktop and 390 × 844 mobile Playwright checks passed for the main flow. |
+| PC Compose portability | Unmodified Compose failed under rootless Podman/SELinux because Qdrant could not access the bind mount. A separate scratch copy with mount labels and user mapping passed the integration and browser checks. Podman's default OCI build also ignored the image health check. |
+| Git scenarios | Covered by local Relay automated tests and a separate committed-Git VM import; the proposed phone-created RAG Git repeat in section 5 was not independently recorded as completed. |
+| Provider / Firecracker / SQL Server | Real paid provider calls, a separately identified Firecracker guest, and a SQL Server `.bak` restore were not tested. |
+
+Further UI, container and documentation findings are tracked in
+[PWA test problems](PWA_TEST_PROBLEMS.md). Keep actual observed results separate
+from the reusable test steps above; a workaround is not a pass for the
+unmodified configuration.

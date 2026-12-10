@@ -1,8 +1,17 @@
 # Relay testing PRD: VM-first agentic RAG reference project
 
 **Date:** 8 November 2026 (Asia/Kolkata)  
-**Status:** Proposed requirements; implementation and scenario results pending  
+**Status:** Historical proposed requirements; selected scenarios have since been exercised  
 **Chosen first journey:** Create on VM → develop from phone/PC → export to new PC folder → rebuild and verify locally.
+
+> **Update, 8 November 2026:** The PWA now creates/registers VM folders and
+> the CLI supports first import. The phone-led RAG journey and a Qdrant snapshot
+> restore on the PC have been exercised; [current progress](CURRENT_PROGRESS.md)
+> states the evidence and remaining gaps. This PRD's baseline in section 2 is
+> historical, and its proposed secret-exclusion rules in sections 5–6 do not
+> describe the current transfer policy. Relay deliberately includes project
+> secrets and ignored files; see [workspace data policy](VM_WORKSPACE_DATA_POLICY.md).
+> Unrun scenarios and proposed telemetry remain unverified.
 
 ## 1. Purpose and success
 

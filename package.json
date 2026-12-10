@@ -1,5 +1,5 @@
 {
-  "name": "relay-v0",
+  "name": "@apooravmalik/relay-cli",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,5 +8,27 @@
   },
   "engines": {
     "node": ">=22.18.0 <23"
-  }
+  },
+  "version": "0.1.0-alpha.0",
+  "bin": {
+    "relay": "./relay"
+  },
+  "files": [
+    "relay",
+    "relay_lib/artifact_cli.py",
+    "relay_lib/artifacts.py",
+    "relay_lib/batch_push.py",
+    "relay_lib/consent.py",
+    "relay_lib/export_workspace.py",
+    "relay_lib/git_handoff.py",
+    "relay_lib/import_workspace.py",
+    "relay_lib/merge_workspace.py",
+    "relay_lib/plain_push.py",
+    "relay_lib/preflight.py",
+    "relay_lib/publication.py",
+    "relay_lib/setup_host.py",
+    "relay_lib/stream_staging.py",
+    "relay_lib/transfer_plan.py",
+    "relay_lib/update_workspace.py"
+  ]
 }

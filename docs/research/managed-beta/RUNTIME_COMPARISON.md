@@ -27,3 +27,5 @@ For each tested candidate record pinned version, license and maintenance
 status, cold/warm boot, guest memory, host overhead, SSH/Tailscale, network
 denials, persistent volumes, storage ceilings and recovery, Ubuntu/systemd,
 delegated cgroups, Codex, rootless workload compatibility, and teardown.
+
+Hosted sandboxes such as InstaBox are parked, not shortlisted. See [InstaBox evaluation](INSTABOX_EVALUATION.md).

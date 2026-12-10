@@ -43,15 +43,18 @@ s.reserve({{owner:'owner',workspace:{{id:'fixture',path:process.argv[2]}},key:bo
             lambda: helper.batch_begin(self.workspace, 'fixture', {}),
             lambda: helper.batch_apply(self.workspace, 'fixture', {}),
             lambda: helper.git_handoff_remote(self.workspace, 'fixture', 'git_apply', {}),
-            lambda: helper.export_manifest(self.workspace, 'fixture', {}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'prepare'}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'commit'}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'abort'}),
         ]
+        # export_manifest is read-only and intentionally unguarded since RLY-018,
+        # so recovery can read a manifest while a handoff is pending.
         database = self.controller / 'sessions/sessions.sqlite'
         for state in ['STARTING', 'RUNNING', 'CANCEL_REQUESTED', 'UNCERTAIN']:
             with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute('UPDATE sessions SET state=?', (state,))
+            with self.subTest(state=state, action='export_manifest'), self.assertRaisesRegex(RuntimeError, 'invalid_request'):
+                helper.export_manifest(self.workspace, 'fixture', {})
             for action in actions:
                 with self.subTest(state=state, action=action), self.assertRaisesRegex(RuntimeError, 'source_busy'):
                     action()

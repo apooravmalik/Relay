@@ -76,6 +76,27 @@ and share-safe diagnosis, and validate the destination/help path. Preserve
 verified hashes, writer fences and the absent-destination rule.
 [Issue #6](https://github.com/apooravmalik/Relay/issues/6)
 
+**5 December 2026 Reel Generator follow-up (RLY-003).** A plain-workspace import
+passed discovery and preview, then capture failed with `writer_unverified` until
+the VM helper's open-file limit was raised from 1,024 to 32,768. Findings:
+
+1. The dry run does not report the VM descriptor limit or whether capture can
+   proceed. The setup guide lacks a command to check it.
+2. Excluded dependencies still cost descriptors. The tree had 15,352 files and
+   242 were imported, but the writer fence opens excluded regular files too. A
+   fixture with one exported file and 100 files under `node_modules` reproduced
+   `EMFILE` at a limit of 64. Preview should report the fence scope.
+3. Errors hide the cause. `writer_unverified` merges descriptor exhaustion,
+   permission and filesystem failures, and the CLI drops SSH stderr when the
+   helper response can't be parsed.
+4. `--into` has two meanings: an existing parent on first import (Relay creates
+   a child from the workspace name or `--name`) and the imported directory itself
+   with `--update`. Usage text should show both and the resulting path.
+5. The registered-workspace flow (`relay workspaces`, then `relay pull
+   --workspace ID`) is hard to find: the README leads with the legacy
+   `pull --project` flow, global help shows only `--dry-run` for first import, and
+   `relay pull --help` reports `unknown pull option`.
+
 ### RLY-004 · Push conflict semantics need a formal preflight
 
 **Status:** Implemented for paired workspace handoffs; legacy and broader validation remain open

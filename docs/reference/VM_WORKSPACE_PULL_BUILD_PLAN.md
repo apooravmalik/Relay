@@ -6,10 +6,10 @@ The current file and database selection policy is described in
 [VM_WORKSPACE_DATA_POLICY.md](VM_WORKSPACE_DATA_POLICY.md); it supersedes the
 original design's exclusion of secrets and runtime data.
 
-1. Resolve PWA workspace IDs on the VM; keep the legacy patch pull intact and reject mixed options.
-2. Capture selected files in private export storage, detect changes across capture, and disclose exclusions and unsupported states. Users must pause independent writers during capture.
-3. For Git workspaces, export the checked-out commit ancestry and preserve the exact index and working files separately, including unborn branches; reject Git states that cannot be faithfully reconstructed.
-4. Transfer the sealed export over SSH into private local staging, validate its manifest, reconstruct Git with safe settings, and publish with an atomic no-replace rename.
-5. Record a local receipt, support recovery of interrupted transfers, and exercise plain and Git imports, conflicts, corruption and legacy behavior in integration tests.
+1. **Implemented:** Resolve PWA workspace IDs on the VM; retain the legacy patch pull and reject mixed options.
+2. **Implemented with limits:** Capture selected files in private export storage and compare before/after state; users must pause independent writers. Automatic writer pausing, quota and expiry remain open.
+3. **Implemented for supported Git states:** Export the checked-out commit ancestry, index blobs and working files separately, including unborn branches; reject unsupported states.
+4. **Implemented:** Transfer via rsync over SSH into private local staging, validate its manifest, reconstruct the project and publish with a no-replace rename. Linux was exercised; macOS remains unverified.
+5. **Implemented with further coverage needed:** Record a local receipt and recover interrupted transfers. Tests cover plain and Git imports, conflicts, corruption and the legacy handoff; additional races, disk-full and platform tests remain open.
 
 The protocol must fail closed where a guarantee is unavailable; no import should replace an existing path or publish a partially verified project. The detailed design and additional release criteria remain in VM_WORKSPACE_PULL_IMPLEMENTATION.md.
