@@ -2,6 +2,8 @@
 """Create a pinned SSH Host block for a Relay guest, only after consent."""
 import argparse
 import base64
+import fnmatch
+import glob
 import hashlib
 import os
 from pathlib import Path
@@ -50,6 +52,70 @@ def existing_aliases(config_text):
         if len(parts) >= 2 and parts[0].lower() == 'host':
             names.update(item.lower() for item in parts[1:])
     return names
+
+
+SHADOW_KEYS = {'stricthostkeychecking', 'userknownhostsfile', 'hostname', 'port', 'user', 'identitiesonly'}
+
+
+def config_directives(path, section=None, depth=0, seen=None):
+    """Yield (section, key, value) in ssh's reading order, following Include.
+
+    section is None (global), ('host', [patterns]) or ('match', text)."""
+    seen = set() if seen is None else seen
+    try: real = os.path.realpath(path)
+    except OSError: return
+    if depth > 5 or real in seen or not os.path.isfile(real): return
+    seen.add(real)
+    try: lines = Path(real).read_text().splitlines()
+    except (OSError, UnicodeDecodeError): return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith('#'): continue
+        parts = re.split(r'[\s=]+', line, maxsplit=1)
+        key, value = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else '')
+        if key == 'host': section = ('host', [item.strip('"') for item in value.split()])
+        elif key == 'match': section = ('match', value)
+        elif key == 'include':
+            for item in value.split():
+                pattern = os.path.expanduser(item.strip('"'))
+                if not os.path.isabs(pattern): pattern = os.path.join(Path.home(), '.ssh', pattern)
+                for match in sorted(glob.glob(pattern)):
+                    yield from config_directives(match, section, depth + 1, seen)
+            continue
+        yield section, key, value
+
+
+def section_applies(section, alias):
+    if section is None: return True
+    kind, value = section
+    if kind == 'match': return value.strip().lower() == 'all'
+    positive = [p for p in value if not p.startswith('!')]
+    negative = [p[1:] for p in value if p.startswith('!')]
+    name = alias.lower()
+    return any(fnmatch.fnmatchcase(name, p.lower()) for p in positive) and not any(fnmatch.fnmatchcase(name, n.lower()) for n in negative)
+
+
+def declared_aliases(path):
+    """Plain (non-wildcard) names in Host lines, including Include files."""
+    names = set()
+    for section, key, _ in config_directives(path):
+        if section and section[0] == 'host': names.update(p.lower() for p in section[1] if not re.search(r'[*?!]', p))
+    return names
+
+
+def has_host_block(path, alias):
+    """True if a Host line other than a bare '*' matches the alias."""
+    seen = set()
+    for section, _, _ in config_directives(path):
+        if section and section[0] == 'host' and id(section) not in seen:
+            seen.add(id(section))
+            if any(p != '*' and section_applies(('host', [p]), alias) for p in section[1] if not p.startswith('!')): return True
+    return False
+
+
+def shadowing_keys(path, alias):
+    """Settings that an earlier applicable section already fixes (ssh keeps the first value)."""
+    return sorted({key for section, key, _ in config_directives(path) if key in SHADOW_KEYS and section_applies(section, alias)})
 
 
 def quote(value):
@@ -114,8 +180,10 @@ def main(argv=None, stdin=None, stdout=None):
     ssh_dir = Path.home() / '.ssh'
     config = ssh_dir / 'config'
     known_hosts = ssh_dir / 'relay_known_hosts'
-    original = config.read_text() if config.exists() else ''
-    if args.vm.lower() in existing_aliases(original):
+    # A dotfile-managed config is usually a symlink: edit what it points at, never replace the link.
+    target = Path(os.path.realpath(config)) if config.is_symlink() else config
+    original = target.read_text() if target.exists() else ''
+    if args.vm.lower() in declared_aliases(config) | existing_aliases(original):
         say('relay: %s already has a Host block for "%s". Remove or rename it yourself; nothing was changed.' % (config, args.vm)); return 1
 
     keys = scan_host_keys(args.host, args.port)
@@ -131,9 +199,13 @@ def main(argv=None, stdin=None, stdout=None):
     kind, blob = matching[0]
     entry = known_hosts_line(args.host, args.port, kind, blob)
     block = host_block(args, known_hosts)
+    shadowed = shadowing_keys(config, args.vm)
 
     say('Verified: host key %s matches the supplied fingerprint.' % args.fingerprint)
-    say('Will append to %s (a backup is kept):' % config)
+    if shadowed:
+        say('Note: earlier settings in your SSH config already apply to "%s" (%s). ssh keeps the first value, so the block is placed' % (args.vm, ', '.join(shadowed)))
+        say('at the top of the file to keep the pin effective. Other lines are not changed.')
+    say('Will %s %s (a backup is kept):' % ('prepend to' if shadowed else 'append to', target))
     say(); say(block)
     say('Will pin the verified key in %s:' % known_hosts)
     say('  ' + entry.split()[0] + ' ' + kind + ' <key matching the fingerprint>')
@@ -154,14 +226,18 @@ def main(argv=None, stdin=None, stdout=None):
         write_private(known_hosts, existing + ('' if not existing or existing.endswith('\n') else '\n') + entry)
     else:
         os.chmod(known_hosts, 0o600)
-    if config.exists():
-        backup = config.with_name('config.relay-backup-' + time.strftime('%Y%m%d%H%M%S'))
-        shutil.copy2(config, backup)
+    if target.exists():
+        backup = target.with_name(target.name + '.relay-backup-' + time.strftime('%Y%m%d%H%M%S'))
+        shutil.copy2(target, backup)
         os.chmod(backup, 0o600)
         say('Backup: %s' % backup)
-    separator = '' if not original or original.endswith('\n\n') else ('\n' if original.endswith('\n') else '\n\n')
-    mode = (config.stat().st_mode & 0o777) if config.exists() else 0o600
-    write_private(config, original + separator + block, mode)
+    if shadowed:
+        updated = block + ('\n' + original if original else '')
+    else:
+        separator = '' if not original or original.endswith('\n\n') else ('\n' if original.endswith('\n') else '\n\n')
+        updated = original + separator + block
+    mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600
+    write_private(target, updated, mode)
     say('Wrote %s and %s.' % (config, known_hosts))
     say('Next: relay preflight --vm %s' % args.vm)
     return 0

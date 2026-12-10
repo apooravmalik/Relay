@@ -62,7 +62,8 @@ managed guests.
 | `local.ssh`, `local.python3`, `local.git` | Required desktop tools | Install them (blocking) |
 | `local.age`, `local.age_keygen` | Encrypted transfer tools | `sudo apt-get install age` (blocking) |
 | `local.rsync` | Faster resumable copies | Install `rsync` (warning only) |
-| `ssh.alias` | A Host block (or Lima `ssh.config`) exists for `--vm`; code `no_alias` if not | `relay setup-host ...` |
+| `ssh.alias` | A Host block (also in `Include`d files) or Lima `ssh.config` exists for `--vm`. Without one it is a warning (`no_alias`) and the name is tried as a plain host | `relay setup-host ...` |
+| `ssh.pinned` | The effective `StrictHostKeyChecking` for the alias is `yes`. `ask`/`accept-new` warn; `no` fails (usually an earlier `Host *` block, since ssh keeps the first value) | Move the alias above the override, or re-run `relay setup-host` |
 | `ssh.connect` | One `BatchMode`, strict host key, 5 s probe. Codes: `host_key_unknown` (pin it with `setup-host`), `host_key_changed` (verify with the operator out of band; do not delete the line blindly), `auth_refused` (wrong or unauthorized key), `unreachable`, `account_unavailable` (guest user has `nologin`; operator fixes), `ssh_failed` | See the one-line fix printed |
 | `remote.python3`, `remote.git` | Guest tools | Operator installs them |
 | `remote.helper` | Reports installed `relay-handoff` or the embedded fallback | Informational |
@@ -172,3 +173,5 @@ commands on the PC and in the VM's SSH environment. If it reports a receiving
 checkpoint conflict, inspect the paired copy and any pending operation before
 retrying. The [handoff recovery guide](spec.md#desktop-cli-and-workspace-handoffs)
 lists the preview and recovery commands.
+
+`relay setup-host` edits the file a symlinked `~/.ssh/config` points to (the link stays), refuses if the alias exists in an `Include`d file, and puts the block at the top when an earlier block would override the pin.

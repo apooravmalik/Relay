@@ -27,12 +27,15 @@ if '-G' in args:
     host = args[-1]
     values = {'hostname': host, 'userknownhostsfile': '~/.ssh/known_hosts ~/.ssh/known_hosts2'}
     config = os.path.join(os.environ['HOME'], '.ssh', 'config')
+    import fnmatch
     if os.path.exists(config):
-        current = None
+        current, seen = None, {}
         for line in open(config):
             parts = line.split()
             if len(parts) >= 2 and parts[0].lower() == 'host': current = parts[1:]
-            elif current and host in current and len(parts) >= 2: values[parts[0].lower()] = ' '.join(parts[1:])
+            elif len(parts) >= 2 and (current is None or any(fnmatch.fnmatchcase(host, p) for p in current)):
+                seen.setdefault(parts[0].lower(), ' '.join(parts[1:]))  # ssh keeps the first value
+        values.update(seen)
     for key, value in values.items(): print(key, value)
     sys.exit(0)
 command = args[-1]
@@ -111,7 +114,7 @@ class PreflightBase(unittest.TestCase):
         ssh = self.home / '.ssh'
         ssh.mkdir(exist_ok=True)
         with open(ssh / 'config', 'a') as handle:
-            handle.write('Host %s\n    HostName guest.example\n    UserKnownHostsFile %s/.ssh/relay_known_hosts\n' % (alias, self.home))
+            handle.write('Host %s\n    HostName guest.example\n    UserKnownHostsFile %s/.ssh/relay_known_hosts\n    StrictHostKeyChecking yes\n' % (alias, self.home))
 
     def check(self, data, check_id):
         return next(c for c in data['checks'] if c['id'] == check_id)
@@ -156,10 +159,41 @@ class PreflightTests(PreflightBase):
         self.assert_check(data, 'local.age_keygen', 'fail')
 
     def test_no_alias(self):
+        # A name with no Host block is tried as a plain host: warning, and the connection decides.
         done, data = self.run_preflight(vm='does-not-exist')
-        self.assertEqual(done.returncode, 1)
-        found = self.assert_check(data, 'ssh.alias', 'fail', 'no_alias')
+        found = self.assert_check(data, 'ssh.alias', 'warn', 'no_alias')
         self.assertIn('setup-host', found['fix'])
+        done, data = self.run_preflight(vm='does-not-exist', FAKE_CONNECT='timeout')
+        self.assertEqual(done.returncode, 1)
+        self.assert_check(data, 'ssh.connect', 'fail', 'unreachable')
+
+    def test_host_block_without_hostname_is_not_flagged(self):
+        with open(self.home / '.ssh' / 'config', 'a') as handle:
+            handle.write('Host box.example.com\n    User dev\n    StrictHostKeyChecking yes\n')
+        done, data = self.run_preflight(vm='box.example.com')
+        self.assert_check(data, 'ssh.alias', 'pass', 'host_block')
+
+    def test_host_block_in_included_file_is_found(self):
+        (self.home / '.ssh' / 'conf.d').mkdir()
+        (self.home / '.ssh' / 'conf.d' / 'beta').write_text('Host incl\n    User dev\n    StrictHostKeyChecking yes\n')
+        with open(self.home / '.ssh' / 'config', 'a') as handle: handle.write('Include conf.d/*\n')
+        done, data = self.run_preflight(vm='incl')
+        self.assert_check(data, 'ssh.alias', 'pass', 'host_block')
+
+    def test_earlier_wildcard_override_fails_pinned(self):
+        config = self.home / '.ssh' / 'config'
+        config.write_text('Host *\n    StrictHostKeyChecking no\n\n' + config.read_text())
+        done, data = self.run_preflight()
+        self.assertEqual(done.returncode, 1)
+        found = self.assert_check(data, 'ssh.pinned', 'fail', 'strict_off')
+        self.assertIn('Host *', found['fix'])
+
+    def test_default_ask_policy_warns(self):
+        config = self.home / '.ssh' / 'config'
+        config.write_text(config.read_text().replace('    StrictHostKeyChecking yes\n', ''))
+        done, data = self.run_preflight()
+        self.assertEqual(done.returncode, 2)
+        self.assert_check(data, 'ssh.pinned', 'warn', 'not_strict')
 
     def test_lima_config_resolves(self):
         lima = self.home / '.lima' / 'box'
@@ -387,6 +421,41 @@ class SetupHostTests(PreflightBase):
         done, data = self.run_preflight(vm='newguest')
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assert_check(data, 'ssh.alias', 'pass', 'host_block')
+
+    def test_symlinked_config_is_edited_in_place(self):
+        ssh = self.home / '.ssh'; ssh.mkdir(exist_ok=True)
+        real = self.home / 'dotfiles-config'
+        real.write_text('Host other\n    User x\n')
+        (ssh / 'config').symlink_to(real)
+        code, _ = self.run_setup(*self.args('--yes'))
+        self.assertEqual(code, 0)
+        self.assertTrue((ssh / 'config').is_symlink())
+        self.assertIn('Host newguest', real.read_text())
+        self.assertIn('Host other', real.read_text())
+
+    def test_alias_in_included_file_refuses(self):
+        ssh = self.home / '.ssh'; (ssh / 'conf.d').mkdir(parents=True)
+        (ssh / 'conf.d' / 'one').write_text('Host newguest\n    User x\n')
+        (ssh / 'config').write_text('Include conf.d/*\n')
+        code, out = self.run_setup(*self.args('--yes'))
+        self.assertEqual(code, 1)
+        self.assertIn('already has a Host block', out)
+
+    def test_earlier_override_puts_block_first_and_pin_is_effective(self):
+        ssh = self.home / '.ssh'; ssh.mkdir(exist_ok=True)
+        (ssh / 'config').write_text('Host *\n    StrictHostKeyChecking no\n    User someone\n')
+        code, out = self.run_setup(*self.args('--yes'))
+        self.assertEqual(code, 0)
+        self.assertIn('placed', out)
+        text = (ssh / 'config').read_text()
+        self.assertLess(text.index('Host newguest'), text.index('Host *'))
+        self.assertIn('StrictHostKeyChecking no', text)  # other lines untouched
+        # the first applicable value for the alias is now ours
+        first = {}
+        for section, key, value in setup_host.config_directives(ssh / 'config'):
+            if setup_host.section_applies(section, 'newguest'): first.setdefault(key, value)
+        self.assertEqual(first['stricthostkeychecking'], 'yes')
+        self.assertEqual(first['user'], 'relay')
 
 
 if __name__ == '__main__':

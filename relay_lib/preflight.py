@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import import_workspace
+from relay_lib import import_workspace, setup_host
 
 MIN_FREE_KIB = 1024 * 1024  # warn below 1 GiB free in the guest $HOME
 SSH_TIMEOUT = 30  # hard stop for one probe; ConnectTimeout covers the handshake
@@ -105,15 +105,15 @@ def check_local(report):
 def check_alias(report, vm, ssh_ready):
     if not ssh_ready:
         report.skipped('ssh.alias', 'ssh is not installed.')
-        return None
+        return None, None
     try:
         ssh, host = import_workspace.ssh_command(vm)
     except ValueError as exc:
         report.add('ssh.alias', 'fail', 'invalid_vm', str(exc), 'Use a plain alias name for --vm.')
-        return None
+        return None, None
     if '-F' in ssh:
         report.passed('ssh.alias', 'lima_config', 'Resolved through the Lima ssh.config (host %s).' % host)
-        return ssh, host
+        return (ssh, host), None
     code, out, _ = run([*ssh, '-G', host], timeout=10)
     values = {}
     if code == 0:
@@ -125,13 +125,31 @@ def check_alias(report, vm, ssh_ready):
     explicit = any(item not in DEFAULT_KNOWN_HOSTS and not item.endswith(('/.ssh/known_hosts', '/.ssh/known_hosts2')) for item in known)
     if code != 0:
         report.add('ssh.alias', 'fail', 'ssh_config_error', 'ssh could not read its configuration: ' + redact(out), 'Fix ~/.ssh/config, then retry.')
-        return None
-    if values.get('hostname', '').lower() == host.lower() and not explicit:
-        report.add('ssh.alias', 'fail', 'no_alias', 'No SSH Host block for "%s" was found.' % host,
-                   'Create one with: relay setup-host --vm %s --host H --port P --user U --identity PATH --fingerprint SHA256:...' % host)
-        return None
+        return None, None
+    declared = setup_host.has_host_block(Path.home() / '.ssh' / 'config', host)
+    if values.get('hostname', '').lower() == host.lower() and not explicit and not declared:
+        # Could be a plain DNS name that works without a Host block, so keep going: the connection test decides.
+        report.add('ssh.alias', 'warn', 'no_alias', 'No SSH Host block for "%s" was found; trying it as a plain host name.' % host,
+                   'Create a pinned one with: relay setup-host --vm %s --host H --port P --user U --identity PATH --fingerprint SHA256:...' % host)
+        return (ssh, host), values
     report.passed('ssh.alias', 'host_block', 'SSH alias %s resolves to %s.' % (host, values.get('hostname', host)))
-    return ssh, host
+    return (ssh, host), values
+
+
+def check_pinned(report, values):
+    """The probe forces strict checking, so also check what the plain ssh calls Relay makes will use."""
+    if values is None:
+        report.skipped('ssh.pinned', 'host key policy is managed by Lima.' if report.checks and report.checks[-1]['code'] == 'lima_config' else 'no usable SSH alias.')
+        return
+    mode = values.get('stricthostkeychecking', 'ask').strip().lower()
+    if mode in ('yes', 'true'):
+        report.passed('ssh.pinned', 'strict', 'Host keys are checked strictly for this alias.')
+    elif mode in ('ask', 'accept-new'):
+        report.add('ssh.pinned', 'warn', 'not_strict', 'StrictHostKeyChecking is "%s", so the first connection is trusted unverified.' % mode,
+                   'Pin the key with relay setup-host, or set StrictHostKeyChecking yes for this alias.')
+    else:
+        report.add('ssh.pinned', 'fail', 'strict_off', 'StrictHostKeyChecking is "%s" for this alias; Relay transfers would not verify the guest.' % mode,
+                   'An earlier block (often "Host *") overrides the pin. Move this alias above it in ~/.ssh/config or remove the override.')
 
 
 def check_connect(report, target):
@@ -251,7 +269,8 @@ def run_preflight(vm):
     report = Report()
     check_local(report)
     ssh_ready = shutil.which('ssh') is not None
-    target = check_alias(report, vm, ssh_ready)
+    target, values = check_alias(report, vm, ssh_ready)
+    check_pinned(report, values)
     if check_connect(report, target):
         check_remote(report, target, version)
     else:
