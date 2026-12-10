@@ -1,5 +1,26 @@
 # Managed beta recommendation
 
+## Current decision (10 December 2026): Firecracker
+
+**Firecracker is the runtime for the managed beta guests. QEMU/KVM is the documented fallback only. The Incus-first recommendation below is superseded**, because the Incus path needed host kernel modules and a host-level install that were not approved for the live Droplet. The locked decision is recorded as [ADR 0001](../../architecture/0001-firecracker-guest-runtime.md).
+
+What was tested on the Ubuntu VM (Droplet), each with its own results file:
+
+| Test | Result | Evidence |
+| --- | --- | --- |
+| Firecracker persistence (supported 6.1.102 guest kernel) | Passed: marker kept across two boots, vsock works | [FIRECRACKER_PERSISTENCE_RESULTS.md](FIRECRACKER_PERSISTENCE_RESULTS.md) |
+| Firecracker network and jailer, isolated to the proxy | Passed on two boots: guest reaches only the namespace gateway; host, tailnet and metadata addresses unreachable | [FIRECRACKER_NETWORK_RESULTS.md](FIRECRACKER_NETWORK_RESULTS.md) |
+| Ubuntu 24.04 guest with systemd and persistent disk (QEMU control) | Passed | [PERSISTENT_UBUNTU_GUEST_RESULTS.md](PERSISTENT_UBUNTU_GUEST_RESULTS.md) |
+| Guest build with egress proxy, Node 22.18, Codex 0.162.1, Tailscale 1.104.6 | Passed; Codex hosts allowed, others refused | [GUEST_BUILD_RESULTS.md](GUEST_BUILD_RESULTS.md) |
+| Relay installed in the guest (committed release plus access-key mode) | Installed; service refuses to start until the key file exists | [RELAY_GUEST_INSTALL_RESULTS.md](RELAY_GUEST_INSTALL_RESULTS.md) |
+| Tailscale in the guest on the beta tailnet (userspace networking) | Passed: guest joined as tagged node, reconnected after reboot, desktop pinged it over Tailscale | [TAILSCALE_GUEST_RESULTS.md](TAILSCALE_GUEST_RESULTS.md) |
+
+Known limits of these results:
+- The guest kernel has no TUN device, so Tailscale runs in userspace-networking mode. The guest has no `tailscale0` interface, and tailnet traffic goes through DERP relay, not a direct connection.
+- The PWA is not yet served over Tailscale (`tailscale serve` not configured).
+- Relay login, Codex turns, the push/pull and conflict phases (P1 to P9 in [FIRECRACKER_E2E_PLAN.md](FIRECRACKER_E2E_PLAN.md)) have not run inside the guest.
+- Guest images must not carry a Tailscale identity between users.
+
 **Test Incus VMs first on a disposable guest, with direct QEMU/KVM as the
 comparison path. Keep BYOVM as the fallback.** The existing host exposed KVM
 API access and has working Relay cgroup delegation. That qualifies a
