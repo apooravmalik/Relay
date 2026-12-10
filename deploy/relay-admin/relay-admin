@@ -463,11 +463,65 @@ def cmd_status(args):
     return 0
 
 
+def require_stopped(name):
+    if active(name): die('stop the guest first: relay-admin stop --name %s' % name)
+    gdir = guest_dir(name)
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('e2fsck failed: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
+    return gdir
+
+
+def cmd_upgrade(args):
+    """Install another release next to the current one and point the service at it. Roll back by running it with the old --sha."""
+    spec = load_spec(args.name); gdir = require_stopped(args.name)
+    release = Path(args.release)
+    for needed in ('pwa/server.mjs', 'deploy/relay-handoff'):
+        if not (release / needed).exists(): die('release is missing %s' % needed)
+    existing = sh('debugfs', '-R', 'ls /opt/relay/' + args.sha, str(gdir / 'root.img'), check=False).stdout
+    image = Image()
+    try:
+        if 'server.mjs' not in sh('debugfs', '-R', 'ls /opt/relay/%s/pwa' % args.sha, str(gdir / 'root.img'), check=False).stdout:
+            add_tree(image, release, '/opt/relay/' + args.sha)
+        image.put('/etc/systemd/system/relay-test-pwa.service', pwa_unit(args.sha, spec['net']))
+        image.put('/usr/local/sbin/relay-seed.sh', SEED % {'sha': args.sha}, 0o755)
+        errors = image.apply(gdir / 'root.img')
+        if errors: die('debugfs reported errors: %s' % errors[:3])
+        if args.sha not in read_back(gdir / 'root.img', '/etc/systemd/system/relay-test-pwa.service'): die('unit was not updated')
+    finally: image.cleanup()
+    previous, spec['sha'] = spec['sha'], args.sha
+    (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
+    print(json.dumps({'upgraded': args.name, 'from': previous, 'to': args.sha}))
+    return 0
+
+
+def cmd_backup(args):
+    gdir = require_stopped(args.name)
+    dest = FLEET / 'backups' / args.name / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    dest.mkdir(parents=True, mode=0o700)
+    for part in ('root.img', 'results.img', 'spec.json'): sh('cp', '--sparse=always', str(gdir / part), str(dest / part))
+    check = sh('e2fsck', '-fn', str(dest / 'root.img'), check=False)
+    if check.returncode: die('backup copy did not verify: %s' % check.stdout[-200:])
+    print(json.dumps({'backup': str(dest), 'verified': True}))
+    return 0
+
+
+def cmd_restore(args):
+    gdir = guest_dir(args.name)
+    if active(args.name): die('stop the guest first')
+    src = Path(args.backup)
+    if not (src / 'root.img').is_file(): die('not a backup: %s' % src)
+    for part in ('root.img', 'results.img'):
+        sh('cp', '--sparse=always', '--remove-destination', str(src / part), str(gdir / part))  # new inode: no stale hard links
+    print(json.dumps({'restored': args.name, 'from': str(src)}))
+    return 0
+
+
 def cmd_destroy(args):
     spec = load_spec(args.name)
     cmd_stop(args)
     sh('rm', '-rf', str(JAIL / FIRECRACKER / args.name), sudo=True, check=False)
     shutil.rmtree(guest_dir(args.name), ignore_errors=True)
+    shutil.rmtree(FLEET / 'backups' / args.name, ignore_errors=True)  # backups carry the guest identity too
     if spec['slot'] and args.release_slot:
         n = slot_net(spec['slot'])
         sh('systemctl', 'stop', n['front_unit'], sudo=True, check=False)
@@ -488,10 +542,13 @@ def main(argv=None):
     s.add_argument('--mem-max', type=int, default=1450); s.add_argument('--runtime-sec', type=int, default=3600)
     s = sub.add_parser('stop'); s.add_argument('--name', required=True)
     s = sub.add_parser('status'); s.add_argument('--name')
+    s = sub.add_parser('upgrade'); s.add_argument('--name', required=True); s.add_argument('--release', required=True); s.add_argument('--sha', required=True)
+    s = sub.add_parser('backup'); s.add_argument('--name', required=True)
+    s = sub.add_parser('restore'); s.add_argument('--name', required=True); s.add_argument('--backup', required=True)
     s = sub.add_parser('destroy'); s.add_argument('--name', required=True); s.add_argument('--release-slot', action='store_true')
     args = p.parse_args(argv)
     if getattr(args, 'name', None) and not NAME_RE.match(args.name): die('invalid guest name')
-    return {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy}[args.command](args)
+    return {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy, 'upgrade': cmd_upgrade, 'backup': cmd_backup, 'restore': cmd_restore}[args.command](args)
 
 
 if __name__ == '__main__':
