@@ -1,0 +1,81 @@
+{
+  "guest": "relay-beta-c3",
+  "sha": "d26db2e",
+  "total_seconds": 154.5,
+  "ok": true,
+  "failed": [],
+  "steps": [
+    {
+      "step": "build image",
+      "status": "pass",
+      "seconds": 6.7,
+      "detail": "2.3G"
+    },
+    {
+      "step": "start guest",
+      "status": "pass",
+      "seconds": 3.9,
+      "detail": ""
+    },
+    {
+      "step": "join tailnet + serve",
+      "status": "pass",
+      "seconds": 23.2,
+      "detail": "relay-beta-c3.tailde561a.ts.net"
+    },
+    {
+      "step": "reachable over tailnet",
+      "status": "pass",
+      "seconds": 41.5,
+      "detail": "attempt 2"
+    },
+    {
+      "step": "login + workspaces",
+      "status": "pass",
+      "seconds": 1.6,
+      "detail": "git sample,plain sample,workspaces"
+    },
+    {
+      "step": "ssh pinned to console key",
+      "status": "pass",
+      "seconds": 2.5,
+      "detail": "host key matches console"
+    },
+    {
+      "step": "relay preflight",
+      "status": "pass",
+      "seconds": 9.2,
+      "detail": "rc=0 warn=[]"
+    },
+    {
+      "step": "relay workspaces",
+      "status": "pass",
+      "seconds": 1.9,
+      "detail": ""
+    },
+    {
+      "step": "consent gate + plain pull",
+      "status": "pass",
+      "seconds": 17.5,
+      "detail": "gated, then 3 files match by SHA-256"
+    },
+    {
+      "step": "plain push + conflict",
+      "status": "pass",
+      "seconds": 16.9,
+      "detail": "push ok, conflict refused, both sides intact"
+    },
+    {
+      "step": "git pull",
+      "status": "pass",
+      "seconds": 16.7,
+      "detail": "HEAD, staged, worktree, untracked match"
+    },
+    {
+      "step": "teardown",
+      "status": "pass",
+      "seconds": 13.0,
+      "detail": "destroyed"
+    }
+  ]
+}

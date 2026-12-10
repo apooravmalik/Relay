@@ -1,0 +1,35 @@
+{
+  "guest": "relay-beta-c1",
+  "sha": "d26db2e",
+  "total_seconds": 43.2,
+  "ok": false,
+  "failed": [
+    "join tailnet + serve"
+  ],
+  "steps": [
+    {
+      "step": "build image",
+      "status": "pass",
+      "seconds": 6.6,
+      "detail": "2.3G"
+    },
+    {
+      "step": "start guest",
+      "status": "pass",
+      "seconds": 3.4,
+      "detail": ""
+    },
+    {
+      "step": "join tailnet + serve",
+      "status": "fail",
+      "seconds": 19.0,
+      "detail": "hostname collision: got relay-beta-c1-1.tailde561a.ts.net"
+    },
+    {
+      "step": "teardown",
+      "status": "pass",
+      "seconds": 14.2,
+      "detail": "destroyed"
+    }
+  ]
+}

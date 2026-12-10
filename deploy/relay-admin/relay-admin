@@ -196,6 +196,22 @@ say "backend wait ${{i}}s"
 say "SELF: $(tailscale status --json 2>/dev/null | jq -c '{{host:.Self.HostName,dns:.Self.DNSName,tags:.Self.Tags,certdomains:.CertDomains,ips:.Self.TailscaleIPs}}')"
 OUT=$(timeout 120 tailscale serve --bg --https=443 http://127.0.0.1:4388 2>&1); say "serve https rc=$? $(echo "$OUT" | tr '\\n' ' ' | cut -c1-300)"
 OUT=$(timeout 60 tailscale serve --bg --tcp=2222 tcp://127.0.0.1:22 2>&1); say "serve tcp rc=$? $(echo "$OUT" | tr '\\n' ' ' | cut -c1-200)"
+
+# Optional isolation probes: /etc/relay-test/probe.txt lines "<kind> <host> <port> <label>", kind = ts (tailnet) or ip (direct).
+if [ -s /etc/relay-test/probe.txt ]; then
+  while read -r kind phost pport label; do
+    [ -z "$kind" ] && continue
+    S=$(date +%s.%N)
+    ERR=
+    if [ "$kind" = ts ]; then timeout 6 tailscale nc "$phost" "$pport" </dev/null >/tmp/probe.out 2>&1; RC=$?; ERR=$(head -c 90 /tmp/probe.out | tr '\\n' ' ')
+    else timeout 6 bash -c "exec 3<>/dev/tcp/$phost/$pport" 2>/dev/null; RC=$?; fi
+    E=$(date +%s.%N)
+    say "PROBE $label $kind $phost:$pport rc=$RC secs=$(printf '%.1f' $(echo "$E - $S" | bc)) err=[$ERR]"
+  done < /etc/relay-test/probe.txt
+  say "PROBE peers=$(tailscale status --json 2>/dev/null | jq '.Peer // {{}} | length')"
+  say "PROBE done"
+fi
+
 while true; do
   say "HEALTH pwa=$(systemctl is-active relay-test-pwa) code=$(curl -s -o /dev/null -w %{{http_code}} http://127.0.0.1:4388/api/health) ts=$(tailscale status --json 2>/dev/null | jq -r .BackendState)"
   sleep 30
@@ -394,6 +410,9 @@ def cmd_start(args):
     spec = load_spec(args.name); gdir = guest_dir(args.name)
     if active(args.name): die('guest already running')
     cmd_net_up(argparse.Namespace(slot=spec['slot']))
+    # A killed guest leaves an unreplayed journal; replay it first or the guest would undo the edits below at boot.
+    fsck = sh('e2fsck', '-fp', str(gdir / 'root.img'), check=False)
+    if fsck.returncode > 1: die('e2fsck failed on the guest image: %s' % (fsck.stdout + fsck.stderr).strip()[-200:])
     if args.authkey:
         key = Path(args.authkey).read_text().strip()
         if not key.startswith('tskey-'): die('--authkey does not look like a Tailscale key')
@@ -402,6 +421,12 @@ def cmd_start(args):
             image.put('/etc/relay-test/tailscale-authkey', key, 0o600)
             if image.apply(gdir / 'root.img'): die('could not place the auth key')
         finally: image.cleanup()
+    probe = Image()
+    try:
+        if args.probe_file: probe.put('/etc/relay-test/probe.txt', Path(args.probe_file).read_text(), 0o644)
+        else: probe.raw('rm /etc/relay-test/probe.txt')
+        probe.apply(gdir / 'root.img')
+    finally: probe.cleanup()
     (gdir / 'fc-config.json').write_text(json.dumps(firecracker_config(spec)))
     owner = '%d:%d' % (os.getuid(), os.getgid())
     script = gdir / 'launch.sh'
@@ -459,7 +484,7 @@ def main(argv=None):
     s = sub.add_parser('build')
     for a in ('--name', '--release', '--sha', '--key-record', '--ssh-pubkey', '--authkey'): s.add_argument(a, required=True)
     s.add_argument('--slot', type=int, required=True)
-    s = sub.add_parser('start'); s.add_argument('--name', required=True); s.add_argument('--authkey')
+    s = sub.add_parser('start'); s.add_argument('--name', required=True); s.add_argument('--authkey'); s.add_argument('--probe-file')
     s.add_argument('--mem-max', type=int, default=1450); s.add_argument('--runtime-sec', type=int, default=3600)
     s = sub.add_parser('stop'); s.add_argument('--name', required=True)
     s = sub.add_parser('status'); s.add_argument('--name')
