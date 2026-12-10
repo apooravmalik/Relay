@@ -34,7 +34,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [x] C04 — Create a new project directly from phone
 - [~] C05 — One-command versioned NPX installation. Private tarball and packaging check exist; `npx` open (RLY-013).
 - [ ] C06 — Expiring, owner-bound desktop pairing
-- [~] C07 — Desktop dependency and connectivity diagnostics. `relay doctor` is incomplete (misses `age`, helper compatibility, managed checks).
+- [~] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` implemented and fake-SSH tested (local tools incl. `age`, SSH classification, helper, version, disk, workspaces) with consent-gated `relay setup-host`; live guest run pending. Legacy `relay doctor` unchanged.
 - [ ] C08 — Project discovery within approved directories
 - [~] C09 — Transfer preview, exclusions and estimated size. Preview shows destination, exclusions, blockers; size estimate unconfirmed.
 - [ ] C10 — Explicit consent before transferring secrets (`.env` and keys transfer by default today)

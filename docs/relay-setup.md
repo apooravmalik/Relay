@@ -36,11 +36,56 @@ sudo apt-get install git python3 rsync age
 ```
 
 The legacy `relay doctor`, `push --project`, and `connect --project` workflows
-also use tools such as `scp`, `tar`, `tmux` on the VM, and `sha256sum` or
+(Lima-only; use `relay preflight` instead of `doctor`) also use tools such as `scp`, `tar`, `tmux` on the VM, and `sha256sum` or
 `shasum`. Lima setups also use `limactl`. Some standalone pushes use `lsof`
 on the VM to check for open files. The PWA and managed service have their own
 requirements, including Node 22, Codex, Tailscale, and delegated cgroup v2 for
 V1.4 task execution. See the [deployment guide](deployment.md#requirements).
+
+## Preflight and host setup
+
+`relay preflight` tells you whether this desktop can use a guest and what to
+fix. It never prints key material, and `--help` needs no SSH or network.
+
+```bash
+relay preflight --vm NAME            # one line per check, then a summary
+relay preflight --vm NAME --json     # one JSON object, schema_version 1
+```
+
+Exit codes: `0` all checks pass, `1` at least one blocking failure, `2`
+warnings only. Checks that depend on a failed one are reported `skipped`.
+`relay doctor` is legacy and Lima-only; it does not check `age`, the helper or
+managed guests.
+
+| Check ID | Meaning | Fix |
+| --- | --- | --- |
+| `local.ssh`, `local.python3`, `local.git` | Required desktop tools | Install them (blocking) |
+| `local.age`, `local.age_keygen` | Encrypted transfer tools | `sudo apt-get install age` (blocking) |
+| `local.rsync` | Faster resumable copies | Install `rsync` (warning only) |
+| `ssh.alias` | A Host block (or Lima `ssh.config`) exists for `--vm`; code `no_alias` if not | `relay setup-host ...` |
+| `ssh.connect` | One `BatchMode`, strict host key, 5 s probe. Codes: `host_key_unknown` (pin it with `setup-host`), `host_key_changed` (verify with the operator out of band; do not delete the line blindly), `auth_refused` (wrong or unauthorized key), `unreachable`, `account_unavailable` (guest user has `nologin`; operator fixes), `ssh_failed` | See the one-line fix printed |
+| `remote.python3`, `remote.git` | Guest tools | Operator installs them |
+| `remote.helper` | Reports installed `relay-handoff` or the embedded fallback | Informational |
+| `remote.helper_list` | Helper `list` returns `schema_version` 1 and a `workspaces` list | Operator checks helper install and env |
+| `remote.helper_version` | Helper version equals the CLI version; an older helper without a `version` action only warns | Update CLI or guest helper |
+| `remote.disk_free` | Warns below 1 GiB free in the guest `$HOME` | Free space |
+| `workspaces.registered` | At least one workspace is registered (warning if none) | Register a workspace |
+
+`relay setup-host` creates the SSH alias that `--vm` uses. The host key
+fingerprint must come from the operator (for example the guest console), not
+from the network:
+
+```bash
+relay setup-host --vm relay-beta-1 --host GUEST.ts.net --port 2222 --user relay \
+  --identity ~/.ssh/relay_beta_ed25519 --fingerprint SHA256:FROM_OPERATOR
+```
+
+It is a dry run until you type `yes` at the prompt (or pass `--yes` when stdin
+is not a terminal). It fetches the host key with `ssh-keyscan` and refuses,
+writing nothing, unless its SHA256 matches `--fingerprint`. It pins the key in
+a separate `~/.ssh/relay_known_hosts` (mode 0600), appends a Host block marked
+`# relay setup-host` to `~/.ssh/config` after saving a backup, refuses if the
+alias already exists, and never reads your private key.
 
 ## Access and workspace prerequisites
 

@@ -35,7 +35,7 @@ pages.
 | Guest test evidence and friction log (persistence, network, build, install, Tailscale, E2E run) | `docs/research/managed-beta/` `FIRECRACKER_E2E_RESULTS.md`, `TAILSCALE_BETA_SETUP.md`, `FIRECRACKER_*_RESULTS.md`, `GUEST_BUILD_RESULTS.md`, `RELAY_GUEST_INSTALL_RESULTS.md`, `TAILSCALE_GUEST_RESULTS.md`; E2E phases in `FIRECRACKER_E2E_PLAN.md` |
 | Release gates, threat model, provisioner, Codex auth, onboarding design | `docs/research/managed-beta/` `BETA_RELEASE_GATES.md`, `SECURITY_THREAT_MODEL.md`, `PROVISIONER_DESIGN.md`, `CODEX_AUTH_DESIGN.md`, `ONBOARDING_DESIGN.md`, `RESOURCE_BENCHMARKS.md` |
 | Managed-beta strategy and research | [docs/FUTURE_CHGS.md](docs/FUTURE_CHGS.md), [docs/future.md](docs/future.md) |
-| Backend/frontend spec, CLI usage | [docs/spec.md](docs/spec.md), [docs/relay-setup.md](docs/relay-setup.md) |
+| Backend/frontend spec, CLI usage (incl. `relay preflight`) | [docs/spec.md](docs/spec.md), [docs/relay-setup.md](docs/relay-setup.md) |
 | Deploying or recovering the controller | [docs/deployment.md](docs/deployment.md), [docs/reference/RELAY_V1_4_DEPLOYMENT.md](docs/reference/RELAY_V1_4_DEPLOYMENT.md) |
 | Workspace handoff protocol, checkpoints, recovery commands | [docs/reference/V1_3_HANDOFF_PROTOCOL.md](docs/reference/V1_3_HANDOFF_PROTOCOL.md), [docs/reference/RELAY_WORKSPACE_HANDOFF.md](docs/reference/RELAY_WORKSPACE_HANDOFF.md), [docs/reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md](docs/reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md) |
 | What is and isn't transferred (secrets, ignored files) | [docs/reference/VM_WORKSPACE_DATA_POLICY.md](docs/reference/VM_WORKSPACE_DATA_POLICY.md) |

@@ -36,7 +36,7 @@ Host health through the run: production `relay-pwa` PID 580301, 0 restarts, heal
 | 7 | Resource limits | Soft memory limit hit 8,643 times; 8 GB disk copy per boot filled page cache | slowdown | No per-boot copy; per-guest limits measured in Phase 2 | B04 |
 | 8 | Operator access | Desktop is on a different tailnet from the guest; shared node name reached the desktop after a delay | 15 min | Machine share or invite flow tested; wait for sync and verify with `getent hosts` | B06 |
 | 9 | SSH | `relay` user had `nologin`; Ubuntu 24.04 socket-activated sshd ignores `ListenAddress`; no host keys in the image; helper env and registry needed per guest | 2 boots | Provisioner writes `ssh.socket` drop-in, `ssh-keygen -A`, fingerprint to operator, helper env (RLY-024) | B03, C07 |
-| 10 | CLI | `relay` finds hosts only through `~/.ssh/config` aliases | manual | `relay setup` writes the Host block and a separate pinned known-hosts file | C05, C07 |
+| 10 | CLI | `relay` finds hosts only through `~/.ssh/config` aliases | manual | `relay setup-host` writes the Host block and a separate pinned known-hosts file (implemented, fake-SSH tested; live run pending); `relay preflight` diagnoses it | C05, C07 |
 | 11 | Secrets | First pull copied `.env` with no consent prompt | risk | Consent and opt-out | C10 |
 | 12 | Codex | Card says "Signed in" for an account that cannot use Codex | confusion | Check entitlement before enabling AI tasks; show plan requirement | F05 |
 | 13 | Conflicts | Plain-folder conflicts only report `CONFLICT`; no merge or guided resolution | manual | Reviewed resolution for plain folders | D05 |
