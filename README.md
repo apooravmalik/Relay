@@ -22,6 +22,30 @@ policies are retained in [docs/reference](docs/reference/). The docs above are
 the maintained product overview; historical detail is linked from the relevant
 pages.
 
+### Documentation index (agents: check this before searching docs by hand)
+
+| I need… | Read |
+| --- | --- |
+| What Relay is, scope, requirements | [docs/PRD.md](docs/PRD.md), [docs/reference/relay_problem_statement.md](docs/reference/relay_problem_statement.md) |
+| Current status and what is verified | [docs/reference/CURRENT_PROGRESS.md](docs/reference/CURRENT_PROGRESS.md), [docs/progress.md](docs/progress.md) |
+| Open bugs and risks (RLY-### ids, P0/P1/P2) | [docs/reference/RELAY_OPEN_PROBLEMS.md](docs/reference/RELAY_OPEN_PROBLEMS.md), [docs/open-problems.md](docs/open-problems.md) |
+| Managed-beta onboarding status (checklist A–J) | [docs/ONBOARDING_CHECKLIST.md](docs/ONBOARDING_CHECKLIST.md) |
+| Plan to first external tester (phases, QEMU switch triggers) | [docs/ONBOARDING_P0_P1_PLAN.md](docs/ONBOARDING_P0_P1_PLAN.md) |
+| Runtime decision (Firecracker, QEMU fallback) | [docs/architecture/0001-firecracker-guest-runtime.md](docs/architecture/0001-firecracker-guest-runtime.md), [docs/research/managed-beta/RECOMMENDATION.md](docs/research/managed-beta/RECOMMENDATION.md) |
+| Guest test evidence (persistence, network, build, install, Tailscale) | `docs/research/managed-beta/` `FIRECRACKER_*_RESULTS.md`, `GUEST_BUILD_RESULTS.md`, `RELAY_GUEST_INSTALL_RESULTS.md`, `TAILSCALE_GUEST_RESULTS.md`; E2E phases in `FIRECRACKER_E2E_PLAN.md` |
+| Release gates, threat model, provisioner, Codex auth, onboarding design | `docs/research/managed-beta/` `BETA_RELEASE_GATES.md`, `SECURITY_THREAT_MODEL.md`, `PROVISIONER_DESIGN.md`, `CODEX_AUTH_DESIGN.md`, `ONBOARDING_DESIGN.md`, `RESOURCE_BENCHMARKS.md` |
+| Managed-beta strategy and research | [docs/FUTURE_CHGS.md](docs/FUTURE_CHGS.md), [docs/future.md](docs/future.md) |
+| Backend/frontend spec, CLI usage | [docs/spec.md](docs/spec.md), [docs/relay-setup.md](docs/relay-setup.md) |
+| Deploying or recovering the controller | [docs/deployment.md](docs/deployment.md), [docs/reference/RELAY_V1_4_DEPLOYMENT.md](docs/reference/RELAY_V1_4_DEPLOYMENT.md) |
+| Workspace handoff protocol, checkpoints, recovery commands | [docs/reference/V1_3_HANDOFF_PROTOCOL.md](docs/reference/V1_3_HANDOFF_PROTOCOL.md), [docs/reference/RELAY_WORKSPACE_HANDOFF.md](docs/reference/RELAY_WORKSPACE_HANDOFF.md), [docs/reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md](docs/reference/RELAY_GIT_HANDOFF_BUILD_PLAN.md) |
+| What is and isn't transferred (secrets, ignored files) | [docs/reference/VM_WORKSPACE_DATA_POLICY.md](docs/reference/VM_WORKSPACE_DATA_POLICY.md) |
+| Product capability audit and competitor comparison | [docs/reference/CAPABILITY_AUDIT.md](docs/reference/CAPABILITY_AUDIT.md) |
+| Persistent agent sessions (V1.4) | [docs/reference/RELAY_V1_4_DECISIONS.md](docs/reference/RELAY_V1_4_DECISIONS.md), [docs/reference/RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md](docs/reference/RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md), [docs/reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md](docs/reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md) |
+| Test plans and acceptance records | [docs/reference/RELAY_E2E_TEST_PLAN.md](docs/reference/RELAY_E2E_TEST_PLAN.md), [docs/reference/PWA_TEST_PROBLEMS.md](docs/reference/PWA_TEST_PROBLEMS.md) |
+| Historical / superseded | [docs/reference/RELAY_V1_3_HANDOFF_PRD.md](docs/reference/RELAY_V1_3_HANDOFF_PRD.md), [docs/reference/V0_STATUS_REPORT.md](docs/reference/V0_STATUS_REPORT.md), [docs/reference/BETA_ROADMAP.md](docs/reference/BETA_ROADMAP.md); full list in [docs/reference/README.md](docs/reference/README.md) |
+
+When a doc is added, renamed or removed, update this table in the same change.
+
 ## Current status
 
 The checkout includes the PWA controller, durable Codex session handling,
