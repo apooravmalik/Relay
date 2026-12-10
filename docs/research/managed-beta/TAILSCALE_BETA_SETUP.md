@@ -201,3 +201,12 @@ Record time lost, manual steps, whether it needed root or the user, and a fix id
 - From the desktop: `/login` 200, unauthenticated `/api/workspaces` 401. Five wrong keys → 401 each, sixth → 429 (rate limit works). This used the shared source address, so wait a minute before a real login.
 - Friction: when a script's stdin was shared with a piped secret the script silently ran partially; send secrets with `scp` and read scripts from files.
 - Production unchanged: `relay-pwa` PID 580301, 0 restarts.
+
+## 14. Finding: HTTPS certificate failures after repeated boots (10 Dec 2026)
+
+- Symptom: `tailscale ping` worked and the PWA answered on loopback, but HTTPS through `tailscale serve` timed out (TLS alert `internal error`). Guest health read "Fetching TLS certificate via ACME for: <name>". ACME exchanges in the proxy log were short (about 3.7 KB up / 7.4 KB down) instead of the full 7.5 / 17 KB order seen on the first boots.
+- Likely cause (inferred, not confirmed from the ACME error text): about 7 certificate orders for the same hostname in one day, because every boot started from a disk copy that was discarded, so the certificate never persisted. Let's Encrypt limits identical certificates to 5 per week.
+- Renaming the machine in the admin console changed `Self.DNSName` but not the certificate domain Tailscale used, and the saved serve config stayed under the old name. Fix that worked: in the guest, `tailscale serve reset`, `tailscale set --hostname=relay-beta-1`, wait a few seconds, then `tailscale serve --bg --https=443 http://127.0.0.1:4388`. After that `CertDomains` listed the new name and HTTPS returned 200 with a verified certificate.
+- Root-cause fix: the launcher (`launch12.sh`) hard-links the guest's disks into the jail instead of copying them in and out, so guest writes (certificate, Tailscale state, logs) land in the host file and survive a kill or timeout. It also removes the 8 GB copy per boot and most of the memory pressure.
+- Rules for the onboarding script: never discard a guest disk that holds a certificate; request the certificate once per guest and persist it; use a unique, stable hostname per guest; set the hostname inside the guest before `serve`; budget at most a handful of boots per hostname per week until the certificate persists.
+- The desktop (shared node) learned the new name after a short delay; use `getent hosts <name>` to confirm before opening it in a browser.
