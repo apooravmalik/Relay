@@ -18,6 +18,7 @@
     "relay_lib/artifact_cli.py",
     "relay_lib/artifacts.py",
     "relay_lib/batch_push.py",
+    "relay_lib/consent.py",
     "relay_lib/export_workspace.py",
     "relay_lib/git_handoff.py",
     "relay_lib/import_workspace.py",

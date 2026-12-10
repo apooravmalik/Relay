@@ -175,3 +175,11 @@ retrying. The [handoff recovery guide](spec.md#desktop-cli-and-workspace-handoff
 lists the preview and recovery commands.
 
 `relay setup-host` edits the file a symlinked `~/.ssh/config` points to (the link stays), refuses if the alias exists in an `Include`d file, and puts the block at the top when an earlier block would override the pin.
+
+## Confirming before secrets move
+
+`relay push --workspace` and `relay pull --workspace` (including `--update`) check what the transfer would carry. If it includes sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, or paths marked `protect` in `.relayignore`), Relay lists their names and sizes (never contents) and asks you to type `yes`. Anything else, including pressing Enter, cancels with nothing transferred. Only secrets that would actually move are listed: unchanged ones are not asked about again.
+
+Without a terminal (scripts, CI) the transfer stops with `secrets_consent_required` unless you pass `--include-secrets`. Dry runs, resumes, inspections and rollbacks never ask.
+
+Relay does not edit `.relayignore` for you. To keep a file out for good, add `exclude <path>` to `.relayignore` on **both** the desktop and the VM workspace before the first transfer. Adding it on one side after a workspace is paired makes later pulls stop with `POLICY_MISMATCH`, and for a plain folder the next push would plan to delete that file on the VM.

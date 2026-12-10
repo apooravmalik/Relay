@@ -11,7 +11,7 @@ Usage:
   relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]
   relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] --dry-run [--vm NAME] [--json]
-  relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] [--expect PLAN_ID] [--resume | --inspect | --rollback] [--vm NAME] [--json]
+  relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] [--expect PLAN_ID] [--resume | --inspect | --rollback] [--include-secrets] [--vm NAME] [--json]
   relay connect --project DIR [--vm NAME]
   relay merge --workspace WORKSPACE_ID --project DIR [--vm NAME] [--json]
   relay workspaces [--vm NAME] [--json]
@@ -19,7 +19,8 @@ Usage:
   relay artifacts restore --artifact ID --into NEW_PATH [--vm NAME --workspace WORKSPACE_ID]
   relay pull --project DIR [--vm NAME] [--apply] > remote.patch
   relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--vm NAME] --dry-run [--json]
-  relay pull --workspace WORKSPACE_ID --into DESTINATION --update [--commit OID] [--expect PLAN_ID] [--dry-run] [--vm NAME] [--json]
+  relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--include-secrets] [--vm NAME] [--json]
+  relay pull --workspace WORKSPACE_ID --into DESTINATION --update [--commit OID] [--expect PLAN_ID] [--dry-run] [--include-secrets] [--vm NAME] [--json]
   relay pull --inspect-update DESTINATION [--vm NAME] [--json]
   relay pull --abort-update DESTINATION [--vm NAME] [--json]
   relay pull --resume-update DESTINATION [--vm NAME] [--json]
@@ -30,6 +31,8 @@ Without --apply, pull writes the remote delta as a patch. The delta includes
 non-ignored untracked files. --apply checks that the local Git base is
 unchanged and that the patch applies cleanly first.
 Pause independent workspace writers while an import snapshot is captured.
+Transfers that would carry sensitive files (.env, keys, certificates) ask first;
+without a terminal they stop unless --include-secrets is given.
 EOF
 }
 
@@ -59,6 +62,15 @@ run_python() {
   require python3
   root=$(relay_dir) || die 'could not locate the Relay installation'
   python3 "$root/relay_lib/$script" "$@"
+}
+
+# Confirm before secrets move. Leaves the arguments without --include-secrets in RELAY_ARGS.
+consent_gate() {
+  local direction=$1 arg
+  shift
+  RELAY_ARGS=()
+  for arg in "$@"; do [[ $arg == --include-secrets ]] || RELAY_ARGS+=("$arg"); done
+  run_python consent.py "$direction" "$@"
 }
 
 command_version() {
@@ -181,7 +193,8 @@ command_push() {
   for arg in "$@"; do
     case $arg in
       --workspace|--workspace=*)
-        run_python plain_push.py "$@"
+        consent_gate push "$@" || return 1
+        run_python plain_push.py "${RELAY_ARGS[@]}"
         return ;;
     esac
   done
@@ -298,7 +311,8 @@ command_pull() {
   for arg in "$@"; do
     case $arg in
       --workspace|--workspace=*|--update|--inspect-update|--inspect-update=*|--abort-update|--abort-update=*|--abort-import|--abort-import=*|--resume-update|--resume-update=*|--resume|--resume=*|--into|--into=*|--name|--name=*|--dry-run|--json)
-        run_python import_workspace.py "$@"
+        consent_gate pull "$@" || return 1
+        run_python import_workspace.py "${RELAY_ARGS[@]}"
         return ;;
     esac
   done

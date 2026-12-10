@@ -37,7 +37,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [~] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` implemented and fake-SSH tested (local tools incl. `age`, SSH classification, helper, version, disk, workspaces) with consent-gated `relay setup-host`; live guest run pending. Legacy `relay doctor` unchanged.
 - [ ] C08 — Project discovery within approved directories
 - [~] C09 — Transfer preview, exclusions and estimated size. Preview shows destination, exclusions, blockers; size estimate unconfirmed.
-- [ ] C10 — Explicit consent before transferring secrets (`.env` and keys transfer by default today)
+- [~] C10 — Explicit consent before transferring secrets. Push and pull now list sensitive files (names and sizes) and need a typed `yes`; non-interactive runs need `--include-secrets`. Opt-out through `.relayignore` is manual: writing it on one side after pairing causes POLICY_MISMATCH, and on a plain folder a push would delete the file on the VM. Automatic opt-out needs a policy design decision.
 - [ ] C11 — Multiple projects within resource limits
 - [ ] C12 — Phone-requested sync when desktop is reachable
 - [ ] C13 — Optional suggested or scheduled desktop sync (later)
