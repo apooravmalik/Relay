@@ -30,6 +30,7 @@ import { SessionManager } from './lib/sessions.mjs';
 import { SessionError, terminalStates } from './lib/session-store.mjs';
 import { hiddenThreadIds, hideThread } from './lib/preferences.mjs';
 import { openPreview, stopPreview, assertPreviewAvailable } from './lib/previews.mjs';
+import { CodexLogin, CodexLoginError } from './lib/codex-login.mjs';
 import { ACCESS_KEY_OWNER, LOGIN_PATHS, createAccessKeyAuth } from './lib/access-key.mjs';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -191,7 +192,7 @@ function sseEvent(response, type, data) {
 }
 
 function appError(error) {
-  if (error instanceof SessionError) return [error.status, error.message];
+  if (error instanceof SessionError || error instanceof CodexLoginError) return [error.status, error.message];
   if (error.code?.includes('SQLITE')) return [503, 'Session storage is unavailable. Workspace execution remains protected.'];
   if (error.code === 'WORKSPACE_BUSY') return [409, error.message];
   if (error instanceof CodexAppServerError && ['ACTIVE_WRITER', 'NO_ACTIVE_TURN'].includes(error.code)) return [409, error.message];
@@ -259,6 +260,7 @@ export function createRelayServer(dependencies = {}) {
     hiddenThreadIds: dependencies.hiddenThreadIds ?? hiddenThreadIds,
     hideThread: dependencies.hideThread ?? hideThread,
     interruptTurn: dependencies.interruptTurn ?? interruptTurn,
+    codexLogin: dependencies.codexLogin ?? new CodexLogin(),
     openPreview: dependencies.openPreview ?? openPreview,
     stopPreview: dependencies.stopPreview ?? stopPreview,
   };
@@ -322,6 +324,10 @@ export function createRelayServer(dependencies = {}) {
       if (request.method === 'GET' && parts[1] === 'project-roots' && parts[2] && parts[3] === 'directories' && parts.length === 4) {
         return writeJson(response, 200, await options.listProjectDirectories(parts[2], url.searchParams.get('path') || ''));
       }
+      if (url.pathname === '/api/codex/login' && request.method === 'GET') return writeJson(response, 200, await options.codexLogin.status());
+      if (url.pathname === '/api/codex/login' && request.method === 'POST') return writeJson(response, 202, await options.codexLogin.start());
+      if (url.pathname === '/api/codex/login/cancel' && request.method === 'POST') return writeJson(response, 200, await options.codexLogin.cancel());
+      if (url.pathname === '/api/codex/logout' && request.method === 'POST') return writeJson(response, 200, await options.codexLogin.logout());
       if (request.method === 'GET' && url.pathname === '/api/codex/models') {
         return writeJson(response, 200, { models: await options.listModels() });
       }

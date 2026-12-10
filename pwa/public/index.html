@@ -21,6 +21,20 @@
           <p>Continue work running on your private VM.</p>
           <button id="add-workspace" class="primary" type="button">Add workspace</button>
         </section>
+        <section id="codex-card" class="codex-card" aria-labelledby="codex-title" aria-live="polite" hidden>
+          <div class="codex-heading"><h2 id="codex-title">Codex</h2><span id="codex-state" class="codex-state"></span></div>
+          <p id="codex-message" class="codex-message"></p>
+          <div id="codex-device" class="codex-device" hidden>
+            <a id="codex-link" class="codex-link" target="_blank" rel="noopener noreferrer"></a>
+            <div class="codex-code-row"><code id="codex-code" aria-label="One-time code"></code><button id="codex-copy" class="text-button" type="button">Copy code</button></div>
+            <p id="codex-expiry" class="codex-expiry"></p>
+          </div>
+          <div class="codex-actions">
+            <button id="codex-connect" class="primary compact" type="button" hidden>Connect Codex</button>
+            <button id="codex-cancel" class="text-button" type="button" hidden>Cancel</button>
+            <button id="codex-signout" class="text-button" type="button" hidden>Sign out</button>
+          </div>
+        </section>
         <div id="workspace-list" class="workspace-list" aria-live="polite">
           <p class="loading">Loading workspaces…</p>
         </div>

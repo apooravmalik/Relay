@@ -213,3 +213,19 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent);
 .session-recovery { padding: 12px; background: #332516; border: 1px solid #a97735; border-radius: 8px; max-height: min(35dvh, 18rem); overflow: auto; overflow-wrap: anywhere; }
 .session-recovery button { margin: 4px; padding: 8px; }
 .session-row { border-left: 3px solid var(--accent); }
+
+.codex-card { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; margin: 0 0 20px; padding: 20px; }
+.codex-card[hidden], .codex-device[hidden] { display: none; }
+.codex-heading { align-items: center; display: flex; justify-content: space-between; }
+.codex-heading h2 { font-size: 1.1rem; margin: 0; }
+.codex-state { color: var(--muted); font-size: .8rem; font-weight: 700; }
+.codex-state[data-status="signed_in"] { color: var(--accent); }
+.codex-state[data-status="error"] { color: var(--danger); }
+.codex-message { color: var(--muted); line-height: 1.45; margin: 10px 0 0; }
+.codex-device { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
+.codex-link { color: var(--accent); overflow-wrap: anywhere; }
+.codex-code-row { align-items: center; display: flex; gap: 12px; justify-content: space-between; margin-top: 12px; }
+.codex-code-row code { font-size: 1.7rem; font-weight: 800; letter-spacing: .12em; }
+.codex-expiry { color: var(--muted); font-size: .8rem; margin: 10px 0 0; }
+.codex-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+.codex-actions[hidden] { display: none; }

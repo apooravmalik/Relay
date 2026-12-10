@@ -1,0 +1,203 @@
+# Beta tailnet setup, guest enrollment and desktop test
+
+Operator runbook for the managed beta (Firecracker guests, [ADR 0001](../../architecture/0001-firecracker-guest-runtime.md)). Goal: **the tester provides only an access key; the operator side does everything else.** Every command is recorded here so it can become the onboarding script. Mark each step in the friction table at the bottom as you run it.
+
+Status: **guest join run on 10 Dec 2026 (steps §4 only; §5–§8 pending).** Commands marked *(unverified)* have not been tried in this repo's setup. Nothing here contains a secret: keys are read from files or the environment, never pasted into history.
+
+## 0. Design in one picture
+
+```
+operator desktop (TUN, normal tailscale) ──┐
+tester phone/desktop (invited, see §6) ────┼── beta tailnet ── guest (Firecracker, userspace tailscaled, tag:relay-beta)
+                                           │                      ├─ tailscale serve → PWA 127.0.0.1:4388 (HTTPS)
+                                           │                      └─ tailscale serve --tcp → sshd 127.0.0.1:22 (unverified)
+guest egress: only via the allowlisting proxy (deploy/guest-egress), never direct
+```
+
+Facts that shape the steps (from [TAILSCALE_GUEST_RESULTS](TAILSCALE_GUEST_RESULTS.md)):
+- Guest kernel 6.1.102 has no TUN, so the guest runs `tailscaled --tun=userspace-networking`. There is **no `tailscale0`**, so sshd cannot bind to it. Use `tailscale serve`.
+- Traffic is DERP-only (47–78 ms). No direct path. Expect slow large transfers.
+- `tag:relay-beta` must exist in `tagOwners` or registration fails with "requested tags are invalid or not permitted".
+- A Linux desktop runs one tailnet login at a time. For the desktop test either switch it to the beta tailnet or use a second profile (§5).
+
+## 1. Create the beta tailnet (once, in the admin console)
+
+1. Sign in at the Tailscale admin console with the beta account and create/confirm the tailnet. Note its name (the `-` in API paths means "this tailnet").
+2. **DNS** → enable MagicDNS and **HTTPS Certificates** (needed for `tailscale serve --https`).
+3. **Access controls** → replace the policy file with the policy in §2.
+4. **Settings → OAuth clients** → create a client with scope `auth_keys` (write) and tag `tag:relay-beta`. Save the client ID and secret to `~/.config/relay-beta/oauth` (mode 0600). This lets the operator mint a fresh single-use guest key per tester **without handing keys around by hand**.
+   - Fallback if OAuth is unavailable: create an API access token (expires in ≤90 days) and store it the same way.
+
+## 2. Access policy (paste into Access controls)
+
+Minimum policy: operator manages tags; testers can reach only their own guest; guests cannot reach each other or the operator.
+
+```jsonc
+{
+  "tagOwners": {
+    "tag:relay-beta": ["autogroup:admin"],        // all guests; add tag:guest-<id> per tester later (§6)
+    "tag:operator":   ["autogroup:admin"]
+  },
+  "acls": [
+    // operator devices can reach every guest on the PWA and SSH ports
+    { "action": "accept", "src": ["tag:operator", "autogroup:admin"], "dst": ["tag:relay-beta:443,22,2222"] }
+    // testers: add one rule per tester in §6, scoped to their own guest only
+  ],
+  "ssh": []   // Tailscale SSH stays off until its userspace behavior is verified
+}
+```
+
+Default-deny means guests initiate nothing toward each other or the operator. Verify with §7 checks.
+
+## 3. Mint the guest key (operator desktop, no manual copy)
+
+Reads OAuth secrets from the file, writes the auth key to a 0600 temp file, never echoes it.
+
+```bash
+# one-time: ~/.config/relay-beta/oauth contains two lines: CLIENT_ID=… and CLIENT_SECRET=…
+set -a; . ~/.config/relay-beta/oauth; set +a
+TOKEN=$(curl -fsS -d "client_id=$CLIENT_ID" -d "client_secret=$CLIENT_SECRET" \
+  -d grant_type=client_credentials https://api.tailscale.com/api/v2/oauth/token | jq -r .access_token)
+
+umask 077; KEYFILE=$(mktemp)
+curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":false,"preauthorized":true,"tags":["tag:relay-beta"]}}},"expirySeconds":3600,"description":"relay-beta guest"}' \
+  https://api.tailscale.com/api/v2/tailnet/-/keys | jq -r .key > "$KEYFILE"
+echo "key file: $KEYFILE"      # single use, expires in 1 hour; shredded after the guest joins (§4)
+```
+
+*(unverified)* — API path and field names are from Tailscale's API docs; confirm on first run.
+
+## 4. Join the guest (host-side, no guest login channel)
+
+The guest has no interactive login; the run uses the existing results-disk and one-shot unit pattern (`~/guest-build` on `relay-do-v0`, scripts in `stage2/`). Inject the key as before (`inject-key3.sh`-style `debugfs` write to `/etc/relay-test/tailscale-authkey`, root 0600), then boot with `launch*.sh`. The one-shot unit runs:
+
+```bash
+tailscale up --authkey=file:/etc/relay-test/tailscale-authkey \
+  --advertise-tags=tag:relay-beta --ssh=false --hostname=relay-beta-guest --accept-dns=true
+shred -u /etc/relay-test/tailscale-authkey
+```
+
+`/etc/default/tailscaled` must contain `FLAGS="--tun=userspace-networking"` and the proxy drop-in must be present (already true in `root.ts.img`).
+
+**Per-guest identity rule:** never copy `/var/lib/tailscale` between guests. Each tester's guest is built from the identity-free base image and joins with its own key. The current `root.ts.img` already holds a node key, so treat it as the *test* guest only.
+
+## 5. Serve the PWA and test from the operator desktop
+
+On the guest (added to the one-shot unit once Relay is started with its key file):
+
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:4388      # PWA over private HTTPS, never Funnel
+tailscale serve status
+# SSH path (unverified in userspace mode): forward a TCP port to loopback sshd
+tailscale serve --bg --tcp=2222 tcp://127.0.0.1:22
+```
+
+On the operator desktop (Fedora):
+
+```bash
+# join the beta tailnet. This signs the desktop out of the main tailnet; to keep both, use a second profile:
+sudo tailscale switch --list                 # existing profiles
+sudo tailscale login --accept-routes=false   # opens browser; creates a second profile (unverified flags)
+tailscale status | grep relay-beta-guest
+tailscale ping relay-beta-guest              # expect DERP, 47–78 ms
+curl -sS -o /dev/null -w '%{http_code}\n' https://relay-beta-guest.<tailnet>.ts.net/api/health   # expect 401 before login
+```
+
+Then open the same URL in the desktop browser, sign in with the access key, and continue with E2E phases P1–P9 from [FIRECRACKER_E2E_PLAN](FIRECRACKER_E2E_PLAN.md). Test SSH separately:
+
+```bash
+ssh -p 2222 relay@relay-beta-guest.<tailnet>.ts.net          # unverified: needs sshd and an authorized key in the guest
+```
+
+## 6. Tester access (what the tester sees)
+
+Goal: tester installs Tailscale, accepts one invite, enters the access key. Nothing else.
+
+Per tester `ID` (operator desktop, API with the §3 token — all unverified):
+
+1. Add `tag:guest-ID` to `tagOwners`, and mint the guest key with that tag instead of `tag:relay-beta`.
+2. Add one ACL rule: `src` = the tester's user, `dst` = `tag:guest-ID:443,2222` (no other destination).
+3. Invite the tester's email to the tailnet (admin console → Users → Invite) — or share only the one machine to their own tailnet from the Machines page. Pick one and record the friction of each (the design doc lists both; see [ONBOARDING_DESIGN](ONBOARDING_DESIGN.md)).
+4. Send them: the guest URL, plus a separate message with their access key. Nothing else to install.
+
+**Tester-provided input: the access key only.** The operator generates and hashes it (`tools/hash-access-key.mjs`) and places the record on the guest; the tester types the plain key on the login page.
+
+## 7. Isolation checks (run before any tester joins)
+
+From the guest (via the one-shot unit or results disk), all must **fail**:
+
+| Check | Expected |
+| --- | --- |
+| Reach another guest's tailnet IP | blocked by ACL |
+| Reach the operator desktop | blocked by ACL |
+| Reach host loopback `127.0.0.1:4388` of the production controller, the host public IP, metadata `169.254.169.254` | blocked by namespace/proxy |
+| Reach any non-allowlisted internet host | proxy denial logged |
+
+From a tester identity: can open only their own guest's PWA and port 2222; cannot see other guests in `tailscale status`.
+
+## 8. Teardown (per guest)
+
+```bash
+# guest: tailscale logout   (before shutdown; via the one-shot unit)
+# operator: delete the node in the admin console or via API:
+curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" https://api.tailscale.com/api/v2/device/<DEVICE_ID>
+# revoke the guest key if unused:
+curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" https://api.tailscale.com/api/v2/tailnet/-/keys/<KEY_ID>
+shred -u "$KEYFILE"
+```
+
+## 9. Friction log (fill in while running)
+
+Record time lost, manual steps, whether it needed root or the user, and a fix idea. These rows become the automation backlog.
+
+| # | Step | Result | Minutes | Manual? | Needs user? | Friction / fix idea |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | §1 create tailnet, MagicDNS, HTTPS certs | | | | | |
+| 2 | §1 OAuth client with `auth_keys` + tag | | | | | |
+| 3 | §2 policy accepted, tag exists | | | | | |
+| 4 | §3 mint single-use key via API | SKIPPED (user supplied key by file) | | Yes | Yes | Needs OAuth client to remove the manual key step |
+| 5 | §4 guest joins, shows in `tailscale status` | PASS (`tsB1`, IP 100.110.40.64, tag:relay-beta, ~55 s boot) | ~10 | Image prep and key injection by hand-written debugfs scripts | Key file placed by user | Auto-script the image prep (`prep-tsB`) and key injection; key arrived world-readable (644), tighten to 600 on receipt |
+| 6 | §5 `tailscale serve` HTTPS works in userspace mode | PASS: valid cert via ACME through the proxy (`acme-v02.api.letsencrypt.org` allowed), `/api/health` 401, `/login` 200 from the desktop | ~8 | Image prep by hand | No | Add `relay-serve` unit to the base image; cert fetch took ~30 s on first boot ("Fetching TLS certificate" health notice) |
+| 7 | §5 SSH via `serve --tcp` works | | | | | |
+| 8 | §5 desktop reaches guest (machine share into main account) | PASS: `tailscale ping` 3/3 via DERP(bom), 47–79 ms, no direct path | ~5 | Share link created and accepted by user | Yes | Sharing needed no desktop sudo or profile switch; prefer it over a second profile. Offline nodes can be shared |
+| 9 | §6 tester invite vs machine share | Share tested (operator's own account); invite not yet | | | | Share shows the node as `relay-beta-guest.tailde561a.ts.net` with the owner `mbansala18@` |
+| 10 | §7 all isolation checks denied | | | | | |
+| 11 | §8 teardown removes node and key | | | | | |
+
+## 10. Open questions to answer from this run
+
+- Does `tailscale serve` (HTTPS and TCP) work in userspace mode on the guest? Does the HTTPS certificate issue through the proxy (needs `acme-v02.api.letsencrypt.org` on the allowlist; DERP hosts are still unverified)?
+- Does Tailscale SSH (`--ssh`) work in userspace mode, or is `serve --tcp` to loopback sshd the only option?
+- Can the desktop keep both tailnets (profiles) without breaking the main one?
+- Can a tester be limited to exactly one guest with an ACL, and can they list other nodes?
+- Invite vs machine-share: which has less tester friction and a clean revocation?
+
+## 11. Run log: first join on the new tailnet (10 Dec 2026)
+
+- Image: fresh copy of `root.relay-installed.img` (identity-free) → `root.tsB.img`, with the one-shot join unit, `FLAGS="--tun=userspace-networking"` and `TS_NO_LOGS_NO_SUPPORT=true`. `e2fsck` clean.
+- Key: 62 bytes, `tskey-` format, injected via `debugfs` (round trip matched), shredded in the guest after `tailscale up` and shredded locally afterwards. No `tskey-` string in the serial or VMM logs.
+- Result: `tailscale up` rc=0; Self = `relay-beta-guest.tailde561a.ts.net`, tag `tag:relay-beta`, Online, backend Running. Control and DERP traffic went through the proxy (`CONNECT … 200`). `log.tailscale.com` noise silenced.
+- Watchdog: production `relay-pwa` PID 580301 unchanged, 0 restarts; egress units active; no Firecracker process or unit left after exit. Memory peak 1.26 GB (image-copy page cache, same as before).
+- **Findings:**
+  1. The guest's status listed another tailnet member (an Android device of the tailnet owner). The default allow-all policy does not hide peers. Apply the §2 default-deny policy before any tester joins and re-check §7.
+  2. The beta tailnet belongs to a different Tailscale account than the operator desktop and the VM host, so the desktop cannot see the guest until it joins the beta tailnet (§5, second profile) or the guest is shared into the main tailnet.
+  3. No RTS lines reach the serial console in this image; read results from the results disk (`ts-run.log`) with `debugfs` after shutdown.
+
+## 12. Run log: desktop reachability via machine share (10 Dec 2026)
+
+- The operator shared `relay-beta-guest` from the beta tailnet into the main account and accepted it. The desktop listed it as offline while the guest was off.
+- Booted `tsC1` from a copy of the joined image with the one-shot join unit replaced by a keep-running status reporter (no key, no `tailscale up`); capped at 480 s by the host unit.
+- From the desktop: `tailscale ping relay-beta-guest.tailde561a.ts.net` → 3 of 3 pongs via DERP(bom), 47, 50 and 79 ms; `direct connection not established`. The node showed online in `tailscale status` once the guest was up.
+- Node identity: tagged guest reconnected with the stored node key, no new auth key needed.
+- Shorthand name `relay-beta-guest` does not resolve on the main tailnet; use the full `.tailde561a.ts.net` name.
+- Not tested yet: `tailscale serve` HTTPS (certificate through the proxy), SSH via `serve --tcp`, the PWA over the tailnet, the default-deny ACL.
+
+## 13. Run log: Relay service and `tailscale serve` (10 Dec 2026)
+
+- Image `root.tsD.img` = joined image + `/etc/relay-test/key.scrypt` (87-byte scrypt record, owner `relay` uid 1001, mode 0600, round trip matched) + `relay-serve.service` (runs `tailscale serve --bg --https=443 http://127.0.0.1:4388` once the backend is Running). Relay build is still `640eeab` + overlay; rebuild from a committed SHA is pending.
+- P0 PASS: unit active, one loopback listener on 4388, health 401, from the guest and over the tailnet.
+- `tailscale serve` worked in userspace mode on the first try. TLS certificate issued through the proxy (ACME host already allowlisted; one allow line logged), verified by curl (`ssl_verify_result=0`).
+- From the desktop: `/login` 200, unauthenticated `/api/workspaces` 401. Five wrong keys → 401 each, sixth → 429 (rate limit works). This used the shared source address, so wait a minute before a real login.
+- Friction: when a script's stdin was shared with a piped secret the script silently ran partially; send secrets with `scp` and read scripts from files.
+- Production unchanged: `relay-pwa` PID 580301, 0 restarts.

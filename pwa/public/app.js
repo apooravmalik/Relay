@@ -1089,6 +1089,55 @@ uploadInput.addEventListener('change', () => {
   renderAttachment();
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/service-worker.js');
+// Connect Codex: owner-scoped device-code sign-in (RLY-029). The controller runs the
+// official Codex device login; this card only shows its state, link and code.
+const codexCard = document.querySelector('#codex-card');
+let codexTimer = null;
+function renderCodex(login) {
+  const status = login?.status || 'unknown';
+  const labels = { signed_in: 'Signed in', signed_out: 'Not signed in', pending: 'Waiting for approval', cancelled: 'Cancelled', error: 'Needs attention', unknown: 'Checking…' };
+  const messages = {
+    signed_in: 'AI coding is available in your workspaces.',
+    signed_out: 'Connect your Codex account to run AI tasks. You can still browse and review files without it.',
+    cancelled: 'Sign-in was cancelled. Connect again when ready.',
+  };
+  codexCard.hidden = false;
+  const stateLabel = document.querySelector('#codex-state');
+  stateLabel.textContent = labels[status] || labels.unknown;
+  stateLabel.dataset.status = status;
+  document.querySelector('#codex-message').textContent = login?.message || messages[status] || '';
+  const device = document.querySelector('#codex-device');
+  const showDevice = status === 'pending' && login.verificationUrl && login.userCode;
+  device.hidden = !showDevice;
+  if (showDevice) {
+    const link = document.querySelector('#codex-link');
+    link.href = login.verificationUrl;
+    link.textContent = login.verificationUrl;
+    document.querySelector('#codex-code').textContent = login.userCode;
+    const minutes = login.expiresAt ? Math.max(0, Math.round((login.expiresAt - Date.now()) / 60000)) : null;
+    document.querySelector('#codex-expiry').textContent = minutes === null ? '' : `Code expires in about ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+  }
+  document.querySelector('#codex-connect').hidden = !['signed_out', 'cancelled', 'error'].includes(status);
+  document.querySelector('#codex-cancel').hidden = status !== 'pending';
+  document.querySelector('#codex-signout').hidden = status !== 'signed_in';
+  clearTimeout(codexTimer);
+  if (status === 'pending') codexTimer = setTimeout(refreshCodex, 3000);
+}
+async function refreshCodex() {
+  try { renderCodex(await api('/api/codex/login')); } catch (error) { renderCodex({ status: 'error', message: error.message }); }
+}
+async function codexAction(url) {
+  try { renderCodex(await api(url, { method: 'POST' })); } catch (error) { renderCodex({ status: 'error', message: error.message }); }
+}
+document.querySelector('#codex-connect').addEventListener('click', () => codexAction('/api/codex/login'));
+document.querySelector('#codex-cancel').addEventListener('click', () => codexAction('/api/codex/login/cancel'));
+document.querySelector('#codex-signout').addEventListener('click', () => codexAction('/api/codex/logout'));
+document.querySelector('#codex-copy').addEventListener('click', async (event) => {
+  try { await navigator.clipboard.writeText(document.querySelector('#codex-code').textContent); event.currentTarget.textContent = 'Copied'; } catch { event.currentTarget.textContent = 'Select the code'; }
+  setTimeout(() => { event.currentTarget.textContent = 'Copy code'; }, 2000);
+});
+refreshCodex();
+
 setupVoice();
 resizePrompt();
 loadHome().then(async () => {
