@@ -10,8 +10,8 @@
 // logged there as CONCURRENCY_LIMIT; this cap is only a file-descriptor backstop.
 //
 // Startup refuses (exit 2) unless the listen address is an IPv4 host address
-// inside 192.168.253.0/30 (only .1 and .2; the network and broadcast addresses
-// are refused). That rules out loopback, wildcard, other private and public
+// inside 192.168.253.0/24 and is one of the two host addresses of its /30 (.1/.2,
+// .5/.6, ...; network and broadcast addresses are refused). That rules out loopback, wildcard, other private and public
 // addresses, IPv6 and hostnames.
 import net from 'node:net';
 import path from 'node:path';
@@ -20,7 +20,8 @@ import { fileURLToPath } from 'node:url';
 import { cidrContains, parseCidr, parseIPv4 } from './core-proxy.mjs';
 
 export const DEFAULT_FRONT_LISTEN = '192.168.253.1:3128';
-export const FRONT_NETWORK = parseCidr('192.168.253.0/30', 'relay-lab-link');
+// One /30 per guest slot (relay-admin): only the two host addresses of a /30 inside the lab /24 are accepted.
+export const FRONT_NETWORK = parseCidr('192.168.253.0/24', 'relay-lab-links');
 export const DEFAULT_FRONT_MAX_CONNECTIONS = 64;
 
 export class FrontListenRefused extends Error {
@@ -33,14 +34,14 @@ export class FrontListenRefused extends Error {
 // Returns { host, port } or throws FrontListenRefused.
 export function parseFrontListen(value = DEFAULT_FRONT_LISTEN) {
   const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(String(value));
-  if (!match) throw new FrontListenRefused(`FRONT_LISTEN must be <ipv4>:<port> inside 192.168.253.0/30, got ${JSON.stringify(String(value))}.`);
+  if (!match) throw new FrontListenRefused(`FRONT_LISTEN must be <ipv4>:<port> inside 192.168.253.0/24, got ${JSON.stringify(String(value))}.`);
   const [, host, portText] = match;
   const parsed = parseIPv4(host);
   const port = Number(portText);
   if (parsed === null) throw new FrontListenRefused(`FRONT_LISTEN host is not a valid IPv4 address: ${host}.`);
-  if (!cidrContains(FRONT_NETWORK, { family: 4, value: parsed })) throw new FrontListenRefused(`FRONT_LISTEN host ${host} is outside 192.168.253.0/30.`);
+  if (!cidrContains(FRONT_NETWORK, { family: 4, value: parsed })) throw new FrontListenRefused(`FRONT_LISTEN host ${host} is outside 192.168.253.0/24.`);
   const hostPart = parsed & 3n;
-  if (hostPart === 0n || hostPart === 3n) throw new FrontListenRefused(`FRONT_LISTEN host ${host} is the network or broadcast address of 192.168.253.0/30.`);
+  if (hostPart === 0n || hostPart === 3n) throw new FrontListenRefused(`FRONT_LISTEN host ${host} is the network or broadcast address of its /30.`);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new FrontListenRefused(`FRONT_LISTEN port must be 1-65535, got ${portText}.`);
   return { host, port };
 }
