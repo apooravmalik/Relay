@@ -6,7 +6,9 @@ usage() {
   cat <<'EOF'
 Usage:
   relay --version
-  relay doctor [--vm NAME]
+  relay preflight [--vm NAME] [--json]
+  relay setup-host --vm ALIAS --host H --port P --user U --identity PATH --fingerprint SHA256:... [--yes]
+  relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]
   relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] --dry-run [--vm NAME] [--json]
   relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] [--expect PLAN_ID] [--resume | --inspect | --rollback] [--vm NAME] [--json]
@@ -356,6 +358,8 @@ REMOTE
 }
 
 case ${1:-} in
+  preflight) shift; run_python preflight.py "$@" ;;
+  setup-host) shift; run_python setup_host.py "$@" ;;
   doctor) shift; command_doctor "$@" ;;
   push) shift; command_push "$@" ;;
   connect) shift; command_connect "$@" ;;

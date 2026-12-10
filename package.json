@@ -23,7 +23,9 @@
     "relay_lib/import_workspace.py",
     "relay_lib/merge_workspace.py",
     "relay_lib/plain_push.py",
+    "relay_lib/preflight.py",
     "relay_lib/publication.py",
+    "relay_lib/setup_host.py",
     "relay_lib/stream_staging.py",
     "relay_lib/transfer_plan.py",
     "relay_lib/update_workspace.py"

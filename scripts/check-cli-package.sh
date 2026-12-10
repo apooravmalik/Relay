@@ -28,6 +28,8 @@ cli="$tmp/install prefix/bin/relay"
 "$cli" workspaces --help >/dev/null
 "$cli" artifacts --help >/dev/null
 "$cli" merge --help >/dev/null
+"$cli" preflight --help >/dev/null
+"$cli" setup-host --help >/dev/null
 ln -s "$cli" 'absolute link'
 ln -s 'absolute link' 'relative link'
 [[ $(./'relative link' --version) == $("$cli" --version) ]]
