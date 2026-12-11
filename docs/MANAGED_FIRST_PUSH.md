@@ -32,18 +32,40 @@ inventory using existing workspace rules. It does not contact the VM, assess a
 destination, reserve data, create a pairing, or authorize a transfer. Pause
 independent writers during inspection; the inventory is not an atomic snapshot.
 
-## Remaining implementation
+## Premature-ship goals
 
-1. Design a versioned helper transaction with explicit destination selection,
-   no-replace publication and compatibility checks. Controller registration now
-   uses a shared locked registry writer; the first-push helper must use it too.
-2. Bind the complete source and destination plan to an explicit apply operation;
-   revalidate the snapshot, policy, available space and workspace reservation.
-3. Implement staged transfer, verification, registry and pairing with durable
-   recovery and idempotent retries. Integrate the existing repeat handoff path.
-4. Test plain and Git sources, exclusions and ignored files, collisions, source
-   changes, concurrent writers, disk failures, interruption at each boundary,
-   repeated requests and subsequent push/pull. Run paired external acceptance.
+Complete every goal below before treating this feature as ready for the user's
+real-environment hand test. Checkboxes indicate implementation plus the stated
+local verification, not an external acceptance result.
+
+- [x] **Source inventory foundation:** report included files, exclusions and
+  sensitive-name warnings; reject unsupported roots and test ignored files.
+- [x] **Concurrent registration foundation:** serialize controller registration
+  through a shared atomic registry writer; test concurrent updates and corruption.
+- [ ] **Protocol and destination:** define versioned, installed-helper-only
+  requests; enumerate permitted project roots and validate a new destination;
+  reject traversal, links, collisions and incompatible helpers in local tests.
+- [ ] **Review and consent:** combine source state, VM identity, destination,
+  policy, size and blockers into an identity-bound dry-run plan; fail apply if
+  any relevant source or destination fact changed. Test tampering and staleness.
+- [ ] **Durable staging and transfer:** journal a unique operation on both ends,
+  capture supported plain and Git state, transfer without exposing secrets in
+  logs, verify hashes and Git index/history, and enforce storage limits. Test
+  interruption, source changes, malformed payloads and unavailable space.
+- [ ] **Publish and pair:** reserve against concurrent writers, atomically
+  publish without replacement, register through the shared writer, initialize
+  matching checkpoints and desktop pairing, and report success only after both
+  ends agree. Test collisions, concurrent operations and repeat push/pull.
+- [ ] **Recovery:** implement inspect/resume/abort with durable, idempotent
+  reconciliation at each staging, publication, registration, pairing and
+  acknowledgment boundary. Test process interruption and duplicate requests;
+  never remove or overwrite unverified user data.
+- [ ] **Complete local acceptance:** exercise plain and Git fixtures, exclusions,
+  ignored files, unsupported states, failures, dry-run/apply and end-to-end
+  helper/CLI behavior over simulated SSH; run relevant regression suites.
+- [ ] **Release preparation:** document exact CLI and compatibility rules,
+  helper/controller rollout requirements and local evidence; leave the manual
+  acceptance checklist below explicitly pending. No production deployment.
 
 ## Manual acceptance with representative data
 

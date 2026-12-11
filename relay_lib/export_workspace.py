@@ -71,6 +71,40 @@ def workspace_roots():
         except OSError: pass
 
 
+def first_push_destination(request):
+    """Read-only destination discovery; this does not reserve a name."""
+    if os.environ.get('RELAY_HANDOFF_MANAGED') != '1':
+        error('helper_upgrade_required', 'Use the installed managed Relay helper.')
+    roots = []
+    for item in os.environ.get('RELAY_PROJECT_ROOTS', '').split(os.pathsep):
+        if not item or not os.path.isabs(item):
+            continue
+        try:
+            root = Path(item).resolve(strict=True)
+            if root.is_dir() and root not in roots:
+                roots.append(root)
+        except OSError:
+            continue
+    choices = [{'id': hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16],
+                'name': root.name, 'path': str(root)} for root in roots]
+    name = request.get('name')
+    root_id = request.get('root_id')
+    if name is None and root_id is None:
+        return {'schema_version': 1, 'roots': choices}
+    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name)
+            or not isinstance(root_id, str)):
+        error('invalid_request', 'Provide a project root ID and a valid workspace name.')
+    matches = [item for item in choices if item['id'] == root_id]
+    if len(matches) != 1:
+        error('project_root_unavailable', 'The selected project root is unavailable.')
+    destination = Path(matches[0]['path']) / name
+    if os.path.lexists(destination):
+        error('destination_exists', 'The destination already exists; no files were changed.')
+    return {'schema_version': 1, 'root': matches[0], 'name': name,
+            'destination': str(destination), 'status': 'AVAILABLE_UNRESERVED',
+            'notice': 'Availability is not reserved and must be checked again before publication.'}
+
+
 def resolve_workspace(workspace_id):
     for root in workspace_roots():
         if hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16] == workspace_id:
@@ -2057,6 +2091,12 @@ def main():
             # Read/validate the store first so damage still reports the recovery error.
             with guard_database():
                 error('helper_upgrade_required', 'Install or configure the VM-side Relay handoff helper before connecting this CLI.')
+        if action == 'first_push_destination':
+            if '__file__' not in globals():
+                error('helper_upgrade_required', 'Use the installed managed Relay helper.')
+            result = first_push_destination(json.load(sys.stdin))
+            print(json.dumps(result, ensure_ascii=True))
+            return
         if action == 'list':
             print(json.dumps({'schema_version': 1, 'workspaces': [{'id': hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16], 'name': root.name} for root in workspace_roots()]}, ensure_ascii=True))
             return
