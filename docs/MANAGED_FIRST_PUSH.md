@@ -43,3 +43,33 @@ independent writers during inspection; the inventory is not an atomic snapshot.
 4. Test plain and Git sources, exclusions and ignored files, collisions, source
    changes, concurrent writers, disk failures, interruption at each boundary,
    repeated requests and subsequent push/pull. Run paired external acceptance.
+
+## Manual acceptance with representative data
+
+After the complete implementation is available, use a disposable VM and a copy
+of a representative project. Do not use irreplaceable data for failure injection.
+Record the CLI/helper revision, desktop OS, VM filesystem, project types and
+pass/fail evidence without recording secrets or source content. These checks are
+**not yet run** and cannot pass with the current source-only preview.
+
+- Review a plain folder and a Git project containing staged, unstaged, untracked
+  and ignored files; verify the selected files, exclusions, sizes and warnings.
+  Include dummy `.env` and key-like files and confirm explicit exclusions stay out.
+- Perform the first push and verify all included file hashes, executable modes,
+  Git HEAD, branch, index and worktree on both machines. Confirm the registered
+  workspace appears on the phone and can be opened.
+- Edit on each side and exercise repeat push and pull, including a conflict;
+  verify pairing and checkpoint identity and that neither side loses changes.
+- Try an existing destination, an unsupported link or Git state, insufficient
+  space, a changed source after review, and concurrent workspace activity.
+  Confirm each refusal is actionable and preserves existing data.
+- Interrupt transfer, publication, registration and pairing separately; inspect,
+  resume and abort as appropriate. Restart the helper/controller between steps,
+  repeat requests and verify no duplicate workspace or lost registration.
+- Repeat on each supported desktop OS and the intended deployment filesystem,
+  over real SSH with trusted host verification. Record remaining limitations.
+
+The `source_digest` in the current preview identifies only the observed local
+inventory. It is not an atomic snapshot, a destination check, or approval to
+transfer; pause independent writers during inspection. Filename-based sensitive
+classification is incomplete and is not a secret scanner.

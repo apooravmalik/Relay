@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Read-only source inventory for a future managed first push."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import update_workspace
+from relay_lib import export_workspace
 from relay_lib.transfer_plan import _category
 
 
@@ -18,13 +19,19 @@ def main(argv=None):
         root = Path(args.project).expanduser().absolute()
         if root.is_symlink() or not root.is_dir() or root.resolve() != root:
             raise ValueError('Project must be an existing canonical directory.')
-        git, entries, exclusions = update_workspace.snapshot(root)
+        git, entries, exclusions = export_workspace.inspect(root)
+        # This identifies the observed source state only; it is not transfer approval.
+        source = {'project': str(root), 'git': git, 'entries': entries, 'exclusions': exclusions}
+        digest = hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=True,
+                                           separators=(',', ':')).encode('ascii')).hexdigest()
         files = [{'path': entry['path'], 'size': entry['size'], 'category': _category(entry['path'])}
                  for entry in entries if entry['type'] == 'file']
-        result = {'status': 'SOURCE_PREVIEW_ONLY', 'project': str(root), 'project_type': git['mode'],
+        result = {'schema_version': 1, 'status': 'SOURCE_PREVIEW_ONLY', 'project': str(root),
+                  'source_digest': digest, 'project_type': git['mode'],
                   'files': files, 'file_count': len(files),
                   'estimated_bytes': sum(item['size'] for item in files), 'exclusions': exclusions,
-                  'notice': 'Git-ignored files may be included. This preview does not check a VM or authorize a transfer.'}
+                  'potentially_sensitive': [item['path'] for item in files if item['category'] == 'sensitive-runtime'],
+                  'notice': 'Git-ignored files may be included. Sensitive-name detection is incomplete. This preview does not check a VM or authorize a transfer.'}
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except (OSError, RuntimeError, ValueError) as exc:
