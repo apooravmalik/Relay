@@ -19,6 +19,7 @@
     "relay_lib/artifacts.py",
     "relay_lib/batch_push.py",
     "relay_lib/consent.py",
+    "relay_lib/diagnostics.py",
     "relay_lib/export_workspace.py",
     "relay_lib/first_push.py",
     "relay_lib/first_push_capture.py",
