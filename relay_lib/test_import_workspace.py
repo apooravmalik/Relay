@@ -35,7 +35,10 @@ class ImportPreviewTests(unittest.TestCase):
         rsync.chmod(0o755)
         registry = self.base / 'registry.json'
         registry.write_text(json.dumps({'roots': [str(self.source)]}))
-        self.env = {**os.environ, 'HOME': str(self.base), 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'], 'RELAY_WORKSPACE_REGISTRY_FILE': str(registry)}
+        # The simulated VM must never inherit the host controller or workspace settings.
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith('RELAY_')}
+        self.env.update(HOME=str(self.base), PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+                        RELAY_WORKSPACE_REGISTRY_FILE=str(registry))
         self.workspace_id = hashlib.sha256(os.fsencode(str(self.source))).hexdigest()[:16]
 
     @contextlib.contextmanager
