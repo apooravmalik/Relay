@@ -12,7 +12,7 @@ from relay_lib import export_workspace
 from relay_lib.first_push import source_digest
 
 
-def capture_source(project, expected_digest):
+def capture_source(project, expected_digest, recipient=None):
     root = Path(project).expanduser().absolute()
     if root.is_symlink() or not root.is_dir() or root.resolve() != root:
         raise ValueError('Project must be an existing canonical directory.')
@@ -23,7 +23,7 @@ def capture_source(project, expected_digest):
     if source_digest(observed) != expected_digest:
         raise ValueError('SOURCE_CHANGED: review the project again before capture.')
     source_id = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16]
-    manifest, metadata = export_workspace.capture(root, source_id)
+    manifest, metadata = export_workspace.capture(root, source_id, recipient=recipient)
     captured = {'project': str(root), 'git': manifest['git'], 'entries': manifest['entries'],
                 'exclusions': manifest['exclusions']}
     if source_digest(captured) != expected_digest:

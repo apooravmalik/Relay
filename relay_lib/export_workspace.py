@@ -85,12 +85,16 @@ def first_push_destination(request):
                 roots.append(root)
         except OSError:
             continue
-    choices = [{'id': hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16],
-                'name': root.name, 'path': str(root)} for root in roots]
+    # Imported only by the installed helper; desktop-supplied helpers cannot
+    # implement the managed protocol.
+    from relay_lib.first_push_protocol import identity, vm_identity
+    choices = [dict(identity(root), id=hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16],
+                    name=root.name) for root in roots]
+    vm = vm_identity(choices, HELPER_VERSION)
     name = request.get('name')
     root_id = request.get('root_id')
     if name is None and root_id is None:
-        return {'schema_version': 1, 'roots': choices}
+        return {'schema_version': 1, 'roots': choices, 'vm_identity': vm}
     if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name)
             or not isinstance(root_id, str)):
         error('invalid_request', 'Provide a project root ID and a valid workspace name.')
@@ -100,7 +104,7 @@ def first_push_destination(request):
     destination = Path(matches[0]['path']) / name
     if os.path.lexists(destination):
         error('destination_exists', 'The destination already exists; no files were changed.')
-    return {'schema_version': 1, 'root': matches[0], 'name': name,
+    return {'schema_version': 1, 'root': matches[0], 'name': name, 'vm_identity': vm,
             'destination': str(destination), 'status': 'AVAILABLE_UNRESERVED',
             'notice': 'Availability is not reserved and must be checked again before publication.'}
 
@@ -2075,7 +2079,7 @@ def dispatch_handoff(root, workspace_id, action, request):
 
 
 # Keep in step with package.json; relay preflight compares it with the CLI.
-HELPER_VERSION = '0.1.0-alpha.0'
+HELPER_VERSION = '0.1.0-alpha.1'
 
 
 def main():
@@ -2091,10 +2095,15 @@ def main():
             # Read/validate the store first so damage still reports the recovery error.
             with guard_database():
                 error('helper_upgrade_required', 'Install or configure the VM-side Relay handoff helper before connecting this CLI.')
-        if action == 'first_push_destination':
+        if action.startswith('first_push_'):
             if '__file__' not in globals():
                 error('helper_upgrade_required', 'Use the installed managed Relay helper.')
-            result = first_push_destination(json.load(sys.stdin))
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            if action == 'first_push_destination':
+                result = first_push_destination(json.load(sys.stdin))
+            else:
+                from relay_lib import first_push_vm
+                result = first_push_vm.dispatch(action, json.load(sys.stdin))
             print(json.dumps(result, ensure_ascii=True))
             return
         if action == 'list':

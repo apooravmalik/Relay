@@ -55,6 +55,7 @@ def verify_legacy(importer, pair, ssh, host):
 
 
 def start(args, importer, dest, pairfile, pair, direction):
+    upd.require_completed_first_push(pair)
     ssh, host = importer.ssh_command(args.vm)
     local = snapshot(dest)
     cloud = importer.remote(ssh, host, args.workspace, 'git_preview')

@@ -1,6 +1,8 @@
 import errno
+import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +45,25 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, errno.ENOTSUP)
         self.assertTrue(self.source.is_dir())
         self.assertFalse(self.destination.exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux directory-relative rename')
+    def test_pinned_directory_is_not_redirected_by_a_parent_symlink(self):
+        parent = self.root / 'parent'
+        parent.mkdir()
+        (parent / 'staged').mkdir()
+        (parent / 'staged/file').write_text('verified')
+        outside = self.root / 'outside'
+        outside.mkdir()
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            moved = self.root / 'moved'
+            parent.rename(moved)
+            parent.symlink_to(outside)
+            publish_noreplace('staged', 'destination', source_dir_fd=fd, destination_dir_fd=fd)
+            self.assertEqual((moved / 'destination/file').read_text(), 'verified')
+            self.assertFalse((outside / 'destination').exists())
+        finally:
+            os.close(fd)
 
 
 if __name__ == '__main__':
