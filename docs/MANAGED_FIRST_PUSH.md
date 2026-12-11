@@ -50,7 +50,9 @@ local verification, not an external acceptance result.
 - [ ] **Review and consent:** combine source state, VM identity, destination,
   policy, size and blockers into an identity-bound dry-run plan; fail apply if
   any relevant source or destination fact changed. Test tampering and staleness.
-- [ ] **Durable staging and transfer:** journal a unique operation on both ends,
+- [ ] **Durable staging and transfer:** source capture now reuses the fenced,
+  encrypted export engine and checks the preview digest; it is not wired to a
+  user command or remote transaction. Journal a unique operation on both ends,
   capture supported plain and Git state, transfer without exposing secrets in
   logs, verify hashes and Git index/history, and enforce storage limits. Test
   interruption, source changes, malformed payloads and unavailable space.
