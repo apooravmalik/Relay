@@ -9,7 +9,7 @@ import os
 import sys
 
 
-def publish_noreplace(source, destination):
+def publish_noreplace(source, destination, *, source_dir_fd=None, destination_dir_fd=None):
     """Rename a directory atomically, failing if destination already exists.
 
     The kernel performs the existence check and rename as one operation. This
@@ -25,8 +25,12 @@ def publish_noreplace(source, destination):
             raise OSError(errno.ENOTSUP, 'atomic no-replace rename is unavailable') from exc
         rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
         rename.restype = ctypes.c_int
-        result = rename(-100, source, -100, destination, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        result = rename(-100 if source_dir_fd is None else source_dir_fd, source,
+                        -100 if destination_dir_fd is None else destination_dir_fd, destination,
+                        1)  # AT_FDCWD, RENAME_NOREPLACE
     elif sys.platform == 'darwin':
+        if source_dir_fd is not None or destination_dir_fd is not None:
+            raise OSError(errno.ENOTSUP, 'directory-relative publication requires Linux')
         try:
             rename = libc.renamex_np
         except AttributeError as exc:

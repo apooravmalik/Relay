@@ -81,6 +81,16 @@ state, registry, and workspace roots as the PWA. Candidate testing requires
 separate values for all of these, plus disposable workspaces, to avoid two
 controllers independently guarding the same workspace.
 
+Managed first push requires CLI and installed helper **0.1.0-alpha.1**, protocol
+**1**, and the matching controller with session-store schema **3**. Configure
+`RELAY_PROJECT_ROOTS` identically for the PWA and helper, and allow the controller
+service to write those roots in its systemd sandbox. The controller must
+initialize its SQLite store before the helper reserves a destination. Both
+capture and VM verification currently require supported Linux filesystems.
+Follow the [managed first-push guide](MANAGED_FIRST_PUSH.md) for helper installation,
+review/apply/recovery commands and the pending real SSH/phone acceptance checklist.
+Local automated checks passed; deployment acceptance remains pending.
+
 ## Service and private access
 
 The checked-in [`deploy/relay-pwa.service`](../deploy/relay-pwa.service) runs as

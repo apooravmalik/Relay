@@ -69,6 +69,7 @@ def main(argv=None):
                         'workspace_id':args.workspace, 'vm':args.vm, 'destination':str(dest), 'source_path':manifest['source_path'],
                         'checkpoint_id':manifest['transfer_id'], 'parent_id':None, 'acknowledgment':'pending',
                         'git':manifest['git'], 'entries':manifest['entries'], 'exclusions':manifest['exclusions'], 'policy':'existing-import-inclusion-v1'}
+            upd.require_completed_first_push(pair)
             if pair['git']['mode'] != 'plain':
                 if args.file:
                     raise ValueError('Git handoffs transfer the shared workspace state. Omit --file.')

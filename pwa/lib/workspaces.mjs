@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -34,13 +34,6 @@ async function registeredWorkspaceRoots(file = registryFile()) {
   } catch {
     return [];
   }
-}
-
-async function saveRegisteredWorkspaceRoots(roots, file = registryFile()) {
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify({ roots })}\n`, { encoding: 'utf8', mode: 0o600 });
-  await rename(temporary, file);
 }
 
 export async function configuredWorkspaceRoots({ roots, registry } = {}) {
@@ -123,8 +116,9 @@ function projectName(value) {
 
 async function registerWorkspacePath(directory, registry) {
   const workspace = await inspectWorkspace(directory);
-  const roots = await registeredWorkspaceRoots(registry);
-  if (!roots.includes(directory)) await saveRegisteredWorkspaceRoots([...roots, directory], registry);
+  // The VM helper can use the same lock and atomic update for first-push registration.
+  const helper = fileURLToPath(new URL('../../relay_lib/workspace_registry.py', import.meta.url));
+  await execFile('python3', [helper, registry || registryFile(), directory]);
   return workspace;
 }
 
