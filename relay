@@ -151,6 +151,11 @@ workspace_name() {
   printf '%s' "$(basename "$project")" | tr -cs 'A-Za-z0-9._-' '-'
 }
 
+command_first_push_preview() {
+  require python3
+  python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/relay_lib/first_push.py" "$@"
+}
+
 command_doctor() {
   local vm=relay-v0
   while [[ $# -gt 0 ]]; do
@@ -375,6 +380,7 @@ case ${1:-} in
   preflight) shift; run_python preflight.py "$@" ;;
   setup-host) shift; run_python setup_host.py "$@" ;;
   doctor) shift; command_doctor "$@" ;;
+  first-push-preview) shift; command_first_push_preview "$@" ;;
   push) shift; command_push "$@" ;;
   connect) shift; command_connect "$@" ;;
   workspaces) shift; run_python import_workspace.py --list "$@" ;;
