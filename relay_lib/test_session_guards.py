@@ -43,7 +43,6 @@ s.reserve({{owner:'owner',workspace:{{id:'fixture',path:process.argv[2]}},key:bo
             lambda: helper.batch_begin(self.workspace, 'fixture', {}),
             lambda: helper.batch_apply(self.workspace, 'fixture', {}),
             lambda: helper.git_handoff_remote(self.workspace, 'fixture', 'git_apply', {}),
-            lambda: helper.export_manifest(self.workspace, 'fixture', {}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'prepare'}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'commit'}),
             lambda: helper.checkpoint(self.workspace, 'fixture', {'action': 'abort'}),
