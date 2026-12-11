@@ -34,8 +34,9 @@ independent writers during inspection; the inventory is not an atomic snapshot.
 
 ## Remaining implementation
 
-1. Design a versioned helper transaction and registry synchronization, with
-   explicit destination selection, no-replace publication and compatibility checks.
+1. Design a versioned helper transaction with explicit destination selection,
+   no-replace publication and compatibility checks. Controller registration now
+   uses a shared locked registry writer; the first-push helper must use it too.
 2. Bind the complete source and destination plan to an explicit apply operation;
    revalidate the snapshot, policy, available space and workspace reservation.
 3. Implement staged transfer, verification, registry and pairing with durable
