@@ -1,3 +1,5 @@
+import { resolveWorkspaceFile } from './file-links.js';
+
 function linesOf(markdown) {
   return String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
 }
@@ -75,15 +77,34 @@ function safeUrl(value) {
   }
 }
 
-function appendInline(parent, text) {
-  const pattern = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(\*\*|__)(.+?)\4|(\*|_)(.+?)\6/g;
+function fileLink(label, path, options) {
+  const link = document.createElement('a');
+  link.href = `#workspace-file=${encodeURIComponent(path)}`;
+  link.dataset.workspaceFile = path;
+  link.textContent = label;
+  link.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    options.onOpenFile(path);
+  });
+  return link;
+}
+
+function appendInline(parent, text, options) {
+  const pattern = /`([^`\n]+)`|\[([^\]\n]+)\]\((<[^>\n]+>|[^\s)]+)\)|(\*\*|__)(.+?)\4|(\*|_)(.+?)\6/g;
   let cursor = 0;
   for (const match of text.matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
-    if (match[1]) parent.append(Object.assign(document.createElement('code'), { textContent: match[1] }));
-    else if (match[2]) {
+    if (match[1]) {
+      const code = Object.assign(document.createElement('code'), { textContent: match[1] });
+      const path = options.onOpenFile && resolveWorkspaceFile(match[1], options.workspaceRoot, { inlineCode: true });
+      if (path) { const link = fileLink('', path, options); link.append(code); parent.append(link); }
+      else parent.append(code);
+    } else if (match[2]) {
+      const path = options.onOpenFile && resolveWorkspaceFile(match[3], options.workspaceRoot);
       const href = safeUrl(match[3]);
-      if (href) parent.append(Object.assign(document.createElement('a'), { href, textContent: match[2], target: '_blank', rel: 'noopener' }));
+      if (path) parent.append(fileLink(match[2], path, options));
+      else if (href) parent.append(Object.assign(document.createElement('a'), { href, textContent: match[2], target: '_blank', rel: 'noopener' }));
       else parent.append(document.createTextNode(match[0]));
     } else if (match[5]) parent.append(Object.assign(document.createElement('strong'), { textContent: match[5] }));
     else parent.append(Object.assign(document.createElement('em'), { textContent: match[7] }));
@@ -92,15 +113,15 @@ function appendInline(parent, text) {
   if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }
 
-function inlineElement(name, text) {
+function inlineElement(name, text, options) {
   const node = document.createElement(name);
-  appendInline(node, text);
+  appendInline(node, text, options);
   return node;
 }
 
-export function renderMarkdown(container, markdown) {
+export function renderMarkdown(container, markdown, options = {}) {
   const nodes = parseMarkdown(markdown).map((block) => {
-    if (block.type === 'heading') return inlineElement(`h${block.level}`, block.text);
+    if (block.type === 'heading') return inlineElement(`h${block.level}`, block.text, options);
     if (block.type === 'code') {
       const code = document.createElement('code');
       code.textContent = block.text;
@@ -111,25 +132,25 @@ export function renderMarkdown(container, markdown) {
     if (block.type === 'rule') return document.createElement('hr');
     if (block.type === 'list') {
       const list = document.createElement(block.ordered ? 'ol' : 'ul');
-      block.items.forEach((item) => list.append(inlineElement('li', item)));
+      block.items.forEach((item) => list.append(inlineElement('li', item, options)));
       return list;
     }
     if (block.type === 'table') {
       const table = document.createElement('table');
       const head = document.createElement('thead');
       const headerRow = document.createElement('tr');
-      block.headers.forEach((cell) => headerRow.append(inlineElement('th', cell)));
+      block.headers.forEach((cell) => headerRow.append(inlineElement('th', cell, options)));
       head.append(headerRow);
       const body = document.createElement('tbody');
       block.rows.forEach((row) => {
         const rowNode = document.createElement('tr');
-        block.headers.forEach((_, index) => rowNode.append(inlineElement('td', row[index] || '')));
+        block.headers.forEach((_, index) => rowNode.append(inlineElement('td', row[index] || '', options)));
         body.append(rowNode);
       });
       table.append(head, body);
       return table;
     }
-    return inlineElement('p', block.text);
+    return inlineElement('p', block.text, options);
   });
   container.replaceChildren(...nodes);
 }
