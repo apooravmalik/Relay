@@ -7,6 +7,7 @@ usage() {
 Usage:
   relay --version
   relay preflight [--vm NAME] [--json]
+  relay first-push-preview --project DIR [--vm NAME [--root-id ID --name NAME]]
   relay setup-host --vm ALIAS --host H --port P --user U --identity PATH --fingerprint SHA256:... [--yes]
   relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]

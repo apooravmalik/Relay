@@ -7,14 +7,19 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import export_workspace
+from relay_lib import export_workspace, import_workspace
 from relay_lib.transfer_plan import _category
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='relay first-push-preview')
     parser.add_argument('--project', required=True)
+    parser.add_argument('--vm', help='SSH alias for the managed VM')
+    parser.add_argument('--root-id', help='project root ID from helper destination discovery')
+    parser.add_argument('--name', help='new VM workspace name')
     args = parser.parse_args(argv)
+    if (args.root_id or args.name) and not (args.vm and args.root_id and args.name):
+        parser.error('--vm, --root-id and --name must be provided together')
     try:
         root = Path(args.project).expanduser().absolute()
         if root.is_symlink() or not root.is_dir() or root.resolve() != root:
@@ -32,6 +37,13 @@ def main(argv=None):
                   'estimated_bytes': sum(item['size'] for item in files), 'exclusions': exclusions,
                   'potentially_sensitive': [item['path'] for item in files if item['category'] == 'sensitive-runtime'],
                   'notice': 'Git-ignored files may be included. Sensitive-name detection is incomplete. This preview does not check a VM or authorize a transfer.'}
+        if args.vm:
+            ssh, host = import_workspace.ssh_command(args.vm)
+            request = {'root_id': args.root_id, 'name': args.name} if args.root_id else {}
+            result['destination_check'] = import_workspace.remote(ssh, host, '-', 'first_push_destination', request)
+            result['vm'] = args.vm
+            result['notice'] = ('Git-ignored files may be included. Sensitive-name detection is incomplete. '
+                                'A destination check is not a reservation or approval to transfer.')
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except (OSError, RuntimeError, ValueError) as exc:

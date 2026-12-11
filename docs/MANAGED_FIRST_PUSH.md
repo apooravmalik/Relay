@@ -1,7 +1,7 @@
 # Managed first push: assumptions and implementation plan
 
-Status: work in progress. The source preview is implemented; managed first push,
-VM destination checks, transfer, workspace registration and pairing are not.
+Status: work in progress. Source and unreserved destination previews are implemented;
+managed first push, transfer, workspace registration and pairing are not.
 
 ## Assumptions
 
@@ -28,8 +28,10 @@ VM destination checks, transfer, workspace registration and pairing are not.
 ## Initial source preview
 
 `./relay first-push-preview --project /absolute/path` prints a read-only local
-inventory using existing workspace rules. It does not contact the VM, assess a
-destination, reserve data, create a pairing, or authorize a transfer. Pause
+inventory using existing workspace rules. Add `--vm SSH_ALIAS` to list configured
+VM project roots, then add `--root-id ID --name NAME` to check a proposed new
+destination. The installed helper must be configured with `RELAY_PROJECT_ROOTS`.
+The check does not reserve data, create a pairing, or authorize a transfer. Pause
 independent writers during inspection; the inventory is not an atomic snapshot.
 
 ## Premature-ship goals
