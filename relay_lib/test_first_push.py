@@ -69,7 +69,13 @@ class FirstPushPreviewTests(unittest.TestCase):
             result = subprocess.run([*command, '--root-id', root_id, '--name', 'new-project'],
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout)['destination_check']['status'], 'AVAILABLE_UNRESERVED')
+            preview = json.loads(result.stdout)
+            self.assertEqual(preview['destination_check']['status'], 'AVAILABLE_UNRESERVED')
+            self.assertEqual(len(preview['plan_id']), 64)
+            (root / 'file').write_text('changed')
+            revised = subprocess.run([*command, '--root-id', root_id, '--name', 'new-project'],
+                                     env=env, capture_output=True, text=True)
+            self.assertNotEqual(preview['plan_id'], json.loads(revised.stdout)['plan_id'])
             self.assertFalse((target_root / 'new-project').exists())
             (target_root / 'new-project').mkdir()
             collision = subprocess.run([*command, '--root-id', root_id, '--name', 'new-project'],

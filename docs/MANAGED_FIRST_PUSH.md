@@ -95,6 +95,7 @@ pass/fail evidence without recording secrets or source content. These checks are
   over real SSH with trusted host verification. Record remaining limitations.
 
 The `source_digest` in the current preview identifies only the observed local
-inventory. It is not an atomic snapshot, a destination check, or approval to
-transfer; pause independent writers during inspection. Filename-based sensitive
+inventory. The advisory `plan_id` additionally identifies the VM alias and
+selected destination; no apply operation currently accepts or enforces it. Neither
+is an atomic snapshot or approval to transfer; pause independent writers during inspection. Filename-based sensitive
 classification is incomplete and is not a secret scanner.

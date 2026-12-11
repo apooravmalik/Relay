@@ -11,6 +11,20 @@ from relay_lib import export_workspace, import_workspace
 from relay_lib.transfer_plan import _category
 
 
+def source_digest(source):
+    return hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=True,
+                                     separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def plan_id(source_hash, vm, destination):
+    """Identify an advisory review; an eventual apply must independently revalidate it."""
+    if destination.get('status') != 'AVAILABLE_UNRESERVED':
+        raise ValueError('A destination must be selected before identifying a plan.')
+    identity = {'schema_version': 1, 'source_digest': source_hash, 'vm': vm,
+                'root_id': destination['root']['id'], 'destination': destination['destination']}
+    return source_digest(identity)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='relay first-push-preview')
     parser.add_argument('--project', required=True)
@@ -27,8 +41,7 @@ def main(argv=None):
         git, entries, exclusions = export_workspace.inspect(root)
         # This identifies the observed source state only; it is not transfer approval.
         source = {'project': str(root), 'git': git, 'entries': entries, 'exclusions': exclusions}
-        digest = hashlib.sha256(json.dumps(source, sort_keys=True, ensure_ascii=True,
-                                           separators=(',', ':')).encode('ascii')).hexdigest()
+        digest = source_digest(source)
         files = [{'path': entry['path'], 'size': entry['size'], 'category': _category(entry['path'])}
                  for entry in entries if entry['type'] == 'file']
         result = {'schema_version': 1, 'status': 'SOURCE_PREVIEW_ONLY', 'project': str(root),
@@ -42,6 +55,8 @@ def main(argv=None):
             request = {'root_id': args.root_id, 'name': args.name} if args.root_id else {}
             result['destination_check'] = import_workspace.remote(ssh, host, '-', 'first_push_destination', request)
             result['vm'] = args.vm
+            if args.root_id:
+                result['plan_id'] = plan_id(digest, args.vm, result['destination_check'])
             result['notice'] = ('Git-ignored files may be included. Sensitive-name detection is incomplete. '
                                 'A destination check is not a reservation or approval to transfer.')
         print(json.dumps(result, ensure_ascii=True, indent=2))
