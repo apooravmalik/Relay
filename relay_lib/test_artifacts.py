@@ -40,6 +40,19 @@ class ArtifactStoreTests(unittest.TestCase):
             payload = artifacts.decrypt_archive(archive, store, Path(target))
             self.assertEqual((payload / '.env').read_text(), 'TOKEN=synthetic-secret')
 
+    def test_transfer_extraction_enforces_size_member_and_type_limits(self):
+        store = artifacts.ArtifactStore(self.base)
+        archive = store.seal('export-' + 'f' * 32, self.source)
+        for limits in ({'max_bytes': 0}, {'max_members': 1}):
+            with self.subTest(limits=limits), tempfile.TemporaryDirectory() as target:
+                with self.assertRaisesRegex(artifacts.ArtifactError, 'extraction limits'):
+                    artifacts.decrypt_archive(archive, store, Path(target), **limits)
+        (self.source / 'link').symlink_to('.env')
+        archive = store.seal('export-' + 'e' * 32, self.source)
+        with tempfile.TemporaryDirectory() as target:
+            with self.assertRaisesRegex(artifacts.ArtifactError, 'regular files'):
+                artifacts.decrypt_archive(archive, store, Path(target), regular_only=True)
+
     def test_expiry_keeps_newest_ready_and_pending_artifacts(self):
         clock = [100]
         store = artifacts.ArtifactStore(self.base, now=lambda: clock[0])

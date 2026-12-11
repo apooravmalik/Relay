@@ -1,6 +1,6 @@
 import { localPreviewPorts } from './local-preview.js';
 import { followSession, finishedStates } from './session-client.js';
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown } from './markdown.js?v=workspace-file-links-1';
 
 const homeScreen = document.querySelector('#home-screen');
 const workspaceScreen = document.querySelector('#workspace-screen');
@@ -620,7 +620,10 @@ function appendWorkingMessage(showIndicator) {
 function appendAssistantDelta(content, text) {
   const follow = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 80;
   content.dataset.markdown = `${content.dataset.markdown || ''}${text}`;
-  renderMarkdown(content, content.dataset.markdown);
+  renderMarkdown(content, content.dataset.markdown, {
+    workspaceRoot: state.workspace?.path,
+    onOpenFile: (path) => { setTab('files'); void openWorkspaceFile(path); },
+  });
   if (follow) messageList.scrollTop = messageList.scrollHeight;
 }
 

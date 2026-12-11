@@ -9,7 +9,7 @@
   "engines": {
     "node": ">=22.18.0 <23"
   },
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "bin": {
     "relay": "./relay"
   },
@@ -20,6 +20,10 @@
     "relay_lib/batch_push.py",
     "relay_lib/consent.py",
     "relay_lib/export_workspace.py",
+    "relay_lib/first_push.py",
+    "relay_lib/first_push_capture.py",
+    "relay_lib/first_push_protocol.py",
+    "relay_lib/first_push_vm.py",
     "relay_lib/git_handoff.py",
     "relay_lib/import_workspace.py",
     "relay_lib/merge_workspace.py",
@@ -29,6 +33,7 @@
     "relay_lib/setup_host.py",
     "relay_lib/stream_staging.py",
     "relay_lib/transfer_plan.py",
-    "relay_lib/update_workspace.py"
+    "relay_lib/update_workspace.py",
+    "relay_lib/workspace_registry.py"
   ]
 }

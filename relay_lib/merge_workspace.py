@@ -541,6 +541,7 @@ def main():
         with pairfile.with_suffix('.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             pair = json.loads(pairfile.read_text())
+            upd.require_completed_first_push(pair)
             if (pair['workspace_id'] != args.workspace or pair['vm'] != args.vm or
                     pair['destination'] != str(project) or
                     pair['installation_id'] != upd.installation_id(imp.write_json_atomic)):

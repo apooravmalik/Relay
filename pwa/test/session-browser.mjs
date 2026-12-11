@@ -16,7 +16,7 @@ const scopes = new FixtureScopes();
 let starts = 0, interrupts = 0, emit, complete, currentText, output = '', turnId;
 const workspace = { id: 'browser-workspace', name: 'Session browser fixture', path: directory, status: 'ready', gitAvailable: true, branch: 'main', changedFileCount: 0 };
 const run = async ({ text, onEvent }) => {
-  starts++; currentText = text; output = 'tick1\n'; turnId = `turn-${starts}`; emit = onEvent; complete = deferred();
+  starts++; currentText = text; output = `tick1\nSee [the first-push guide](${directory}/README.md), [missing guide](docs/missing.md), and \`docs/guide.md:12\`.\n`; turnId = `turn-${starts}`; emit = onEvent; complete = deferred();
   onEvent({ type: 'conversation', conversation: { id: 'browser-thread', name: 'Persistent session fixture' } });
   onEvent({ type: 'turn', threadId: 'browser-thread', turnId });
   onEvent({ type: 'reasoning', text: 'Checking the workspace.', itemId: 'notes-1', summaryIndex: 0 });
@@ -36,7 +36,11 @@ const server = createRelayServer({ allowLocalDevelopment: true,
     { role: 'assistant', text: output, turnId, itemId: `item-${starts}` },
   ] : [] }),
   workspaceChanges: async () => [], listWorkspaceFiles: async () => ({ entries: [{ kind: 'file', name: 'README.md', path: 'README.md' }] }),
-  workspaceBrowseFile: async () => ({ content: 'fixture file readback' }),
+  workspaceBrowseFile: async (_, filePath) => {
+    if (filePath === 'docs/missing.md') throw new Error('File is not available for preview.');
+    assert.ok(['README.md', 'docs/guide.md'].includes(filePath));
+    return { content: 'fixture file readback' };
+  },
   streamNewTurn: run, streamTurn: run,
   assertPreviewAvailable: async (port) => { if (port === 3000) throw new Error('This port already has a private publication.'); },
   openPreview: async (port) => ({ port, url: `https://preview.example.invalid:${port}/` }),
@@ -94,6 +98,19 @@ try {
   const popup = await opening;
   await popup.waitForURL('https://preview.example.invalid:3001/preview/?frame=5#stage');
   await popup.close();
+  for (const [name, path, content] of [
+    ['the first-push guide', 'README.md', 'fixture file readback'],
+    ['docs/guide.md:12', 'docs/guide.md', 'fixture file readback'],
+    ['missing guide', 'docs/missing.md', 'File is not available for preview.'],
+  ]) {
+    await page.getByRole('link', { name, exact: true }).click();
+    assert.equal(await page.locator('#files-tab').getAttribute('aria-selected'), 'true');
+    assert.equal(await page.locator('#file-title').innerText(), path);
+    await page.locator('#file-content').filter({ hasText: content }).waitFor();
+    await page.locator('#close-file').click();
+    await page.locator('#chats-tab').click();
+    await page.locator('.session-row').first().click();
+  }
   await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).click();
   assert.ok((await page.locator('#file-content').innerText()).includes('fixture file readback')); await page.locator('#close-file').click();
   await page.close();
@@ -122,6 +139,7 @@ try {
   await other.locator('#stop-turn').click(); await waitForState(other, 'Stopped'); await waitForState(page, 'Stopped');
   assert.equal(interrupts, 1);
   await page.reload(); await waitForState(page, 'Stopped');
+  await page.getByRole('link', { name: 'the first-push guide', exact: true }).waitFor();
   await page.getByText('Preparing the changes.', { exact: true }).waitFor();
   assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 0, 'Stopped sessions clear the indicator');
   assert.deepEqual(await page.locator('.reasoning-summary p').allTextContents(), ['Checking the workspace.', 'Preparing the changes.']);

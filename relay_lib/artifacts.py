@@ -365,11 +365,18 @@ def _archive_path(name):
     return parts
 
 
-def unpack(stream, scratch):
+def unpack(stream, scratch, *, max_bytes=None, max_members=None, regular_only=False):
     """Extract one authenticated tar into a fresh private staging directory."""
     seen, directories = set(), []
+    expanded = 0
     with tarfile.open(fileobj=stream, mode='r|') as bundle:
         for item in bundle:
+            expanded += item.size
+            if (item.size < 0 or (max_bytes is not None and expanded > max_bytes) or
+                    (max_members is not None and len(seen) >= max_members)):
+                fail('artifact_corrupt', 'Archive exceeds the approved extraction limits.')
+            if regular_only and not (item.isdir() or item.isfile()):
+                fail('artifact_corrupt', 'Transfer archives may contain only regular files and directories.')
             parts = _archive_path(item.name)
             path = scratch.joinpath(*parts)
             if item.name in seen or any(not scratch.joinpath(*parts[:n]).is_dir() or
@@ -402,12 +409,12 @@ def unpack(stream, scratch):
     return scratch / 'payload'
 
 
-def decrypt_archive(archive, store, scratch):
+def decrypt_archive(archive, store, scratch, **limits):
     with store.locked(shared=True), subprocess.Popen(
             [_tool('age'), '--decrypt', '-i', str(store._identity()), str(archive)],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as cipher:
         try:
-            payload = unpack(cipher.stdout, scratch)
+            payload = unpack(cipher.stdout, scratch, **limits)
         finally:
             cipher.stdout.close()
         if cipher.wait():

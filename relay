@@ -7,6 +7,10 @@ usage() {
 Usage:
   relay --version
   relay preflight [--vm NAME] [--json]
+  relay first-push-preview --project DIR [--vm NAME [--root-id ID --name NAME]]
+  relay first-push --project DIR --vm NAME --root-id ID --name NAME --dry-run
+  relay first-push --project DIR --vm NAME --root-id ID --name NAME --apply --expect PLAN_ID
+  relay first-push --inspect OPERATION_ID | --resume OPERATION_ID | --abort OPERATION_ID
   relay setup-host --vm ALIAS --host H --port P --user U --identity PATH --fingerprint SHA256:... [--yes]
   relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]
@@ -33,6 +37,7 @@ unchanged and that the patch applies cleanly first.
 Pause independent workspace writers while an import snapshot is captured.
 Transfers that would carry sensitive files (.env, keys, certificates) ask first;
 without a terminal they stop unless --include-secrets is given.
+First push approves all reviewed included files with --expect PLAN_ID.
 EOF
 }
 
@@ -149,6 +154,10 @@ project_path() {
 workspace_name() {
   local project=$1
   printf '%s' "$(basename "$project")" | tr -cs 'A-Za-z0-9._-' '-'
+}
+
+command_first_push_preview() {
+  run_python first_push.py --dry-run "$@"
 }
 
 command_doctor() {
@@ -375,6 +384,8 @@ case ${1:-} in
   preflight) shift; run_python preflight.py "$@" ;;
   setup-host) shift; run_python setup_host.py "$@" ;;
   doctor) shift; command_doctor "$@" ;;
+  first-push-preview) shift; command_first_push_preview "$@" ;;
+  first-push) shift; run_python first_push.py "$@" ;;
   push) shift; command_push "$@" ;;
   connect) shift; command_connect "$@" ;;
   workspaces) shift; run_python import_workspace.py --list "$@" ;;
