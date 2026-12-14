@@ -212,6 +212,9 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent);
 
 .session-recovery { padding: 12px; background: #332516; border: 1px solid #a97735; border-radius: 8px; max-height: min(35dvh, 18rem); overflow: auto; overflow-wrap: anywhere; }
 .session-recovery button { margin: 4px; padding: 8px; }
+.session-recovery p { margin: 0 0 8px; }
+.session-recovery .recovery-code { color: var(--muted, #b8b0a0); font-size: 0.8rem; }
+.session-recovery p:empty { display: none; }
 .session-row { border-left: 3px solid var(--accent); }
 
 .codex-card { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; margin: 0 0 20px; padding: 20px; }

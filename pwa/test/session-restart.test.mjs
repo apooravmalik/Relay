@@ -71,20 +71,28 @@ test('controller SIGKILL leaves an orphan blocked and never repeats its prompt; 
   }
 });
 
-test('empty scope without startup fence remains UNCERTAIN, including explicit recovery attempts', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'relay-start-fence-'));
-  let manager;
-  try {
-    const store = new SessionStore(path.join(directory, 'sessions'));
-    const body = { text: 'ambiguous spawn', idempotencyKey: randomUUID(), createdAt: Date.now() };
-    const { input, digest } = SessionStore.request(body);
-    const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: body.idempotencyKey, input, digest, bootId: await bootId() });
-    store.update(session.id, { scope: JSON.stringify({ id: session.id }) }); store.close();
-    const scopes = new FixtureScopes(); scopes.entries.set(session.id, true);
-    manager = new SessionManager({ stateDirectory: directory, scopes }); await manager.ready;
-    assert.equal(manager.store.raw(session.id).state, 'UNCERTAIN');
-    const inspection = await manager.recovery('owner', 'w1', session.id);
-    assert.equal(inspection.evidence.stopped, false);
-    await assert.rejects(manager.recovery('owner', 'w1', session.id, 'terminate', inspection.session.generation), /not proven stopped/);
-  } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
+test('unfenced scope: a populated one stays UNCERTAIN and can still be terminated; an empty one is fenced and released', async () => {
+  for (const populated of [true, false]) {
+    const directory = await mkdtemp(path.join(tmpdir(), 'relay-start-fence-'));
+    let manager;
+    try {
+      const store = new SessionStore(path.join(directory, 'sessions'));
+      const body = { text: 'ambiguous spawn', idempotencyKey: randomUUID(), createdAt: Date.now() };
+      const { input, digest } = SessionStore.request(body);
+      const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: body.idempotencyKey, input, digest, bootId: await bootId() });
+      store.update(session.id, { scope: JSON.stringify({ id: session.id }) }); store.close();
+      const scopes = new FixtureScopes(); scopes.entries.set(session.id, !populated);
+      manager = new SessionManager({ stateDirectory: directory, scopes, log: () => {} }); await manager.ready;
+      if (!populated) {
+        assert.equal(manager.store.raw(session.id).state, 'INTERRUPTED');
+        assert.ok(scopes.fenced.has(session.id), 'an empty scope is closed before the guard is released');
+        continue;
+      }
+      assert.equal(manager.store.raw(session.id).state, 'UNCERTAIN');
+      const inspection = await manager.recovery('owner', 'w1', session.id);
+      assert.equal(inspection.evidence.stopped, false); assert.equal(inspection.evidence.code, 'SCOPE_POPULATED');
+      // Terminate is no longer unreachable before the Codex initialize acknowledgement.
+      assert.equal((await manager.recovery('owner', 'w1', session.id, 'terminate', inspection.session.generation)).session.state, 'INTERRUPTED');
+    } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
+  }
 });

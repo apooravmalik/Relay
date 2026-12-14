@@ -84,8 +84,9 @@ try {
     ]);
     const recoveryData = await result.json();
     if (result.status() === 409) {
-      assert.match(recoveryData.error, /not proven stopped/i, 'A refused recheck must explain the missing stop proof');
-      await page.locator('#recovery-message').filter({ hasText: 'not proven stopped' }).waitFor({ timeout: 30000 });
+      assert.match(recoveryData.code, /^(SCOPE_[A-Z_]+|RECOVERY_CHECK_FAILED|RECONCILE_TIMEOUT)$/, 'A refused recheck must carry a structured reason code');
+      assert.ok(recoveryData.recovery?.nextStep, 'A refused recheck must say what to do next');
+      await page.locator('#recovery-code').filter({ hasText: `Reason code: ${recoveryData.code}` }).waitFor({ timeout: 30000 });
       assert.equal(await page.locator('#prompt').isDisabled(), true);
       let stillBlocked;
       try { stillBlocked = await exec('./relay', ['pull', '--workspace', workspace.id, '--into', destination, '--vm', vm, '--json'], { cwd: process.cwd(), env, timeout: 120000 }); }

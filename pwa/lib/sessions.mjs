@@ -4,12 +4,14 @@ import path from 'node:path';
 import { directoryIdentity, SessionError, SessionStore, terminalStates } from './session-store.mjs';
 import { acquireLock, bootId, ExecutionScopes } from './execution-scope.mjs';
 import { assertTransferIdle } from './transfer-readiness.mjs';
+import { defaultLog, describeReason, wrapperFailure } from './recovery-reasons.mjs';
+import { reconcile } from './recovery.mjs';
 
 export class SessionManager extends EventEmitter {
-  constructor({ stateDirectory = process.env.RELAY_CONTROLLER_STATE_DIR || path.join(homedir(), '.relay-v0/controller'), scopes = new ExecutionScopes(), run, interrupt, openPreview, stopPreview, checkPreview = async () => {}, validateThread = async () => {}, validateInput = async () => {}, now, storeOptions } = {}) {
+  constructor({ stateDirectory = process.env.RELAY_CONTROLLER_STATE_DIR || path.join(homedir(), '.relay-v0/controller'), scopes = new ExecutionScopes(), run, interrupt, openPreview, stopPreview, checkPreview = async () => {}, validateThread = async () => {}, validateInput = async () => {}, now, storeOptions, log = defaultLog, startupReconcileMs = 5000 } = {}) {
     super();
     this.directory = stateDirectory; this.scopes = scopes; this.run = run; this.interrupt = interrupt;
-    this.validateThread = validateThread; this.validateInput = validateInput; this.active = new Map(); this.starting = new Map(); this.fatal = false;
+    this.log = log; this.startupReconcileMs = startupReconcileMs; this.validateThread = validateThread; this.validateInput = validateInput; this.active = new Map(); this.starting = new Map(); this.fatal = false;
     this.openPreview = openPreview; this.stopPreview = stopPreview; this.checkPreview = checkPreview;
     this.ready = this.initialize(now, storeOptions);
     // The HTTP layer can return a sanitized 503 if initialization fails.
@@ -20,20 +22,27 @@ export class SessionManager extends EventEmitter {
     try {
       this.boot = await bootId();
       this.store = new SessionStore(path.join(this.directory, 'sessions'), { now, ...storeOptions, requiredMarker: path.join(this.directory, 'sessions-required') });
+      // Bounded reconciliation: each pending session gets one time-boxed, non-killing pass. It
+      // can only resolve on positive evidence (reboot, removed scope, or an empty scope that
+      // has been atomically closed); everything else stays guarded with a reason code.
       for (const row of this.store.pending()) {
-        let evidence;
-        try {
-          const scope = JSON.parse(row.scope || 'null');
-          evidence = row.boot_id !== this.boot ? { stopped: true, proof: 'host-boot-changed' }
-            : (scope?.armed || row.turn_id) ? await this.scopes.verify(scope) : null;
-        } catch {}
-        if (evidence?.stopped && !this.store.db.prepare('SELECT 1 FROM preview_ports WHERE session_id=?').get(row.id)) this.store.transition(row.id, 'INTERRUPTED', 'Controller restarted; previous task stopped. The prompt was not repeated.', evidence);
-        else if (row.state !== 'UNCERTAIN') this.store.transition(row.id, 'UNCERTAIN', 'Controller restarted without verified task termination. Inspect recovery before continuing.');
+        const evidence = await this.reconcileRow(row, { action: null, fence: true, settle: 3, timeoutMs: this.startupReconcileMs });
+        const previews = this.store.db.prepare('SELECT 1 FROM preview_ports WHERE session_id=?').get(row.id);
+        if (evidence.stopped && !previews) this.store.transition(row.id, 'INTERRUPTED', 'Controller restarted; previous task stopped. The prompt was not repeated.', evidence);
+        else if (row.state !== 'UNCERTAIN') {
+          const code = evidence.stopped ? 'PREVIEW_CLEANUP_PENDING' : evidence.code;
+          this.store.transition(row.id, 'UNCERTAIN', `Controller restarted. ${describeReason(code, evidence.detail).message}`, null, code);
+        }
       }
       this.store.cleanup();
       this.cleanupTimer = setInterval(() => { try { this.store.cleanup(); } catch { this.fatal = true; } }, 3600000);
       this.cleanupTimer.unref();
     } catch (error) { this.store?.close(); await this.singleton.release(); throw error; }
+  }
+  reconcileRow(row, options) { return reconcile({ scopes: this.scopes, row, boot: this.boot, log: this.log, ...options }); }
+  uncertain(id, code, extra = {}) {
+    this.store.transition(id, 'UNCERTAIN', describeReason(code).message, null, code);
+    this.log({ event: 'session.uncertain', sessionId: id, code, ...extra });
   }
   async ensure() { await this.ready.catch(() => { throw new SessionError('Session storage initialization failed. Restore storage before execution.', 503); }); if (this.fatal || !this.singleton.alive()) throw new SessionError('Session storage or controller ownership needs recovery.', 503); }
   async saveAttachment(workspace, save) {
@@ -92,7 +101,7 @@ export class SessionManager extends EventEmitter {
       if (active.finishing || active.checkingLock || (active.lock.alive() && this.singleton.alive())) return;
       active.checkingLock = true;
       try {
-        this.store.transition(reservation.session.id, 'UNCERTAIN', 'Execution lock ownership was lost. Inspect recovery.');
+        this.uncertain(reservation.session.id, 'LOCK_LOST');
         this.signal(reservation.session.id);
         if (active.scope) await this.scopes.stop(active.scope);
       } catch { this.fatal = true; }
@@ -125,11 +134,13 @@ export class SessionManager extends EventEmitter {
         active.scope = await this.scopes.create(id);
         this.store.update(id, { scope: JSON.stringify(active.scope) });
         if (!active.lock.alive()) throw new SessionError('Execution lock was lost before start.');
+        // Committed before any launcher exists: from here on a wrapper may be running.
+        active.scope.phase = 'launching'; this.store.update(id, { scope: JSON.stringify(active.scope) });
         if (this.store.raw(id).state === 'CANCEL_REQUESTED') { outcome = 'INTERRUPTED'; }
         else {
           const result = await this.run({ cwd: workspace.path, ...input, spawnOptions: {
             ...this.scopes.spawnOptions(active.scope),
-            onInitialized: () => { active.scope.armed = true; this.store.update(id, { scope: JSON.stringify(active.scope) }); },
+            onInitialized: () => { active.scope.armed = true; active.scope.phase = 'initialized'; this.store.update(id, { scope: JSON.stringify(active.scope) }); },
           }, onEvent: (event) => this.event(id, event) });
           outcome = result.status === 'completed' ? 'COMPLETED' : result.status === 'interrupted' ? 'INTERRUPTED' : 'FAILED';
         }
@@ -137,7 +148,9 @@ export class SessionManager extends EventEmitter {
     } catch (error) {
       active.unconfirmedChild = Boolean(error.executionUncertain);
       if (this.store.raw(id)?.state === 'CANCEL_REQUESTED') outcome = 'INTERRUPTED';
-      reason = error instanceof SessionError ? error.message : 'Codex execution failed. Inspect the saved conversation and session status.';
+      const launcher = wrapperFailure(error?.message);
+      if (launcher) this.log({ event: 'launcher.failed', sessionId: id, wrapperCode: launcher.code });
+      reason = error instanceof SessionError ? error.message : launcher ? launcher.message : 'Codex execution failed. Inspect the saved conversation and session status.';
     }
     try {
       active.finishing = true;
@@ -155,8 +168,8 @@ export class SessionManager extends EventEmitter {
       await this.cleanPreviews(id);
       this.store.transition(id, outcome, reason, evidence);
       if (active.scope) await this.scopes.remove(active.scope);
-    } catch {
-      try { if (!terminalStates.has(this.store.raw(id).state)) this.store.transition(id, 'UNCERTAIN', 'Task cleanup or durable finalization could not be verified. Workspace handoffs remain blocked.'); }
+    } catch (error) {
+      try { if (!terminalStates.has(this.store.raw(id).state)) this.uncertain(id, active.unconfirmedChild ? 'CHILD_EXIT_UNCONFIRMED' : 'FINALIZATION_FAILED', { errno: typeof error?.code === 'string' ? error.code : undefined, phase: active.scope?.phase }); }
       catch { this.fatal = true; }
     } finally {
       clearTimeout(active.cancelTimer);
@@ -252,7 +265,7 @@ export class SessionManager extends EventEmitter {
           // A bounded Stop escalates only inside the positively identified task scope.
           if (active.scope) await this.scopes.stop(active.scope);
         } catch {
-          try { this.store.transition(id, 'UNCERTAIN', 'Stop deadline elapsed without verified termination.'); this.signal(id); } catch { this.fatal = true; }
+          try { this.uncertain(id, 'STOP_DEADLINE'); this.signal(id); } catch { this.fatal = true; }
         }
       }, 30000);
       active.cancelTimer.unref();
@@ -266,25 +279,22 @@ export class SessionManager extends EventEmitter {
     if (this.active.has(id)) throw new SessionError('Execution finalization is still active. Wait before recovery.');
     const lock = await acquireLock(path.join(this.directory, 'handoff-locks'), workspaceId);
     try {
-      const scope = JSON.parse(row.scope || 'null');
       if (action && generation !== this.store.raw(id).last_event) throw new SessionError('Recovery evidence changed. Inspect again.');
       if (action && !['recheck', 'terminate'].includes(action)) throw new SessionError('Unsupported recovery action.', 400);
       if (action) this.store.db.prepare('INSERT INTO recovery_audit(session_id,actor,action,evidence,created_at) VALUES(?,?,?,?,?)').run(id, owner, `requested:${action}`, JSON.stringify({ generation }), Date.now());
-      let evidence;
-      try {
-        if (row.boot_id !== this.boot) evidence = { stopped: true, proof: 'host-boot-changed' };
-        else {
-          if (!scope?.armed && !row.turn_id) throw new SessionError('Startup was not fenced; an empty scope alone cannot prove stop.');
-          evidence = action === 'terminate' ? await this.scopes.stop(scope) : await this.scopes.verify(scope);
-        }
-      }
-      catch { evidence = { stopped: false, proof: 'unavailable', message: 'Administrator recovery is required. Do not clear the guard manually. See the deployment runbook.' }; }
-      if (!action) return { session, evidence, actions: ['recheck', 'terminate'] };
+      // A bare inspection never changes anything. Recheck/terminate may also close an empty
+      // scope (the startup fence) and terminate may kill only this session's verified scope.
+      const evidence = await this.reconcileRow(this.store.raw(id), { action, fence: Boolean(action), timeoutMs: 15000 });
+      if (!action) return { session, evidence, actions: evidence.actions };
       this.store.db.prepare('INSERT INTO recovery_audit(session_id,actor,action,evidence,created_at) VALUES(?,?,?,?,?)').run(id, owner, `checked:${action}`, JSON.stringify(evidence), Date.now());
-      if (!evidence.stopped) throw new SessionError('Execution is not proven stopped. The workspace remains blocked.');
+      if (!evidence.stopped) {
+        const error = new SessionError(`${evidence.message} ${evidence.nextStep}`, 409, evidence.code);
+        error.recovery = { code: evidence.code, message: evidence.message, nextStep: evidence.nextStep, actions: evidence.actions };
+        throw error;
+      }
       await this.cleanPreviews(id);
       const result = this.store.transition(id, 'INTERRUPTED', 'Recovered after verified termination. Interrupted edits were preserved.', { ...evidence, actor: owner });
-      if (scope) await this.scopes.remove(scope);
+      try { const scope = JSON.parse(row.scope || 'null'); if (scope) await this.scopes.remove(scope); } catch {}
       this.signal(id); return { session: result, evidence };
     } finally { await lock.release(); }
   }

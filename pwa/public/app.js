@@ -31,7 +31,7 @@ const previewPort = document.querySelector('#preview-port');
 const previewStatus = document.querySelector('#preview-status');
 const previewLink = document.querySelector('#preview-link');
 
-const state = { pendingStart: null, session: null, feed: null, view: 0, sessions: [], previewAttempts: new Set(), attachment: null, busy: false, changes: [], conversation: null, fileDirectories: new Map(), filesLoaded: false, models: [], preview: null, projectRoot: null, projectPath: '', turnStatus: null, voiceSupported: false, workspace: null };
+const state = { pendingStart: null, session: null, feed: null, view: 0, sessions: [], previewAttempts: new Set(), attachment: null, busy: false, changes: [], conversation: null, fileDirectories: new Map(), filesLoaded: false, models: [], preview: null, projectRoot: null, projectPath: '', recoveryShown: null, turnStatus: null, voiceSupported: false, workspace: null };
 let workspacePreviewConfig;
 
 function element(name, className, text) {
@@ -47,7 +47,7 @@ async function api(url, options) {
     if (response.status === 401 && response.headers.get('X-Relay-Auth') === 'access-key') location.assign('/login');
     const body = await response.json().catch(() => ({}));
     const error = new Error(body.error || 'Relay controller is unavailable.');
-    error.status = response.status;
+    error.status = response.status; error.code = body.code; error.recovery = body.recovery;
     throw error;
   }
   return response.status === 204 ? null : response.json();
@@ -734,7 +734,7 @@ async function createConversation() {
 }
 
 function detachSession() {
-  state.feed?.abort(); state.feed = null; state.view += 1; state.session = null;
+  state.feed?.abort(); state.feed = null; state.view += 1; state.session = null; state.recoveryShown = null;
   clearPreview();
   setBusy(false);
   document.querySelector('#session-recovery').hidden = true;
@@ -751,7 +751,31 @@ function sessionStatus() {
   stopTurn.hidden = finishedStates.has(session.state) || session.state === 'UNCERTAIN';
   stopTurn.disabled = session.state === 'CANCEL_REQUESTED' || session.phase === 'finishing';
   document.querySelector('#session-recovery').hidden = session.state !== 'UNCERTAIN';
-  document.querySelector('#recovery-message').textContent = session.reason || 'Relay cannot prove this task stopped. New tasks and handoffs are blocked.';
+  if (session.state !== 'UNCERTAIN') { state.recoveryShown = null; return; }
+  // Show the stored reason immediately, then replace it with a live read-only diagnosis
+  // (reason code, plain explanation, next step, and which actions can make progress).
+  if (state.recoveryShown !== `${session.id}:${session.generation}`) {
+    state.recoveryShown = `${session.id}:${session.generation}`;
+    showRecovery({ message: session.reason || 'Relay cannot prove this task stopped. New tasks and handoffs are blocked.', actions: ['recheck', 'terminate'] });
+    void loadRecoveryDiagnosis(session);
+  }
+}
+
+function showRecovery({ message, nextStep = '', code = '', actions = ['recheck', 'terminate'] }) {
+  document.querySelector('#recovery-message').textContent = message;
+  document.querySelector('#recovery-next').textContent = nextStep;
+  document.querySelector('#recovery-code').textContent = code ? `Reason code: ${code}` : '';
+  document.querySelector('#recover-recheck').hidden = !actions.includes('recheck');
+  document.querySelector('#recover-terminate').hidden = !actions.includes('terminate');
+}
+
+async function loadRecoveryDiagnosis(session) {
+  const view = state.view;
+  try {
+    const { evidence } = await api(`/api/workspaces/${state.workspace.id}/sessions/${session.id}/recovery`);
+    if (view !== state.view || state.session?.id !== session.id) return;
+    showRecovery({ message: evidence.message, nextStep: evidence.nextStep || (evidence.stopped ? 'Press "Recheck execution" to release the workspace.' : ''), code: evidence.code || evidence.proof, actions: evidence.actions || ['recheck'] });
+  } catch { /* keep the stored reason; the buttons still work */ }
 }
 
 async function openSession(selected, optimistic = null) {
@@ -1166,5 +1190,9 @@ for (const [id, action] of [['recover-recheck', 'recheck'], ['recover-terminate'
   try {
     const { session } = await api(`/api/workspaces/${state.workspace.id}/sessions/${state.session.id}/recovery`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, generation: state.session.generation }) });
     await openSession(session);
-  } catch (error) { document.querySelector('#recovery-message').textContent = error.message; }
+  } catch (error) {
+    // The server answers with the reason code and which actions can still help.
+    showRecovery({ message: error.recovery?.message || error.message, nextStep: error.recovery?.nextStep || '', code: error.recovery?.code || error.code, actions: error.recovery?.actions || ['recheck', 'terminate'] });
+    if (state.session) state.recoveryShown = `${state.session.id}:${state.session.generation}`;
+  }
 });

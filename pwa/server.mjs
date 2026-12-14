@@ -192,6 +192,7 @@ function sseEvent(response, type, data) {
 }
 
 function appError(error) {
+  if (error instanceof SessionError && error.recovery) return [error.status, error.message, { code: error.code, recovery: error.recovery }];
   if (error instanceof SessionError || error instanceof CodexLoginError) return [error.status, error.message];
   if (error.code?.includes('SQLITE')) return [503, 'Session storage is unavailable. Workspace execution remains protected.'];
   if (error.code === 'WORKSPACE_BUSY') return [409, error.message];
@@ -439,9 +440,9 @@ export function createRelayServer(dependencies = {}) {
       }
       return writeError(response, 404, 'Not found.');
     } catch (error) {
-      const [status, message] = appError(error);
+      const [status, message, extra] = appError(error);
       if (response.headersSent) return response.end();
-      return writeError(response, status, message);
+      return writeJson(response, status, { error: message, ...extra });
     }
   });
   server.sessions = sessions;

@@ -77,7 +77,10 @@ try {
   assert.equal(response.status(), 409, 'Uncertain execution must block a second task');
   assert.ok(selection.sessionId);
   await page.locator('#recover-recheck').click({ timeout: 5000 });
-  await page.locator('#recovery-message').filter({ hasText: 'not proven stopped' }).waitFor({ timeout });
+  // The fixture controller has no record of the old scope, so the refusal must carry a reason code and next step.
+  await page.locator('#recovery-code').filter({ hasText: 'Reason code: RECOVERY_CHECK_FAILED' }).waitFor({ timeout });
+  await page.locator('#recovery-next').filter({ hasText: 'Press Recheck' }).waitFor({ timeout });
+  assert.match(await page.locator('#recovery-message').innerText(), /recovery check failed/);
   assert.equal(await page.locator('#prompt').isDisabled(), true, 'Failed recovery must retain the guard');
   await page.screenshot({ path: '/tmp/relay-browser-crash-fixed.png' });
   console.log('PASS: browser reopened to UNCERTAIN after controller SIGKILL; orphan continued, prompt was not repeated and a new task was blocked.');

@@ -202,7 +202,7 @@ export class SessionStore {
     if (!entries.length || entries.some(([key]) => !allowed.has(key))) throw new Error('Invalid session metadata field.');
     this.db.prepare(`UPDATE sessions SET ${entries.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=?`).run(...entries.map(([, value]) => value), this.now(), id);
   }
-  transition(id, state, reason = null, evidence = null) {
+  transition(id, state, reason = null, evidence = null, code = null) {
     return this.transaction(() => {
       const row = this.raw(id);
       if (row.state === state) return this.view(row);
@@ -210,7 +210,7 @@ export class SessionStore {
       if (terminalStates.has(state) && !evidence?.stopped) throw new SessionError('Verified execution-stop evidence is required.');
       const terminal = terminalStates.has(state);
       this.db.prepare('UPDATE sessions SET state=?,phase=?,reason=?,terminal_at=?,updated_at=? WHERE id=?').run(state, terminal ? 'finished' : state === 'CANCEL_REQUESTED' ? 'stopping' : state === 'UNCERTAIN' ? 'recovery' : 'working', reason, terminal ? this.now() : null, this.now(), id);
-      this.insertEvent(id, 'status', { state, reason, phase: terminal ? 'finished' : state === 'CANCEL_REQUESTED' ? 'stopping' : state === 'UNCERTAIN' ? 'recovery' : 'working' });
+      this.insertEvent(id, 'status', { state, reason, ...(code ? { code } : {}), phase: terminal ? 'finished' : state === 'CANCEL_REQUESTED' ? 'stopping' : state === 'UNCERTAIN' ? 'recovery' : 'working' });
       if (terminal) this.db.prepare('DELETE FROM workspace_guards WHERE session_id=?').run(id);
       if (evidence) this.db.prepare('INSERT INTO recovery_audit(session_id,actor,action,evidence,created_at) VALUES(?,?,?,?,?)').run(id, evidence.actor || 'controller', state, JSON.stringify(evidence), this.now());
       return this.view(this.raw(id));

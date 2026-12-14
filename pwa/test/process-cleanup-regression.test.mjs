@@ -26,7 +26,7 @@ test('production verify distinguishes populated and empty task scopes', async ()
 }));
 
 test('production verify refuses a changed scope identity', async () => fixture(async (scopes, scope) => {
-  await assert.rejects(scopes.verify({ ...scope, inode: '0' }), /identity changed/);
+  await assert.rejects(scopes.verify({ ...scope, inode: '0' }), { code: 'SCOPE_IDENTITY_CHANGED' });
 }));
 
 test('production stop kills the scope and waits for positive empty-scope evidence', async () => fixture(async (scopes, scope) => {
