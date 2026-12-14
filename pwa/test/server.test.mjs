@@ -3,11 +3,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FixtureScopes } from './fixtures/session-fixtures.mjs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { FixtureScopes, deferred } from './fixtures/session-fixtures.mjs';
 import test from 'node:test';
 import { createRelayServer } from '../server.mjs';
 
-async function withServer(testBody) {
+async function withServer(testBody, overrides = {}) {
   const hidden = [];
   const interruptions = [];
   const previews = [];
@@ -65,6 +67,8 @@ async function withServer(testBody) {
       onEvent({ type: 'delta', text: `Echo: ${text}` });
       return { status: 'completed' };
     },
+    logError: () => {},
+    ...overrides,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -87,6 +91,73 @@ test('server requires the configured Tailnet identity before serving a workspace
     assert.equal(allowed.status, 200);
     assert.deepEqual((await allowed.json()).workspaces.map((workspace) => workspace.id), ['workspace-1']);
   });
+});
+
+test('numeric subprocess exit codes pass through actual HTTP error handling without killing the controller', async () => {
+  const diagnostics = [];
+  await withServer(async ({ base }) => {
+    const headers = { 'Tailscale-User-Login': 'owner@example.com' };
+    const response = await fetch(`${base}/api/codex/models`, { headers });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /controller command failed/);
+    assert.equal((await fetch(`${base}/api/health`, { headers })).status, 200);
+    assert.equal(diagnostics[0].exitCode, 7);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /private-content|secret-token/);
+  }, {
+    listModels: () => promisify(execFile)(process.execPath, ['-e', "process.stderr.write('private-content token=secret-token'); process.exit(7)"]),
+    logError: (value) => diagnostics.push(value),
+  });
+});
+
+test('unexpected thrown values and malformed codes cannot crash the HTTP boundary', async () => {
+  const hostile = new Proxy({}, { get() { throw new Error('getter failed'); }, getPrototypeOf() { throw new Error('prototype failed'); } });
+  const values = [null, undefined, 'private thrown string', 12, Symbol('private'), { code: {} }, { code: ['SQLITE_BUSY'] }, { code: Symbol('bad') }, hostile,
+    Object.assign(new Error('private content'), { code: 'SQLITE_BUSY' }), new Error('Choose a model.')];
+  const statuses = [500, 500, 500, 500, 500, 500, 500, 500, 500, 503, 400];
+  let index = 0;
+  await withServer(async ({ base }) => {
+    const headers = { 'Tailscale-User-Login': 'owner@example.com' };
+    for (const status of statuses) {
+      const response = await fetch(`${base}/api/codex/models`, { headers });
+      assert.equal(response.status, status);
+      assert.equal(typeof (await response.json()).error, 'string');
+      assert.equal((await fetch(`${base}/api/health`, { headers })).status, 200);
+    }
+  }, { listModels: async () => { throw values[index++]; }, logError: () => { throw new Error('broken logger'); } });
+});
+
+test('saved workspace previews resolve only after the HTTP owner and workspace checks', async () => {
+  const calls = [];
+  await withServer(async ({ base }) => {
+    assert.equal((await fetch(`${base}/api/workspaces/workspace-1/preview?port=3000`)).status, 401);
+    const headers = { 'Tailscale-User-Login': 'owner@example.com' };
+    assert.equal((await fetch(`${base}/api/workspaces/other/preview?port=3000`, { headers })).status, 404);
+    const response = await fetch(`${base}/api/workspaces/workspace-1/preview?port=3000`, { headers });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).preview.saved, true);
+    assert.deepEqual(calls.map(([workspace, port]) => [workspace.id, port]), [['workspace-1', '3000']]);
+  }, { workspacePreview: async (...args) => { calls.push(args); return { port: 3301, url: 'https://relay.example.ts.net:3301/', saved: true }; } });
+});
+
+test('disconnecting an HTTP preview request cancels its backend readiness work', async () => {
+  const entered = deferred(), cancelled = deferred();
+  await withServer(async ({ base }) => {
+    const controller = new AbortController();
+    const request = fetch(`${base}/api/workspaces/workspace-1/preview`, {
+      method: 'POST', signal: controller.signal,
+      headers: { 'Tailscale-User-Login': 'owner@example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session', port: 3000 }),
+    });
+    const rejected = assert.rejects(request, /abort/i);
+    await entered.promise; controller.abort(); await rejected; await cancelled.promise;
+  }, { sessions: {
+    active: new Map(), close: async () => {},
+    preview: async (owner, workspace, session, port, { signal }) => {
+      entered.resolve();
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      cancelled.resolve(); throw signal.reason;
+    },
+  } });
 });
 
 test('PWA assets revalidate after a private-controller deployment', async () => {

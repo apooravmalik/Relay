@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createPreviewManager } from '../lib/previews.mjs';
-import { previewFixture } from './fixtures/preview-fixtures.mjs';
+import { previewFixture, serveConfigFixture } from './fixtures/preview-fixtures.mjs';
 import { deferred } from './fixtures/session-fixtures.mjs';
 
 const published = (calls) => calls.some(([, args]) => args.includes('--bg'));
@@ -100,7 +100,7 @@ test('a publication command failure is rolled back', async () => {
     if (args.includes('--bg')) throw new Error('Serve failed');
     return { stdout: '' };
   } });
-  await assert.rejects(manager.open(3000), /Serve failed/);
+  await assert.rejects(manager.open(3000), /publication command failed/);
   assert.equal(calls.at(-1).at(-1), 'off');
 });
 
@@ -110,12 +110,13 @@ test('real loopback HTTP server becomes ready only after compilation succeeds', 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port, calls = [];
   const run = promisify(execFile);
+  const fixtureRun = async (file, args, options) => {
+    if (file === 'ss') return run(file, args, options);
+    calls.push(args);
+    return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
+  };
   const manager = createPreviewManager({ initialDelayMs: 0, pollIntervalMs: 10, startupTimeoutMs: 5000,
-    run: async (file, args, options) => {
-      if (file === 'ss') return run(file, args, options);
-      calls.push(args);
-      return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
-    },
+    run: fixtureRun, serveConfig: serveConfigFixture(fixtureRun),
   });
   try {
     await manager.open(port);

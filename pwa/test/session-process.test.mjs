@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createPreviewManager } from '../lib/previews.mjs';
+import { serveConfigFixture } from './fixtures/preview-fixtures.mjs';
 import { createRelayServer } from '../server.mjs';
 
 // An explicitly injected test process group exercises real sockets/writes and RPC.
@@ -54,12 +55,13 @@ for (const outcome of ['complete', 'stop']) test(`real process task survives HTT
   const directory = await mkdtemp(path.join(tmpdir(), 'relay-process-e2e-'));
   const stateDirectory = path.join(directory, 'controller');
   const publications = [];
+  const fixtureRun = async (file, args, options) => {
+    if (file === 'ss') return promisify(execFile)(file, args, options);
+    publications.push(args);
+    return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
+  };
   const previews = createPreviewManager({ initialDelayMs: 0, pollIntervalMs: 10, startupTimeoutMs: 5000,
-    run: async (file, args, options) => {
-      if (file === 'ss') return promisify(execFile)(file, args, options);
-      publications.push(args);
-      return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
-    },
+    run: fixtureRun, serveConfig: serveConfigFixture(fixtureRun),
   });
   const server = createRelayServer({ allowLocalDevelopment: true,
     openPreview: (port, options) => previews.open(port, options),

@@ -1,6 +1,6 @@
 # Relay — Open Problems and Validation Backlog
 
-**Last reviewed 6 December 2026 for managed-beta scope.** Older entries retain
+**Last reviewed 14 December 2026 for recovery/preview reliability.** Older entries retain
 their dated evidence. [Current index](../open-problems.md)
 
 This is the working list of problems found while testing the Mac → VM → phone
@@ -717,3 +717,75 @@ passed 83; three opt-in VM tests were skipped.
 Candidate rollout and end-to-end validation over real SSH and Codex are tracked
 under RLY-023. Direct SSH commands and external editors are outside the managed
 reservation protocol.
+
+
+## 14 December 2026 recovery and preview incident
+
+RLY-030 through RLY-034 were reserved after checking the repository's existing
+GitHub issues. They remain **open**, with implementation evidence distinguished
+from pending production/physical-device acceptance. No database rows were
+manually deleted and no live controller, publication or container was stopped
+by implementation. See the [incident and lifecycle report](RELAY_PWA_RELIABILITY_2026_12_14.md)
+and [candidate deployment/rollback runbook](RELAY_PWA_RELIABILITY_DEPLOYMENT.md).
+
+### RLY-030 · Missing same-boot execution cgroup blocks recovery
+
+**Priority:** P0. **Issue:** [#49](https://github.com/apooravmalik/Relay/issues/49).
+**Confirmed:** An armed session with a turn ID could not recover after systemd
+restarted its controller and removed the task cgroup. Missing cgroup alone does
+not prove termination. **Candidate:** Durable wrapper join receipt and recorded
+boot/controller process/service invocation identity support narrowly proven
+replacement recovery. Failed fences, reused identities, surviving descendants,
+permissions and insufficient old evidence retain guards with a concrete reason.
+**Acceptance:** Run isolated service crash/restart under actual systemd delegation,
+retain edits/history, and verify normal atomic guard release and handoff safety.
+
+### RLY-031 · Numeric subprocess code crashes the HTTP error handler
+
+**Priority:** P0. **Issue:** [#50](https://github.com/apooravmalik/Relay/issues/50).
+**Confirmed:** `error.code?.includes` throws for numeric exit codes, causing the
+14 December production controller crashes. **Candidate:** Defensive normalization
+handles arbitrary thrown values; structured diagnostic metadata excludes command
+arguments, stderr, raw messages and workspace contents. Actual HTTP failure
+regressions must leave the server responding to health requests.
+**Acceptance:** Check the deployed version and restart count during representative
+request/recovery failures. Preserve the production string-type hotfix behavior.
+
+### RLY-032 · Already-absent preview prevents guard release
+
+**Priority:** P0. **Issue:** [#51](https://github.com/apooravmalik/Relay/issues/51).
+**Confirmed:** Port 3051 stayed in SQLite after host reboot despite no Serve
+publication/listener; unconditional removal failed. **Candidate:** Verified
+absence is successful cleanup; present routes require exact ownership and a
+conditional generation check. Startup reconciles only after stop proof; failed
+cleanup retains the record and guard. **Acceptance:** Actual Tailscale LocalAPI
+operator permissions, no-ETag fail-closed behavior, concurrent publication changes,
+unrelated route preservation and full recovery/atomic guard release.
+
+### RLY-033 · Phone localhost links and task-only preview lifetime
+
+**Priority:** P1. **Issue:** [#52](https://github.com/apooravmalik/Relay/issues/52).
+**Confirmed:** Bare/inline links have no control; autodetection swallowed errors
+and prevented retries. Task servers intentionally end with the task, which is
+insufficient for inspecting finished apps. **Candidate:** Explicit URL controls,
+path/query/fragment handling, saved workspace readiness authorization, bounded
+visible retries/cancellation and popup-safe anchor. **Remaining architecture:**
+An operator-managed configured workspace service can persist today. A new managed
+supervisor requires durable service guards, resource/restart policy, stop actions
+and handoff coordination; never retain arbitrary task children. Docker daemon
+writers require separate explicit ownership and were not modified.
+**Acceptance:** Physical phone navigation, completed-chat saved preview reuse,
+private listener/publication checks, failed startup and concurrent-workspace
+races. Track persistent supervisor work here until implemented and accepted.
+
+### RLY-034 · Mobile Preview modal reliability
+
+**Priority:** P1. **Issue:** [#53](https://github.com/apooravmalik/Relay/issues/53).
+**Reported:** Physical Android Preview modal fails; exact device failure is not
+yet reproduced. Chromium before-fix evidence showed missing bare-URL controls
+and close-during-request/reopen left Create link disabled while the old response
+restored a stale ready link; idle modal opening itself worked. **Candidate:** Workspace context, cancellation,
+visible loading/errors/retry, close/reopen state and constrained viewport layout.
+**Acceptance:** Native dialog/back gesture, Android keyboard/rotation, installed
+PWA navigation/popups, reload/reconnect/cache refresh and workspace/session races.
+Do not equate a browser fixture with the physical device failure being resolved.

@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { SessionManager } from '../lib/sessions.mjs';
 import { SessionStore } from '../lib/session-store.mjs';
 import { bootId } from '../lib/execution-scope.mjs';
+import { PreviewError } from '../lib/previews.mjs';
 import { FixtureScopes } from './fixtures/session-fixtures.mjs';
 
 const managerModule = new URL('../lib/sessions.mjs', import.meta.url).href;
@@ -79,12 +80,73 @@ test('empty scope without startup fence remains UNCERTAIN, including explicit re
     const body = { text: 'ambiguous spawn', idempotencyKey: randomUUID(), createdAt: Date.now() };
     const { input, digest } = SessionStore.request(body);
     const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: body.idempotencyKey, input, digest, bootId: await bootId() });
-    store.update(session.id, { scope: JSON.stringify({ id: session.id }) }); store.close();
+    store.update(session.id, { scope: JSON.stringify({ id: session.id, bootId: await bootId() }) }); store.close();
     const scopes = new FixtureScopes(); scopes.entries.set(session.id, true);
     manager = new SessionManager({ stateDirectory: directory, scopes }); await manager.ready;
     assert.equal(manager.store.raw(session.id).state, 'UNCERTAIN');
     const inspection = await manager.recovery('owner', 'w1', session.id);
     assert.equal(inspection.evidence.stopped, false);
     await assert.rejects(manager.recovery('owner', 'w1', session.id, 'terminate', inspection.session.generation), /not proven stopped/);
+  } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+for (const fails of [false, true]) test(`startup preview reconciliation ${fails ? 'retains guard on unverified removal' : 'clears stale publication before releasing guard'}`, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'relay-startup-preview-'));
+  let manager;
+  try {
+    const store = new SessionStore(path.join(directory, 'sessions'));
+    const body = { text: 'preserve interrupted edits', idempotencyKey: randomUUID(), createdAt: Date.now() };
+    const { input, digest } = SessionStore.request(body);
+    const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: body.idempotencyKey, input, digest, bootId: '22222222-2222-4222-8222-222222222222' });
+    store.append(session.id, 'delta', { text: 'saved history' });
+    store.db.prepare('INSERT INTO preview_ports(port,session_id,url) VALUES(?,?,?)').run(3051, session.id, 'https://fixture.ts.net:3051');
+    store.close();
+    const calls = [];
+    manager = new SessionManager({ stateDirectory: directory, scopes: new FixtureScopes(), stopPreview: async (port, options) => {
+      calls.push({ port, options });
+      assert.ok(manager.store.db.prepare('SELECT 1 FROM workspace_guards WHERE session_id=?').get(session.id));
+      if (fails) throw new PreviewError('Private preview status could not be verified (permission denied). Restore Tailscale permissions, then retry.', 503, 'PREVIEW_PERMISSION');
+    } });
+    await manager.ready;
+    assert.deepEqual(calls, [{ port: 3051, options: { url: 'https://fixture.ts.net:3051' } }]);
+    assert.equal(manager.store.raw(session.id).state, fails ? 'UNCERTAIN' : 'INTERRUPTED');
+    if (fails) {
+      const failed = manager.store.db.prepare("SELECT evidence FROM recovery_audit WHERE action='startup:reconciliation-failed'").get();
+      const evidence = JSON.parse(failed.evidence);
+      assert.equal(evidence.code, 'PREVIEW_PERMISSION');
+      assert.match(evidence.message, /Restore Tailscale permissions/);
+      assert.equal(manager.store.raw(session.id).reason, evidence.message);
+    }
+    assert.equal(Boolean(manager.store.db.prepare('SELECT 1 FROM workspace_guards WHERE session_id=?').get(session.id)), fails);
+    assert.equal(Boolean(manager.store.db.prepare('SELECT 1 FROM preview_ports WHERE session_id=?').get(session.id)), fails);
+    assert.equal(manager.store.events(session.id).find((event) => event.type === 'delta').text, 'saved history');
+    const audit = manager.store.db.prepare("SELECT evidence FROM recovery_audit WHERE action='startup:execution-check'").get();
+    assert.equal(JSON.parse(audit.evidence).proof, 'host-boot-changed');
+  } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+
+for (const variant of ['empty-row', 'malformed-row', 'missing-scope-boot', 'mismatched-scope-boot']) test(`startup and explicit recovery retain guard for ${variant}`, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'relay-invalid-boot-'));
+  let manager;
+  try {
+    const store = new SessionStore(path.join(directory, 'sessions'));
+    const body = { text: 'preserve edits', idempotencyKey: randomUUID(), createdAt: Date.now() };
+    const { input, digest } = SessionStore.request(body), current = await bootId();
+    const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: body.idempotencyKey, input, digest, bootId: current });
+    const scope = { id: session.id, bootId: current, armed: true };
+    if (variant === 'missing-scope-boot') delete scope.bootId;
+    if (variant === 'mismatched-scope-boot') scope.bootId = '22222222-2222-4222-8222-222222222222';
+    store.update(session.id, { scope: JSON.stringify(scope) });
+    if (variant === 'empty-row' || variant === 'malformed-row') store.db.prepare('UPDATE sessions SET boot_id=? WHERE id=?').run(variant === 'empty-row' ? '' : 'invalid', session.id);
+    store.close();
+    const scopes = new FixtureScopes(); scopes.entries.set(session.id, true);
+    manager = new SessionManager({ stateDirectory: directory, scopes }); await manager.ready;
+    assert.equal(manager.store.raw(session.id).state, 'UNCERTAIN');
+    const inspection = await manager.recovery('owner', 'w1', session.id);
+    assert.equal(inspection.evidence.stopped, false);
+    assert.equal(inspection.evidence.code, 'SCOPE_BOOT_UNVERIFIED');
+    await assert.rejects(manager.recovery('owner', 'w1', session.id, 'recheck', inspection.session.generation), { code: 'SCOPE_BOOT_UNVERIFIED' });
+    assert.ok(manager.store.db.prepare('SELECT 1 FROM workspace_guards WHERE session_id=?').get(session.id));
   } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
 });

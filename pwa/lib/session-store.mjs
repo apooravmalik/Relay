@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, chmodSync, existsSync, lstatSync, openSync, closeSync, fsyncSync, writeFileSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdirSync, chmodSync, existsSync, lstatSync, openSync, closeSync, fsyncSync, writeFileSync, readFileSync, realpathSync, statSync, readdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 
 export const terminalStates = new Set(['COMPLETED', 'FAILED', 'INTERRUPTED']);
@@ -44,6 +44,7 @@ export function directoryIdentity(directory) {
 
 export class SessionStore {
   constructor(directory, { now = Date.now, maxSessionBytes = 64 * 1024 ** 2, maxTotalBytes = 1024 ** 3, requiredMarker } = {}) {
+    this.directory = directory;
     this.now = now; this.maxSessionBytes = maxSessionBytes; this.maxTotalBytes = maxTotalBytes;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (lstatSync(directory).isSymbolicLink()) throw new SessionError('Session storage must be a private directory.', 503);
@@ -112,6 +113,9 @@ export class SessionStore {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = work(); this.db.exec('COMMIT'); return result; }
     catch (error) { try { this.db.exec('ROLLBACK'); } catch {} throw error; }
+  }
+  recordEvidence(id, action, evidence, actor = 'controller') {
+    this.db.prepare('INSERT INTO recovery_audit(session_id,actor,action,evidence,created_at) VALUES(?,?,?,?,?)').run(id, actor, action, JSON.stringify(evidence), this.now());
   }
   raw(id) { return this.db.prepare('SELECT * FROM sessions WHERE id=?').get(id); }
   view(row) {
@@ -228,6 +232,19 @@ export class SessionStore {
       this.db.prepare('UPDATE sessions SET event_bytes=0,events_expired=1 WHERE terminal_at IS NOT NULL AND terminal_at<?').run(this.now() - 7 * day);
       this.db.prepare('DELETE FROM sessions WHERE terminal_at IS NOT NULL AND terminal_at<?').run(this.now() - 30 * day);
     });
+    // Receipt evidence follows terminal metadata retention. Never remove a
+    // receipt while any session row (especially an uncertain guard) survives.
+    // Sweep after the commit so a crash cannot remove evidence prematurely;
+    // the next cleanup also collects files orphaned by a prior crash.
+    const evidenceDirectory = path.join(this.directory, 'execution-evidence');
+    let receipts = [];
+    try { receipts = readdirSync(evidenceDirectory); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    for (const receipt of receipts) {
+      if (!/^[0-9a-f-]{36}\.json$/.test(receipt)) continue;
+      if (!this.raw(receipt.slice(0, -5))) {
+        try { unlinkSync(path.join(evidenceDirectory, receipt)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    }
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
     this.db.exec('PRAGMA incremental_vacuum(1024)');
   }

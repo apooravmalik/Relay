@@ -175,3 +175,68 @@ test('a new preview waits for an in-flight removal before publishing again', asy
   assert.equal(published, true);
   assert.ok(manager.store.db.prepare('SELECT url FROM preview_ports WHERE port=?').get(8765).url);
 }));
+
+test('cancellation during scope creation discards the never-launched scope without requiring a startup fence', async () => fixture(async ({ manager, scopes, workspace, body, starts }) => {
+  const created = deferred(), release = deferred();
+  scopes.create = async (id) => { created.resolve(); await release.promise; return { id, version: 2 }; };
+  let discarded = 0;
+  scopes.discardUnlaunched = async () => { discarded++; };
+  scopes.stop = async () => assert.fail('A never-launched scope has no startup fence');
+  const session = await manager.start('owner', workspace, body);
+  await created.promise;
+  const work = manager.active.get(session.id).work;
+  await manager.stop('owner', workspace.id, session.id);
+  release.resolve(); await work;
+  assert.equal(starts(), 0);
+  assert.equal(discarded, 1);
+  assert.equal(manager.store.raw(session.id).state, 'INTERRUPTED');
+  assert.equal(manager.store.db.prepare('SELECT 1 FROM workspace_guards WHERE session_id=?').get(session.id), undefined);
+  const audit = manager.store.db.prepare("SELECT evidence FROM recovery_audit WHERE action='execution:stopped'").get();
+  assert.equal(JSON.parse(audit.evidence).proof, 'live-controller-never-spawned');
+}));
+
+for (const queued of [false, true]) test(`client cancellation ${queued ? 'while queued never publishes' : 'during preview readiness rolls back ownership'}`, async () => fixture(async ({ manager, started, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  const controller = new AbortController(), opening = deferred(), release = deferred();
+  let publications = 0;
+  if (queued) manager.active.get(session.id).previewWork = release.promise;
+  manager.openPreview = async (port, { signal }) => {
+    publications++; opening.resolve();
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  };
+  const work = manager.preview('owner', workspace.id, session.id, 8765, { signal: controller.signal });
+  const rejected = assert.rejects(work, /Client disconnected/);
+  if (!queued) await opening.promise;
+  controller.abort(new Error('Client disconnected'));
+  release.resolve(); await rejected;
+  assert.equal(publications, queued ? 0 : 1);
+  assert.equal(manager.store.db.prepare('SELECT 1 FROM preview_ports WHERE port=?').get(8765), undefined);
+}));
+
+test('reusing a recorded preview rechecks publication readiness and reconciles failures with its saved URL', async () => fixture(async ({ manager, started, workspace, body }) => {
+  const session = await manager.start('owner', workspace, body); await started.promise;
+  const first = await manager.preview('owner', workspace.id, session.id, 8765);
+  let checks = 0, cleanup;
+  manager.openPreview = async (port, { expected, signal, checkOwnership }) => {
+    checks++; assert.deepEqual(expected, { url: first.url });
+    assert.equal(signal.aborted, false); assert.equal(await checkOwnership(), true);
+    throw new Error('Recorded preview is not ready');
+  };
+  manager.stopPreview = async (port, options) => { cleanup = { port, options }; };
+  await assert.rejects(manager.preview('owner', workspace.id, session.id, 8765), /not ready/);
+  assert.equal(checks, 1);
+  assert.deepEqual(cleanup, { port: 8765, options: { url: first.url } });
+  assert.equal(manager.store.db.prepare('SELECT 1 FROM preview_ports WHERE port=?').get(8765), undefined);
+}));
+
+test('unexpected null execution failure still verifies cleanup and releases the guard', async () => fixture(async ({ manager, workspace, body }) => {
+  manager.run = async () => { throw null; };
+  const session = await manager.start('owner', workspace, body);
+  const execution = manager.active.get(session.id);
+  await execution?.work;
+  assert.equal(manager.store.raw(session.id).state, 'FAILED');
+  assert.equal(manager.active.has(session.id), false);
+  assert.equal(manager.store.db.prepare('SELECT 1 FROM workspace_guards WHERE session_id=?').get(session.id), undefined);
+}));

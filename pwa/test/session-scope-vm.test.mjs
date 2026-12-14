@@ -14,12 +14,12 @@ test('delegated cgroup contains a detached server after its parent dies and prov
   const scopes = new ExecutionScopes();
   await scopes.available();
   const directory = await mkdtemp(path.join(tmpdir(), 'relay-scope-vm-'));
-  const scope = await scopes.create(randomUUID());
+  const scope = await scopes.create(randomUUID(), { evidenceDirectory: path.join(directory, 'evidence') });
   const record = path.join(directory, 'server.json');
   const serverCode = `const fs=require('node:fs'); const http=require('node:http'); const server=http.createServer((q,r)=>r.end('scope-fixture')); server.listen(0,'127.0.0.1',()=>fs.writeFileSync(process.argv[1],JSON.stringify({pid:process.pid,port:server.address().port})));`;
   const parentCode = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(serverCode)},process.argv[1]],{detached:true,stdio:'ignore'}); setInterval(()=>{},1000);`;
   const wrapper = fileURLToPath(new URL('../../relay_lib/session_scope_exec.py', import.meta.url));
-  const child = spawn('python3', [wrapper, scope.directory, scope.inode, process.execPath, '-e', parentCode, record], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn('python3', [wrapper, scope.directory, scope.inode, '--receipt', scope.receipt, process.execPath, '-e', parentCode, record], { stdio: ['ignore', 'ignore', 'pipe'] });
   let info;
   try {
     for (let n = 0; n < 200; n++) { try { info = JSON.parse(await readFile(record, 'utf8')); break; } catch { await sleep(25); } }
