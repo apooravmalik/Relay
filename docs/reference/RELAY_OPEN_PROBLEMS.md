@@ -789,3 +789,22 @@ visible loading/errors/retry, close/reopen state and constrained viewport layout
 **Acceptance:** Native dialog/back gesture, Android keyboard/rotation, installed
 PWA navigation/popups, reload/reconnect/cache refresh and workspace/session races.
 Do not equate a browser fixture with the physical device failure being resolved.
+
+
+**Android acceptance follow-up for ab85944:** The user observed manual port
+3001 beside an unlabeled historical port 8765 from a completed task. Chromium
+reproduced that exact state. Detection scanned the whole transcript without
+tracking task provenance, and status/retry labels did not identify the manual
+selection. The follow-up separates manual selection from current-task detections
+and historical, unverified URLs, moves suggestions below the selected port's
+status/actions, and keeps the entered port visible through loading/results.
+Port edits clear retry/readiness/Stop state; late lookup/removal responses cannot
+restore it. Idle checks reuse only backend-authorized saved workspace previews;
+no execution or ownership checks were changed. Behavioural coverage lives in
+`pwa/test/preview-port-selection-browser.mjs` (completed-session replay, manual
+3001 vs historical 8765, selected-port outcomes, saved idle preview, cancellation,
+Stop and retry state). Validation: all three Playwright flows passed at mobile/desktop sizes, the
+full Node suite passed 240 tests with one opt-in skip, and syntax/diff checks
+passed. Repeat physical Android acceptance on this follow-up; the earlier
+reported confusion is now confirmed, while keyboard/installed-PWA
+acceptance remains pending. No production restart or deployment was performed.

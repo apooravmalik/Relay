@@ -23,8 +23,8 @@ test('chat UI bounds scrolling and prevents concurrent sends', () => {
 });
 
 test('PWA markup versions its UI assets after a controller deployment', () => {
-  assert.match(markup, /styles\.css\?v=preview-reliability-1/);
-  assert.match(markup, /app\.js\?v=preview-reliability-1/);
+  assert.match(markup, /styles\.css\?v=preview-port-selection-1/);
+  assert.match(markup, /app\.js\?v=preview-port-selection-1/);
 });
 
 test('chat messages render safe Markdown instead of raw HTML text', () => {
