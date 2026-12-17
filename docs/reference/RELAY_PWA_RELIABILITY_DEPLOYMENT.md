@@ -6,7 +6,7 @@ controller. They deliberately refuse an undrained store. No VM reboot is needed.
 Keep the previous release, service drop-in, helper target, full controller state
 and private Serve status. Do not stop any container or edit SQLite records.
 
-The package contains one Git revision with PWA, controller, Python scope wrapper,
+The issue #55 preparation directory is separate from earlier candidates. The package contains one Git revision with PWA, controller, Python scope wrapper,
 SSH helper and CLI together. A private `release.env` records its SHA and paths.
 The artifact excludes the user's untracked uploads/audit file. Preserve the
 instance-specific workspace preview map separately from the immutable archive.
@@ -61,8 +61,8 @@ cannot grant itself those privileges.
 
 ```bash
 set -euo pipefail
-source /home/relay/.relay-v0/reliability-candidate/release.env
-cd /home/relay/.relay-v0/reliability-candidate
+source /home/relay/.relay-v0/reliability-candidate-55/release.env
+cd /home/relay/.relay-v0/reliability-candidate-55
 sha256sum --check "relay-$release.tar.sha256"
 node --version
 python3 --version
@@ -112,7 +112,7 @@ umask 077
 if rg --quiet '/relay-pwa.service' /proc/self/cgroup; then
   echo 'Use an independent administrative SSH session.' >&2; exit 1
 fi
-source /home/relay/.relay-v0/reliability-candidate/release.env
+source /home/relay/.relay-v0/reliability-candidate-55/release.env
 candidate="/opt/relay/releases/$release"
 state=/home/relay/.relay-v0/controller
 # Fence new managed task/handoff/first-push reservations across the whole swap.
@@ -124,14 +124,21 @@ python3 "$candidate/deploy/reliability-state.py" --database "$state/sessions/ses
 old_release=$(systemctl show relay-pwa.service --property=WorkingDirectory --value)
 test -f "$old_release/pwa/server.mjs"
 test -f "$candidate/pwa/server.mjs"
-backup="/home/relay/.relay-v0/reliability-candidate/activation-$(date -u +%Y%m%dT%H%M%SZ)"
+backup="/home/relay/.relay-v0/reliability-candidate-55/activation-$(date -u +%Y%m%dT%H%M%SZ)"
 install -d -m 0700 "$backup"
 printf '%s\n' "$old_release" > "$backup/previous-release"
 readlink -f /home/relay/.relay-v0/bin/relay-handoff > "$backup/previous-helper"
 cp -a /etc/systemd/system/relay-pwa.service.d "$backup/service-dropins"
 cp -a /home/relay/.relay-v0/bin/relay-handoff.env "$backup/relay-handoff.env"
 tailscale serve status --json > "$backup/serve-before.json"
-printf '%s\n' "$backup" > /home/relay/.relay-v0/reliability-candidate/last-activation-backup
+printf '%s\n' "$backup" > /home/relay/.relay-v0/reliability-candidate-55/last-activation-backup
+# Confirm this exact release contains the protocol parser before retiring the
+# emergency bind mount. Compare against the archive's verified Git revision.
+test -f "$candidate/pwa/lib/protocol-parser.mjs"
+rg --quiet 'ProtocolParser' "$candidate/pwa/lib/codex.mjs"
+tar -xOf "$archive" pwa/lib/protocol-parser.mjs | cmp - "$candidate/pwa/lib/protocol-parser.mjs"
+tar -xOf "$archive" pwa/lib/codex.mjs | cmp - "$candidate/pwa/lib/codex.mjs"
+test -f /etc/systemd/system/relay-pwa.service.d/96-protocol-buffer.conf
 # From this point, if a command fails, keep the old code/state and inspect; do
 # not start a mismatched release or force-delete any guards.
 systemctl stop relay-pwa.service
@@ -161,6 +168,10 @@ UNIT
 ln -sfn "$candidate/deploy/relay-handoff" /home/relay/.relay-v0/bin/relay-handoff
 # The VM-owned environment file stays beside the helper symlink.
 ln -sfn "$candidate" /opt/relay/current
+# The backup above preserves the exact hotfix drop-in. Retire it only after
+# verifying the candidate and while the old service is stopped; otherwise its
+# bind mount may shadow the permanent implementation.
+mv /etc/systemd/system/relay-pwa.service.d/96-protocol-buffer.conf "$backup/96-protocol-buffer.conf.retired"
 systemctl daemon-reload
 systemctl start relay-pwa.service
 systemctl is-active --quiet relay-pwa.service
@@ -215,7 +226,7 @@ set -euo pipefail
 if rg --quiet '/relay-pwa.service' /proc/self/cgroup; then
   echo 'Use an independent administrative SSH session.' >&2; exit 1
 fi
-backup=$(cat /home/relay/.relay-v0/reliability-candidate/last-activation-backup)
+backup=$(cat /home/relay/.relay-v0/reliability-candidate-55/last-activation-backup)
 test -d "$backup/service-dropins"
 state=/home/relay/.relay-v0/controller
 test -f "$state/handoff-locks/workspace-hierarchy.lock"
@@ -230,11 +241,15 @@ systemctl stop relay-pwa.service
 python3 /home/relay/Relay/deploy/reliability-state.py \
   --database /home/relay/.relay-v0/controller/sessions/sessions.sqlite --require-drained
 cp -a /etc/systemd/system/relay-pwa.service.d "$backup/failed-service-dropins"
-# Activation modifies only this drop-in; preserve all other administrator files.
+# Restore the release drop-in and the protocol hotfix; preserve other administrator files.
 if test -f "$backup/service-dropins/90-relay-release.conf"; then
   cp -a "$backup/service-dropins/90-relay-release.conf" /etc/systemd/system/relay-pwa.service.d/90-relay-release.conf
 else
   rm -- /etc/systemd/system/relay-pwa.service.d/90-relay-release.conf
+fi
+# Restore the original overlay for the old release from the activation backup.
+if test -f "$backup/service-dropins/96-protocol-buffer.conf"; then
+  cp -a "$backup/service-dropins/96-protocol-buffer.conf" /etc/systemd/system/relay-pwa.service.d/96-protocol-buffer.conf
 fi
 ln -sfn "$old_helper" /home/relay/.relay-v0/bin/relay-handoff
 ln -sfn "$old_release" /opt/relay/current

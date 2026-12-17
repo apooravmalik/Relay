@@ -808,3 +808,15 @@ full Node suite passed 240 tests with one opt-in skip, and syntax/diff checks
 passed. Repeat physical Android acceptance on this follow-up; the earlier
 reported confusion is now confirmed, while keyboard/installed-PWA
 acceptance remains pending. No production restart or deployment was performed.
+
+### Codex protocol overflow and history pagination
+
+[#55](https://github.com/apooravmalik/Relay/issues/55) tracks the Premature
+per-message byte parser candidate and its remaining deployment and physical
+Android acceptance. The prior 2 MiB aggregate check ran before message
+separation. The current full-history `thread/read` is still potentially larger
+than the configurable per-message cap. [#56](https://github.com/apooravmalik/Relay/issues/56)
+tracks supported paginated turn and item loading separately; a single large
+item can still exceed a page/message limit. See the
+[incident evidence](RELAY_PWA_RELIABILITY_2026_12_14.md#codex-protocol-overflow-candidate-premature)
+and [deployment procedure](RELAY_PWA_RELIABILITY_DEPLOYMENT.md).

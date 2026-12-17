@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { StringDecoder } from 'node:string_decoder';
+import { ProtocolParser, protocolLimit } from './protocol-parser.mjs';
 
 const clientInfo = { name: 'relay_pwa', title: 'Relay', version: '0.1.0' };
 const activeTurns = new Map();
@@ -20,18 +20,30 @@ export class CodexAppServerError extends Error {
 
 class AppServer {
   constructor(spawnOptions = {}) {
+    this.limit = protocolLimit();
     this.child = spawn(spawnOptions.command || 'codex', spawnOptions.args || ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'pipe'] });
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Set();
     this.stderr = '';
-    let buffer = '';
-    const decoder = new StringDecoder('utf8');
-    this.child.stdout.on('data', (chunk) => {
-      buffer += decoder.write(chunk);
-      if (Buffer.byteLength(buffer) > 2 * 1024 * 1024) { this.failAll(new CodexAppServerError('Codex protocol output exceeded the buffer limit.')); this.child.stdout.destroy(); return; }
-      let end;
-      while ((end = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); this.onMessage(line); }
+    this.protocolFailed = false;
+    const parser = new ProtocolParser(this.limit, (message) => this.onMessage(message));
+    const protocolError = (error) => {
+      if (this.protocolFailed) return;
+      this.protocolFailed = true;
+      const request = [...this.pending.values()].map((entry) => entry.method).join(',') || 'notification';
+      const descriptions = { PROTOCOL_OVERSIZE: 'Codex protocol message exceeded the configured limit.', PROTOCOL_MALFORMED: 'Codex protocol message was malformed.', PROTOCOL_TRUNCATED: 'Codex protocol stream ended mid-message.', PROTOCOL_EOF: 'Codex protocol stream ended unexpectedly.' };
+      const code = Object.hasOwn(descriptions, error?.code) ? error.code : 'PROTOCOL_FAILURE';
+      const diagnostic = new CodexAppServerError(`${descriptions[code] || 'Codex protocol processing failed.'} (bytes=${Number.isSafeInteger(error?.size) ? error.size : 0}, limit=${this.limit}, request=${request}, phase=${this.phase || 'startup'})`, code);
+      this.protocolError = diagnostic;
+      console.warn('Codex protocol failure:', diagnostic.message);
+      this.failAll(diagnostic);
+      this.child.stdout.destroy();
+    };
+    this.child.stdout.on('data', (chunk) => { try { parser.push(chunk); } catch (error) { protocolError(error); } });
+    this.child.stdout.on('end', () => {
+      try { parser.finish(); } catch (error) { protocolError(error); return; }
+      if (!this.protocolFailed && (this.pending.size || this.listeners.size)) protocolError(Object.assign(new Error('Codex protocol stream ended unexpectedly.'), { code: 'PROTOCOL_EOF', size: 0 }));
     });
     this.child.stdin.on('error', (error) => this.failAll(error));
     this.child.stderr.on('data', (chunk) => { this.stderr = `${this.stderr}${chunk}`.slice(-4096); });
@@ -43,13 +55,7 @@ class AppServer {
     });
   }
 
-  onMessage(line) {
-    let message;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      return;
-    }
+  onMessage(message) {
     if (message.method && message.id !== undefined) {
       this.emit({ type: 'approval', method: message.method, params: message.params || {} });
       this.write({ jsonrpc: '2.0', id: message.id, result: { decision: 'decline' } });
@@ -81,10 +87,12 @@ class AppServer {
   }
 
   request(method, params) {
+    if (this.protocolError) return Promise.reject(this.protocolError);
     const id = this.nextId++;
+    this.phase = method;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { this.pending.delete(String(id)); reject(new CodexAppServerError('Codex request timed out.')); }, 30000);
-      this.pending.set(String(id), { resolve: (value) => { clearTimeout(timeout); resolve(value); }, reject: (error) => { clearTimeout(timeout); reject(error); } });
+      this.pending.set(String(id), { method, resolve: (value) => { clearTimeout(timeout); resolve(value); }, reject: (error) => { clearTimeout(timeout); reject(error); } });
       try { this.write({ jsonrpc: '2.0', id, method, params }); } catch (error) { clearTimeout(timeout); this.pending.delete(String(id)); reject(error); }
     });
   }

@@ -186,3 +186,65 @@ Android versions, device, workspace, session IDs and timestamps.
 
 Deployment and rollback commands are in
 [the administrative runbook](RELAY_PWA_RELIABILITY_DEPLOYMENT.md).
+
+### Codex protocol overflow candidate (Premature)
+
+Production revision `640eeab02a8d881969867712f96ee1c309a87bde` checked a
+2 MiB aggregate string before splitting stdout by newline; a large message or
+several messages in one read could fail. To reproduce, emit a JSON-RPC message
+larger than 2 MiB, or emit multiple smaller messages in a combined chunk over
+2 MiB. The candidate scans bytes once, retains fixed-size slabs, decodes UTF-8
+strictly at the newline and bounds each message independently. The default is
+16 MiB excluding the newline; `RELAY_CODEX_PROTOCOL_LIMIT_BYTES` accepts decimal
+bytes from 1024 through 67108864. Exceeding the limit, malformed UTF-8/JSON or
+truncated output rejects pending calls and enters normal verified process-scope
+cleanup. Diagnostics contain sizes, known request names and phase, not message
+contents. The observed oversized size may be a lower bound when rejected before
+the newline arrives.
+
+The installed Codex 0.162.1 generated bindings support `thread/turns/list`
+(cursor, limit, sortDirection, itemsView) and `thread/items/list` (threadId,
+optional turnId, cursor, limit, sortDirection). Relay still uses `thread/read`
+with `includeTurns: true`; a large history or individual item may exceed the
+limit. Pagination is tracked separately in [#56](https://github.com/apooravmalik/Relay/issues/56).
+No saved conversation is deleted on failure. Parser, real-process fixture, full
+regression and physical-device results must be recorded against the release;
+fixture scopes do not establish the real delegated cgroup behavior. Release
+requires the independent administrative SSH runbook to back up and retire the
+production `96-protocol-buffer.conf` overlay; rollback restores it with the old
+release. The existing overlay must not be altered during implementation.
+
+On this VM, `node --expose-gc pwa/test/protocol-benchmark.mjs <MiB>`
+measured 2/8/16 MiB messages at 11.8/78.2/112.1 ms, respectively. Peak
+process RSS was 51.5/70.5/95.7 MB from an approximately 45.0 MB baseline;
+buffered external allocation increased 2/8/16 MiB. These are single-run local
+measurements, including Node and JSON decoding, not a production memory ceiling.
+
+Physical Android acceptance for #55 (after independent administrative deployment):
+
+1. Open the installed PWA on the phone and verify workspace list and a previously
+   saved conversation load; note that a history over the configured limit can
+   still fail until #56 is implemented.
+2. In a disposable workspace, run a task with a representative large tool
+   output, switch apps or reload, then reopen its saved conversation and confirm
+   the answer and workspace edit are intact.
+3. Stop a separate writing task and verify the terminal status, preserved edit,
+   and successful subsequent independent task. If recovery is uncertain, keep
+   the guard and follow the recovery runbook; do not delete state.
+4. Check sanitized service diagnostics and stable restart count from the
+   independent administrator session. Record device/browser, release SHA,
+   observed results and any failure without copying private conversation text.
+
+Candidate verification on 17 December 2026: the clean-environment Node suite
+passed 249 tests with one opt-in skip; subsequent focused Codex tests passed
+with added diagnostic-redaction and truncated-stream cases. The clean Python
+suite passed 194 tests with two opt-in skips. Three Chromium fixture flows
+passed on mobile and desktop using dependencies extracted into a disposable
+`/tmp` directory. The release gate's three targeted tests passed. The initial
+Node failures were reproduced only with the inherited
+`RELAY_ALLOWED_TAILSCALE_LOGIN`; targeted access-key tests passed without it.
+An inherited `RELAY_CONTROLLER_STATE_DIR` also contaminated transfer fixtures:
+a disposable managed-store marker reproduced a fail-closed `source_busy`, while
+isolated targeted transfer and guard tests passed. No production controller
+state was used for the clean suites. These results do not prove deployed cgroup
+behavior, actual saved Codex rollout integrity, or physical Android acceptance.

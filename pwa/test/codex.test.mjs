@@ -82,3 +82,42 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
 });
 
+
+test('oversized RPC rejection emits bounded diagnostics without protocol contents', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-protocol-log-'));
+  const script = path.join(directory, 'fixture.cjs');
+  await writeFile(script, `const readline = require('node:readline');
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line); if (m.id == null) return;
+  const result = m.method === 'thread/start' ? {thread:{id:'thread-test'}} : {};
+  if (m.method === 'turn/start') { process.stdout.write('{"secret":"DO_NOT_LOG_THIS_' + 'x'.repeat(2048) + '"}\\n'); return; }
+  process.stdout.write(JSON.stringify({id:m.id,result}) + '\\n');
+});`);
+  const prior = process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES;
+  const warn = console.warn; const logs = [];
+  process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES = '1024';
+  console.warn = (...args) => logs.push(args.join(' '));
+  try {
+    await assert.rejects(streamNewTurn({ cwd: directory, text: 'test', onEvent: () => {}, spawnOptions: { command: process.execPath, args: [script] } }), { code: 'PROTOCOL_OVERSIZE' });
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /bytes=\d+, limit=1024, request=turn\/start, phase=turn\/start/);
+    assert.doesNotMatch(logs[0], /DO_NOT_LOG_THIS/);
+  } finally {
+    console.warn = warn;
+    if (prior === undefined) delete process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES; else process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES = prior;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('truncated protocol output promptly rejects an outstanding RPC and closes its child', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'relay-protocol-eof-'));
+  const script = path.join(directory, 'fixture.cjs');
+  const marker = path.join(directory, 'pid');
+  await writeFile(script, `const fs=require('node:fs'); fs.writeFileSync(process.argv[2], String(process.pid)); process.stdout.end('{"id":1'); setInterval(()=>{},1000);`);
+  const warn = console.warn; console.warn = () => {};
+  try {
+    await assert.rejects(streamNewTurn({ cwd: directory, text: 'test', onEvent: () => {}, spawnOptions: { command: process.execPath, args: [script, marker] } }), { code: 'PROTOCOL_TRUNCATED' });
+    const pid = Number(await readFile(marker, 'utf8'));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally { console.warn = warn; await rm(directory, { recursive: true, force: true }); }
+});

@@ -30,6 +30,7 @@ Android acceptance. [Root causes, implementation and evidence](reference/RELAY_P
 | RLY-032 stale preview blocks recovery | Verified absence is success; exact owned config removal uses conditional mutation, preserving unrelated routes. Real LocalAPI write permissions/Serve race acceptance remains. | [#51](https://github.com/apooravmalik/Relay/issues/51) |
 | RLY-033 localhost URLs on phone | Explicit detected controls, authorized saved preview readiness, visible bounded retries and reachable fallback anchor. Persistent managed-service supervisor remains a designed follow-up; temporary task servers still stop at finalization. | [#52](https://github.com/apooravmalik/Relay/issues/52) |
 | RLY-034 Preview modal | Android acceptance of ab85944 confirmed confusing historical vs manual ports. Follow-up labels provenance and selected-port outcomes, clears stale retry/Stop state, and adds completed-session/manual-port Playwright coverage. Repeat Android acceptance remains pending. | [#53](https://github.com/apooravmalik/Relay/issues/53) |
+| Codex protocol overflow | Bounded per-message byte parsing and verified fixture recovery are candidates; physical Android acceptance remains. Full-history `thread/read` may still exceed the limit; pagination is separate. | [#55](https://github.com/apooravmalik/Relay/issues/55), [#56](https://github.com/apooravmalik/Relay/issues/56) |
 
 ## Managed-beta priorities
 
