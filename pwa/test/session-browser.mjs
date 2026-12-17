@@ -67,8 +67,12 @@ try {
   browser = await chromium.launch({ headless: true, ...(process.env.RELAY_E2E_BROWSER_EXECUTABLE ? { executablePath: process.env.RELAY_E2E_BROWSER_EXECUTABLE } : {}), args: ['--no-sandbox'] });
   const first = await context(); let page = await first.newPage();
   let previewRequests = 0;
-  await first.route('**/api/workspaces/*/preview', async (route) => {
+  await first.route('**/api/workspaces/*/preview*', async (route) => {
     if (route.request().method() === 'POST') previewRequests++;
+    if (route.request().method() === 'GET') {
+      const port = new URL(route.request().url()).searchParams.get('port');
+      return route.fulfill({ json: { preview: !port || ['3200', '3301'].includes(port) ? { port: 3301, url: 'http://127.0.0.1:3301/preview/', saved: true } : null } });
+    }
     await route.continue();
   });
   await first.route('https://preview.example.invalid:3001/**', (route) => route.fulfill({ body: 'Warli review fixture' }));
@@ -88,9 +92,9 @@ try {
   assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 1);
   assert.deepEqual(await page.locator('.reasoning-summary p').allTextContents(), ['Checking the workspace.', 'Preparing the changes.']);
   await page.screenshot({ path: '/tmp/relay-working-notes-mobile.png' });
-  await conflict;
   assert.equal(await page.locator('#message-list').getByText(/already has a private publication/).count(), 0);
   await page.getByRole('link', { name: 'Busy port' }).click();
+  await conflict;
   await page.locator('#preview-status').filter({ hasText: 'already has a private publication' }).waitFor();
   await page.locator('#close-preview').click();
   const opening = first.waitForEvent('page');
@@ -98,6 +102,7 @@ try {
   const popup = await opening;
   await popup.waitForURL('https://preview.example.invalid:3001/preview/?frame=5#stage');
   await popup.close();
+  await page.locator('#close-preview').click();
   for (const [name, path, content] of [
     ['the first-push guide', 'README.md', 'fixture file readback'],
     ['docs/guide.md:12', 'docs/guide.md', 'fixture file readback'],
@@ -108,7 +113,8 @@ try {
     assert.equal(await page.locator('#file-title').innerText(), path);
     await page.locator('#file-content').filter({ hasText: content }).waitFor();
     await page.locator('#close-file').click();
-    await page.locator('#chats-tab').click();
+    await page.locator('#back-home').click();
+    await page.getByRole('button', { name: 'Open workspace' }).click();
     await page.locator('.session-row').first().click();
   }
   await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).click();
@@ -154,6 +160,7 @@ try {
   const savedTab = await openingSaved;
   await savedTab.waitForURL('http://127.0.0.1:3301/preview/?frame=8#stage');
   await savedTab.close();
+  await page.locator('#close-preview').click();
   await page.locator('#open-preview').click();
   await page.locator('#preview-link').waitFor();
   assert.equal(await page.locator('#preview-link').getAttribute('href'), 'http://127.0.0.1:3301/preview/?frame=8#stage');

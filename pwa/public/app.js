@@ -1,4 +1,4 @@
-import { localPreviewPorts } from './local-preview.js';
+import { localPreviewPorts, localPreviewUrls, localPreviewUrl, previewTarget } from './local-preview.js?v=preview-reliability-1';
 import { followSession, finishedStates } from './session-client.js';
 import { renderMarkdown } from './markdown.js?v=workspace-file-links-1';
 
@@ -31,8 +31,11 @@ const previewPort = document.querySelector('#preview-port');
 const previewStatus = document.querySelector('#preview-status');
 const previewLink = document.querySelector('#preview-link');
 
-const state = { pendingStart: null, session: null, feed: null, view: 0, sessions: [], previewAttempts: new Set(), attachment: null, busy: false, changes: [], conversation: null, fileDirectories: new Map(), filesLoaded: false, models: [], preview: null, projectRoot: null, projectPath: '', turnStatus: null, voiceSupported: false, workspace: null };
-let workspacePreviewConfig;
+const state = { pendingStart: null, session: null, feed: null, view: 0, sessions: [], attachment: null, busy: false, changes: [], conversation: null, fileDirectories: new Map(), filesLoaded: false, models: [], preview: null, projectRoot: null, projectPath: '', turnStatus: null, voiceSupported: false, workspace: null };
+let previewRequest = null;
+let previewSource = null;
+let previewPortOrigin = 'manual';
+let previewPortExplicit = false;
 
 function element(name, className, text) {
   const node = document.createElement(name);
@@ -399,6 +402,9 @@ function changeRow(change) {
 
 async function openWorkspace(workspace) {
   detachSession();
+  messageList.replaceChildren();
+  previewPort.value = '3000';
+  previewPortOrigin = 'manual'; previewPortExplicit = false;
   state.workspace = workspace;
   state.attachment = null;
   renderAttachment();
@@ -425,37 +431,95 @@ function canPublishPreview() {
 }
 
 function previewUnavailable() {
-  return finishedStates.has(state.session?.state)
-    ? 'This task has ended. Start a new task with a running VM server to open a preview.'
-    : 'Start a task with a running VM server to open a preview.';
+  const task = finishedStates.has(state.session?.state) ? 'This task has ended.' : state.session ? 'This task cannot publish previews in its current state.' : 'No Codex task is active.';
+  return `${task} Check a saved workspace service. Start a task to create a new temporary preview.`;
 }
 
-async function findWorkspacePreview(port) {
-  const workspaceId = state.workspace?.id;
+async function findWorkspacePreview(port, context = state, signal) {
+  const workspaceId = context.workspaceId ?? context.workspace?.id;
   if (!workspaceId) return null;
-  workspacePreviewConfig ??= api('/workspace-previews.json').catch(() => ({}));
-  const saved = (await workspacePreviewConfig)?.[workspaceId];
-  if (!Number.isInteger(saved?.port) || saved.port < 1024 || saved.port > 65535) return null;
-  const sourcePorts = Array.isArray(saved.sourcePorts) ? saved.sourcePorts : [];
-  if (port !== undefined && saved.port !== Number(port) && !sourcePorts.includes(Number(port))) return null;
-  const target = new URL(location.origin);
-  target.port = saved.port;
-  if (typeof saved.path === 'string' && saved.path.startsWith('/')) target.pathname = saved.path;
-  return { port: saved.port, url: target.href, saved: true };
+  const query = port === undefined ? '' : `?port=${encodeURIComponent(port)}`;
+  return (await api(`/api/workspaces/${workspaceId}/preview${query}`, { signal })).preview;
+}
+
+function selectedPreviewPort() {
+  const port = Number(previewPort.value);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : null;
+}
+
+function updatePreviewSelection() {
+  const port = selectedPreviewPort();
+  const origin = { manual: 'manual entry', detected: 'detected in current task', historical: 'historical URL', saved: 'saved workspace preview' }[previewPortOrigin];
+  document.querySelector('#preview-selection').textContent = port ? `Selected port ${port} · ${origin}` : 'Enter a port between 1024 and 65535.';
+}
+
+function previewMessage(message, port = selectedPreviewPort(), status = 'unchecked') {
+  previewStatus.dataset.state = status;
+  previewStatus.textContent = port ? `${message} · port ${port}.` : message;
+}
+
+function detectedPreviewPorts() {
+  const ports = new Map();
+  for (const content of messageList.querySelectorAll('.message.assistant .message-content')) {
+    const current = content.dataset.previewSession === state.session?.id && content.dataset.previewOrigin === 'current' && canPublishPreview();
+    for (const port of localPreviewPorts(content.dataset.previewText || '')) {
+      if (!ports.has(port) || current) ports.set(port, current);
+    }
+  }
+  return ports;
+}
+
+function renderDetectedPreviewPorts() {
+  const detected = document.querySelector('#preview-detected');
+  detected.replaceChildren();
+  const ports = detectedPreviewPorts();
+  for (const current of [true, false]) {
+    const entries = [...ports].filter(([, live]) => live === current);
+    if (!entries.length) continue;
+    const group = element('div', 'preview-detected-group');
+    group.append(element('p', 'preview-detected-label', current
+      ? 'Detected in current task · not checked'
+      : 'Historical localhost URLs · not verified servers'));
+    for (const [port] of entries) {
+      const row = element('div', 'preview-detected-port');
+      row.append(element('span', '', current ? `Port ${port} · availability unverified`
+        : `Port ${port} · ${finishedStates.has(state.session?.state) ? 'task ended; ' : 'earlier message; '}availability unverified`));
+      const button = element('button', 'text-button', `Check port ${port}`);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        previewPort.value = String(port);
+        resetPreviewPort(current ? 'detected' : 'historical');
+        void resolvePreview(port);
+      });
+      row.append(button); group.append(row);
+    }
+    detected.append(group);
+  }
 }
 
 function openPreviewDialog(message) {
-  previewStatus.textContent = message ?? (state.preview ? `Private link ready on port ${state.preview.port}.`
-    : canPublishPreview() ? 'Enter the port used by the development server on this VM.' : previewUnavailable());
+  document.querySelector('#preview-workspace').textContent = state.workspace?.name || 'Workspace';
+  updatePreviewSelection();
+  previewMessage(message ?? (state.preview ? `Preview ready. Server running${state.preview.saved ? ' (workspace service)' : ''}`
+    : canPublishPreview() ? 'Enter the development port or check a detected URL. Availability is unverified' : previewUnavailable()),
+  selectedPreviewPort(), state.preview ? 'ready' : 'unchecked');
   previewLink.hidden = !state.preview;
-  document.querySelector('#stop-preview').disabled = !state.preview || state.preview.saved;
+  document.querySelector('#stop-preview').disabled = !state.preview || state.preview.saved || !canPublishPreview();
+  renderDetectedPreviewPorts();
   if (!previewDialog.open) previewDialog.showModal();
 }
 
-function publishPreview(port) {
-  return api(`/api/workspaces/${state.workspace.id}/preview`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port, sessionId: state.session.id }),
+function publishPreview(port, context, signal) {
+  return api(`/api/workspaces/${context.workspaceId}/preview`, {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ port, sessionId: context.sessionId }),
   });
+}
+
+function cancelPreview() {
+  previewRequest?.controller.abort();
+  previewRequest?.popup?.close();
+  previewRequest = null;
+  document.querySelector('#preview-form button[type="submit"]').disabled = false;
 }
 
 function clearPreview() {
@@ -465,52 +529,124 @@ function clearPreview() {
   document.querySelector('#stop-preview').disabled = true;
 }
 
-function showPreview(preview) {
-  state.preview = preview;
-  previewPort.value = String(preview.port);
-  previewStatus.textContent = `Private link ready on port ${preview.port}.`;
-  previewLink.href = preview.url;
+function resetPreviewPort(origin = 'manual') {
+  cancelPreview();
+  clearPreview();
+  previewSource = null;
+  previewPortOrigin = origin;
+  previewPortExplicit = true;
+  document.querySelector('#preview-form button[type="submit"]').textContent = 'Check port';
+  updatePreviewSelection();
+  previewMessage(`Ready to check port ${previewPort.value || '—'}. Availability not checked`, null);
+}
+
+function showPreview(preview, selectedPort) {
+  const port = selectedPort ?? preview.port;
+  state.preview = { ...previewTarget(preview), selectedPort: port, origin: previewPortOrigin };
+  previewPort.value = String(port);
+  updatePreviewSelection();
+  previewStatus.dataset.state = 'ready';
+  previewStatus.textContent = `Preview ready · selected port ${port}. Server running.${preview.port !== port ? ` Private link uses port ${preview.port}.` : ''} Tap Open preview if a new tab did not open.`;
+  previewLink.href = state.preview.url;
   previewLink.hidden = false;
-  document.querySelector('#stop-preview').disabled = Boolean(preview.saved);
+  document.querySelector('#stop-preview').disabled = Boolean(preview.saved) || !canPublishPreview();
+}
+
+async function resolvePreview(port, source = null, popup = null, lookupOnly = false) {
+  cancelPreview();
+  clearPreview();
+  const context = { view: state.view, workspaceId: state.workspace?.id, sessionId: state.session?.id };
+  const operation = { controller: new AbortController(), popup };
+  previewRequest = operation;
+  const { signal } = operation.controller;
+  const current = () => previewRequest === operation && context.view === state.view && context.workspaceId === state.workspace?.id && previewDialog.open;
+  const submit = document.querySelector('#preview-form button[type="submit"]');
+  submit.disabled = true;
+  submit.textContent = 'Check port';
+  updatePreviewSelection();
+  previewMessage('Checking development server', selectedPreviewPort(), 'checking');
+  const timeout = setTimeout(() => operation.controller.abort(new Error('Preview check timed out. Retry available.')), 75000);
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        let preview = await findWorkspacePreview(port, context, signal);
+        if (!current()) return;
+        if (!preview && lookupOnly) { openPreviewDialog(); return; }
+        if (!preview) {
+          if (!canPublishPreview() || state.session?.id !== context.sessionId) {
+            const expired = previewPortOrigin === 'historical' && finishedStates.has(state.session?.state);
+            const error = new Error(`Server status is unverified; no authorized saved preview matches this port. ${finishedStates.has(state.session?.state) ? 'This task has ended. ' : ''}Start a task to create a new temporary preview.`);
+            error.previewState = expired ? 'expired' : 'unavailable';
+            throw error;
+          }
+          previewMessage('Creating private preview', port, 'creating');
+          preview = (await publishPreview(port, context, signal)).preview;
+          if (!current()) return;
+          if (!canPublishPreview() || state.session?.id !== context.sessionId) throw new Error('Preview expired. This task has ended. Retry with an authorized workspace preview or start a new server task.');
+        }
+        if (!current()) return;
+        if (port === undefined) previewPortOrigin = 'saved';
+        const target = previewTarget(preview, source);
+        showPreview({ ...target, source: source?.href }, port);
+        if (popup && !popup.closed) popup.location.replace(target.url);
+        return;
+      } catch (error) {
+        if (!current() || signal.aborted) throw error;
+        if (![404, 503].includes(error.status) || attempt === 2 || lookupOnly) throw error;
+        previewMessage('Server starting… Checking again', port, 'starting');
+        await new Promise((resolve, reject) => {
+          const abort = () => { clearTimeout(timer); reject(signal.reason); };
+          const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, 800);
+          signal.addEventListener('abort', abort, { once: true });
+        });
+      }
+    }
+  } catch (error) {
+    popup?.close();
+    if (current()) {
+      const expired = error?.previewState === 'expired' || error?.status === 410 || /expired/i.test(error?.message || '');
+      const unauthorized = [401, 403].includes(error?.status);
+      const prefix = unauthorized ? 'Unauthorized. Permission denied' : error?.status === 404 ? 'Server not running'
+        : expired ? 'Preview expired' : error?.status === 503 || error?.status === 502 ? 'Server unavailable' : 'Preview unavailable';
+      previewStatus.dataset.state = unauthorized ? 'unauthorized' : error?.status === 404 ? 'not-running' : expired ? 'expired' : 'unavailable';
+      previewStatus.textContent = `${prefix} · port ${port ?? selectedPreviewPort()}. ${signal.aborted ? 'Preview check timed out.' : error?.message || 'Preview check failed.'} Retry available.`;
+      submit.textContent = 'Retry preview';
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (previewRequest === operation) { previewRequest = null; submit.disabled = false; }
+  }
 }
 
 async function createPreview(event) {
   event.preventDefault();
-  const view = state.view;
-  const port = previewPort.value;
-  const submit = document.querySelector('#preview-form button[type="submit"]');
-  submit.disabled = true;
-  previewStatus.textContent = 'Checking the VM port…';
-  previewLink.hidden = true;
-  try {
-    const saved = await findWorkspacePreview(port);
-    if (view !== state.view) return;
-    if (saved) { showPreview(saved); return; }
-    if (!canPublishPreview()) { previewStatus.textContent = previewUnavailable(); return; }
-    const { preview } = await publishPreview(port);
-    if (view !== state.view) return;
-    if (canPublishPreview()) showPreview(preview);
-    else previewStatus.textContent = previewUnavailable();
-  } catch (error) {
-    if (view === state.view) previewStatus.textContent = error.message;
-  } finally {
-    submit.disabled = false;
-  }
+  const port = Number(previewPort.value);
+  const source = previewSource;
+  await resolvePreview(port, source);
 }
 
 async function stopPreview() {
-  if (!state.preview || state.preview.saved) return;
+  if (!state.preview || state.preview.saved || !canPublishPreview()) return;
+  cancelPreview();
+  const view = state.view, workspaceId = state.workspace?.id, preview = state.preview;
+  const operation = { controller: new AbortController() };
+  previewRequest = operation;
+  const current = () => previewRequest === operation && view === state.view && state.preview === preview && previewDialog.open;
   const button = document.querySelector('#stop-preview');
   button.disabled = true;
-  previewStatus.textContent = 'Removing private link…';
+  previewMessage('Removing private link', preview.selectedPort, 'stopping');
   try {
-    await api(`/api/workspaces/${state.workspace.id}/preview?port=${state.preview.port}`, { method: 'DELETE' });
-    previewStatus.textContent = 'Private link removed. Your local development server is still running.';
+    await api(`/api/workspaces/${workspaceId}/preview?port=${preview.port}`, { method: 'DELETE', signal: AbortSignal.any([operation.controller.signal, AbortSignal.timeout(12000)]) });
+    if (!current()) return;
     clearPreview();
+    previewMessage('Private link removed. Server status is unverified', preview.selectedPort, 'unchecked');
   } catch (error) {
-    previewStatus.textContent = error.message;
-    button.disabled = false;
-  }
+    if (current()) {
+      if ([401, 403, 404, 410].includes(error.status)) clearPreview();
+      previewMessage(`${[404, 410].includes(error.status) ? 'Preview expired; no active publication' : 'Preview unavailable'}. ${error.message} Retry available`, preview.selectedPort, 'unavailable');
+      button.disabled = !state.preview || !canPublishPreview();
+    }
+  } finally { if (previewRequest === operation) previewRequest = null; }
 }
 
 function appendMessage(role, text) {
@@ -518,6 +654,7 @@ function appendMessage(role, text) {
   const message = element('article', `message ${role}`);
   const content = element('div', 'message-content');
   renderMarkdown(content, text);
+  if (role === 'assistant') publishDetectedPreviews(text, content);
   if (role !== 'system') message.append(element('span', 'message-author', role === 'user' ? 'You' : 'Codex'));
   message.append(content);
   if (role === 'user') {
@@ -547,53 +684,43 @@ function appendPreviewLink(preview) {
   messageList.scrollTop = messageList.scrollHeight;
 }
 
-async function publishDetectedPreviews(text) {
-  const view = state.view;
-  for (const port of localPreviewPorts(text)) {
-    if (view !== state.view) return;
-    if (!canPublishPreview() || state.previewAttempts.has(port)) continue;
-    state.previewAttempts.add(port);
-    if (await findWorkspacePreview(port) || view !== state.view || !canPublishPreview()) continue;
-    // A persisted event shows success. Explicit preview actions show any error.
-    await publishPreview(port).catch(() => {});
+function publishDetectedPreviews(text, content) {
+  // Detection never publishes in the background: every failure belongs to a
+  // visible, cancellable action, and each click can retry a transient failure.
+  if (!content) return;
+  content.dataset.previewText = text;
+  const controls = element('div', 'local-preview-controls');
+  for (const url of localPreviewUrls(text)) {
+    const button = element('button', 'preview-open', `Open Preview · port ${url.port}`);
+    button.type = 'button';
+    button.dataset.localPreview = url.href;
+    button.title = url.href;
+    controls.append(button);
   }
+  if (controls.childElementCount) content.append(controls);
+  if (previewDialog.open) renderDetectedPreviewPorts();
 }
 
 async function openChatPreview(event) {
-  const link = event.target.closest('.message-content a');
-  if (!link || !state.workspace) return;
-  const source = new URL(link.href);
-  const port = Number(source.port);
-  if (!['http:', 'https:'].includes(source.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(source.hostname) || port < 1024) return;
+  const control = event.target.closest('[data-local-preview], .message-content a');
+  if (!control || !state.workspace) return;
+  const source = localPreviewUrl(control.dataset.localPreview || control.href);
+  if (!source) return;
   event.preventDefault();
-  previewPort.value = String(port);
-  const view = state.view;
-  const previewWindow = window.open('', '_blank');
-  if (previewWindow) previewWindow.opener = null;
+  previewPort.value = source.port;
+  const content = control.closest('.message-content');
+  const current = content?.dataset.previewOrigin === 'current' && content?.dataset.previewSession === state.session?.id && canPublishPreview();
+  resetPreviewPort(current ? 'detected' : 'historical');
+  previewSource = source;
+  openPreviewDialog('Checking development server');
+  // Reserve during the user gesture. Installed PWAs may block this; the modal
+  // always retains a normal anchor once the asynchronous check completes.
+  let previewWindow = null;
   try {
-    const saved = await findWorkspacePreview(port);
-    if (view !== state.view || (!saved && !canPublishPreview())) {
-      previewWindow?.close();
-      if (view === state.view) openPreviewDialog(previewUnavailable());
-      return;
-    }
-    const preview = saved ?? (await publishPreview(port)).preview;
-    if (view !== state.view || (!saved && !canPublishPreview())) {
-      previewWindow?.close();
-      if (view === state.view) openPreviewDialog(previewUnavailable());
-      return;
-    }
-    const target = new URL(preview.url);
-    if (!saved || source.pathname !== '/') target.pathname = source.pathname;
-    target.search = source.search;
-    target.hash = source.hash;
-    showPreview({ ...preview, url: target.href });
-    if (previewWindow) previewWindow.location.replace(target.href);
-    else openPreviewDialog();
-  } catch (error) {
-    previewWindow?.close();
-    if (view === state.view) openPreviewDialog(error.message);
-  }
+    previewWindow = window.open('', '_blank');
+    if (previewWindow) previewWindow.opener = null;
+  } catch { previewWindow?.close(); previewWindow = null; }
+  await resolvePreview(Number(source.port), source, previewWindow);
 }
 
 function appendWorkingMessage(showIndicator) {
@@ -624,6 +751,7 @@ function appendAssistantDelta(content, text) {
     workspaceRoot: state.workspace?.path,
     onOpenFile: (path) => { setTab('files'); void openWorkspaceFile(path); },
   });
+  publishDetectedPreviews(content.dataset.markdown, content);
   if (follow) messageList.scrollTop = messageList.scrollHeight;
 }
 
@@ -737,6 +865,9 @@ async function createConversation() {
 }
 
 function detachSession() {
+  cancelPreview();
+  previewDialog.close();
+  previewSource = null;
   state.feed?.abort(); state.feed = null; state.view += 1; state.session = null;
   clearPreview();
   setBusy(false);
@@ -763,7 +894,7 @@ async function openSession(selected, optimistic = null) {
   const view = state.view, workspaceId = state.workspace.id;
   const { session } = await api(`/api/workspaces/${workspaceId}/sessions/${selected.id}`);
   if (view !== state.view) return;
-  state.session = session; state.previewAttempts = new Set();
+  state.session = session;
   state.conversation = { id: session.threadId, name: 'VM session' };
   conversationPanel.hidden = true; chatPanel.hidden = false; changesPanel.hidden = true; filesPanel.hidden = true;
   document.querySelector('#chat-title').textContent = 'VM session';
@@ -826,11 +957,18 @@ async function openSession(selected, optimistic = null) {
         const key = event.itemId || 'assistant';
         if (!assistants.has(key)) assistants.set(key, appendMessage('assistant', ''));
         const content = assistants.get(key);
+        content.dataset.previewOrigin = originallyFinished ? 'history' : 'current';
+        content.dataset.previewSession = selected.id;
         appendAssistantDelta(content, event.text);
-        if (!originallyFinished) void publishDetectedPreviews(content.dataset.markdown);
       }
       if (event.type === 'preview' && !renderedPreviews.has(event.port)) { renderedPreviews.add(event.port); appendPreviewLink(event); }
-      if (event.type === 'phase') state.session.phase = event.phase;
+      if (event.type === 'phase') {
+        state.session.phase = event.phase;
+        if (previewDialog.open) {
+          renderDetectedPreviewPorts();
+          document.querySelector('#stop-preview').disabled = !state.preview || state.preview.saved || !canPublishPreview();
+        }
+      }
       if (event.type === 'status') {
         // Replaying old statuses must not republish a terminal session's previews.
         state.session = { ...state.session, state: event.state, phase: event.phase, reason: event.reason };
@@ -838,7 +976,7 @@ async function openSession(selected, optimistic = null) {
           working?.indicator?.remove();
           if (!state.preview?.saved) clearPreview();
           if (previewDialog.open) openPreviewDialog();
-          for (const link of messageList.querySelectorAll('.preview-open')) { link.removeAttribute('href'); link.textContent = 'Task preview ended'; }
+          for (const link of messageList.querySelectorAll('a.preview-open')) { link.removeAttribute('href'); link.textContent = 'Task preview ended'; }
           void loadWorkspaceData().catch(() => {});
         }
       }
@@ -995,16 +1133,18 @@ document.querySelector('#git-status').addEventListener('click', () => {
   if (!state.workspace?.gitAvailable && state.conversation) appendMessage('system', 'Git is not set up. Ask Codex to initialize Git in this workspace, or initialize it from your own machine.');
 });
 document.querySelector('#add-workspace').addEventListener('click', openWorkspaceCreator);
-document.querySelector('#open-preview').addEventListener('click', async () => {
-  const view = state.view;
-  openPreviewDialog(state.preview ? undefined : 'Checking for a private preview…');
-  if (state.preview) return;
-  const saved = await findWorkspacePreview();
-  if (view !== state.view || !previewDialog.open) return;
-  if (saved) showPreview(saved);
-  else openPreviewDialog();
+document.querySelector('#open-preview').addEventListener('click', () => {
+  const previous = state.preview;
+  previewSource = previous?.source ? localPreviewUrl(previous.source) : null;
+  if (previous) previewPortOrigin = previous.origin;
+  document.querySelector('#preview-form button[type="submit"]').textContent = 'Check port';
+  openPreviewDialog('Checking development server');
+  void resolvePreview(previous?.selectedPort ?? (previewPortExplicit ? selectedPreviewPort() : undefined), previewSource, null, !previous);
 });
 document.querySelector('#close-preview').addEventListener('click', () => previewDialog.close());
+previewDialog.addEventListener('close', cancelPreview);
+previewDialog.addEventListener('cancel', cancelPreview);
+previewPort.addEventListener('input', () => resetPreviewPort());
 document.querySelector('#preview-form').addEventListener('submit', createPreview);
 document.querySelector('#stop-preview').addEventListener('click', stopPreview);
 document.querySelector('#close-workspace-creator').addEventListener('click', () => workspaceCreator.close());

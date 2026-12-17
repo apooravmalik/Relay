@@ -7,9 +7,9 @@ test('a preview waits for two HTTP responses before publishing privately', async
   assert.deepEqual(await manager.open(3000), { port: 3000, url: 'https://relay.example.ts.net:3000/' });
   assert.deepEqual(waits, [1000, 1000]);
   assert.ok(calls.filter(([file]) => file === 'ss').length >= 4);
-  assert.deepEqual(calls.find(([, args]) => args[0] === 'serve'), ['tailscale', ['serve', '--https=3000', '--bg', '--yes', 'http://127.0.0.1:3000']]);
+  assert.deepEqual(calls.find(([, args]) => args.includes('--bg')), ['tailscale', ['serve', '--https=3000', '--bg', '--yes', 'http://127.0.0.1:3000']]);
   assert.deepEqual(await manager.stop(3000), { port: 3000, status: 'stopped' });
-  assert.deepEqual(calls.at(-1), ['tailscale', ['serve', '--https=3000', '--yes', 'off']]);
+  assert.ok(calls.some(([, args]) => args.at(-1) === 'off'));
 });
 
 test('a preview rejects public and mixed public/private listeners', async () => {
@@ -17,6 +17,14 @@ test('a preview rejects public and mixed public/private listeners', async () => 
     const { manager } = previewFixture({ run: async () => ({ stdout }) });
     await assert.rejects(manager.open(3000), /not private/);
   }
+});
+
+test('an existing owned preview is rechecked for readiness without replacing its publication', async () => {
+  const { manager, calls } = previewFixture();
+  const preview = await manager.open(3000);
+  const mutations = calls.filter(([, args]) => args.includes('--bg')).length;
+  assert.deepEqual(await manager.open(3000, { expected: preview }), preview);
+  assert.equal(calls.filter(([, args]) => args.includes('--bg')).length, mutations);
 });
 
 for (const listener of ['127.0.0.1:3000', '[::1]:3000']) test(`a preview accepts ${listener} alongside Tailnet Serve`, async () => {

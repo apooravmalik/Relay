@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#07111f">
     <meta name="description" content="Relay private workspace controller">
     <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="stylesheet" href="/styles.css?v=sessions-v14-1">
+    <link rel="stylesheet" href="/styles.css?v=preview-port-selection-1">
     <title>Relay</title>
   </head>
   <body>
@@ -119,14 +119,16 @@
       <div id="file-actions" class="file-actions"><button id="show-diff" class="text-button selected" type="button">Diff</button><button id="show-file" class="text-button" type="button">File</button></div>
       <pre id="file-content"></pre>
     </dialog>
-    <dialog id="preview-dialog" class="preview-dialog">
-      <header><strong>Open VM preview</strong><button id="close-preview" class="icon-button small" type="button" aria-label="Close preview">×</button></header>
+    <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-heading">
+      <header><strong id="preview-heading">Open VM preview · <span id="preview-workspace"></span></strong><button id="close-preview" class="icon-button small" type="button" aria-label="Close preview">×</button></header>
       <form id="preview-form">
         <p>Relay will share only a VM service listening on <code>127.0.0.1</code> with your private Tailnet.</p>
-        <label class="field-label">VM development port <input id="preview-port" type="number" min="1024" max="65535" inputmode="numeric" value="3000" required></label>
+        <label class="field-label">VM development port <input id="preview-port" type="number" min="1024" max="65535" inputmode="numeric" value="3000" aria-describedby="preview-selection" required></label>
+        <p id="preview-selection" class="preview-selection"></p>
         <p id="preview-status" class="creator-status" role="status"></p>
         <a id="preview-link" class="primary preview-link" target="_blank" rel="noopener" hidden>Open preview</a>
-        <div class="folder-actions"><button id="stop-preview" class="secondary-action" type="button" disabled>Stop preview</button><button class="primary" type="submit">Create link</button></div>
+        <div class="folder-actions"><button id="stop-preview" class="secondary-action" type="button" disabled>Stop preview</button><button class="primary" type="submit">Check port</button></div>
+        <div id="preview-detected" class="preview-detected" aria-label="Detected and historical localhost URLs"></div>
       </form>
     </dialog>
     <dialog id="composer-menu" class="composer-menu">
@@ -157,6 +159,6 @@
       </form>
       <p id="project-creator-status" class="creator-status" role="status"></p>
     </dialog>
-    <script type="module" src="/app.js?v=workspace-file-links-1"></script>
+    <script type="module" src="/app.js?v=preview-port-selection-1"></script>
   </body>
 </html>

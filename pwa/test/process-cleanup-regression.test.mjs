@@ -10,15 +10,23 @@ async function fixture(work) {
   const base = await mkdtemp(path.join(tmpdir(), 'relay-scope-test-'));
   const directory = path.join(base, 'relay-task-00000000-0000-0000-0000-000000000001');
   await mkdir(directory);
-  const scope = { directory, inode: String((await stat(directory)).ino), bootId: await bootId() };
-  class FixtureScopes extends ExecutionScopes { async base() { return base; } }
+  const logicalBase = '/sys/fs/cgroup/relay-fixture.service';
+  const logicalDirectory = path.join(logicalBase, path.basename(directory));
+  const scope = { directory: logicalDirectory, backingDirectory: directory, inode: String((await stat(directory)).ino), bootId: await bootId() };
+  class FixtureScopes extends ExecutionScopes {
+    async base() { return logicalBase; }
+    async scopeIdentity() {
+      return { canonical: logicalDirectory, inode: String((await stat(directory)).ino), events: await readFile(path.join(directory, 'cgroup.events'), 'utf8').catch((error) => { if (error.code === 'ENOENT') return ''; throw error; }) };
+    }
+    async withScopeDirectory(value, work) { return super.withScopeDirectory({ ...value, directory }, work); }
+  }
   try { await work(new FixtureScopes(), scope); }
   finally { await rm(base, { recursive: true, force: true }); }
 }
 
 test('production verify distinguishes populated and empty task scopes', async () => fixture(async (scopes, scope) => {
   for (const populated of [1, 0]) {
-    await writeFile(path.join(scope.directory, 'cgroup.events'), `populated ${populated}\nfrozen 0\n`);
+    await writeFile(path.join(scope.backingDirectory, 'cgroup.events'), `populated ${populated}\nfrozen 0\n`);
     const evidence = await scopes.verify(scope);
     assert.equal(evidence.stopped, populated === 0);
     assert.equal(evidence.proof, 'verified-cgroup-membership');
@@ -34,7 +42,7 @@ test('production stop kills the scope and waits for positive empty-scope evidenc
   scopes.verify = async () => ({ stopped: ++checks >= 3, proof: 'controlled-scope-evidence' });
   assert.equal((await scopes.stop(scope)).stopped, true);
   assert.equal(checks, 3);
-  assert.equal(await readFile(path.join(scope.directory, 'cgroup.kill'), 'utf8'), '1');
+  assert.equal(await readFile(path.join(scope.backingDirectory, 'cgroup.kill'), 'utf8'), '1');
 }));
 
 test('production stop refuses to confirm termination after its bounded retry window', async () => fixture(async (scopes, scope) => {

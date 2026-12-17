@@ -1,7 +1,7 @@
 # Open problems
 
-**Last checked 6 December 2026.** This index reflects the managed-beta scope
-updates. Detailed acceptance criteria and historical evidence remain in
+**Last checked 14 December 2026.** This index includes the recovery and preview
+reliability candidate; production/device acceptance remains pending. Detailed acceptance criteria and historical evidence remain in
 [the validation backlog](reference/RELAY_OPEN_PROBLEMS.md).
 
 ## Issue tracking rule
@@ -16,6 +16,21 @@ problem as an untracked note.
 The 30 November incident remains part of RLY-023's history. The 6 December
 managed-beta updates preserve the original issue bodies and acceptance criteria
 and add the current scope. Recheck GitHub before changing issue status.
+
+## Recovery and phone-preview incident — 14 December 2026
+
+All entries remain open pending exact-release delegated-service and physical
+Android acceptance. [Root causes, implementation and evidence](reference/RELAY_PWA_RELIABILITY_2026_12_14.md) ·
+[Deployment/rollback commands](reference/RELAY_PWA_RELIABILITY_DEPLOYMENT.md).
+
+| Defect | Candidate behavior / remaining gate | GitHub issue |
+| --- | --- | --- |
+| RLY-030 missing execution cgroup | Durable startup/invocation evidence permits strictly proven same-boot recovery; legacy missing evidence retains guard with actionable reason. Real delegated crash/restart gate remains. | [#49](https://github.com/apooravmalik/Relay/issues/49) |
+| RLY-031 malformed error code crashes HTTP | Defensive error normalization and actual HTTP request regression; confirm no unexpected restarts after rollout. | [#50](https://github.com/apooravmalik/Relay/issues/50) |
+| RLY-032 stale preview blocks recovery | Verified absence is success; exact owned config removal uses conditional mutation, preserving unrelated routes. Real LocalAPI write permissions/Serve race acceptance remains. | [#51](https://github.com/apooravmalik/Relay/issues/51) |
+| RLY-033 localhost URLs on phone | Explicit detected controls, authorized saved preview readiness, visible bounded retries and reachable fallback anchor. Persistent managed-service supervisor remains a designed follow-up; temporary task servers still stop at finalization. | [#52](https://github.com/apooravmalik/Relay/issues/52) |
+| RLY-034 Preview modal | Android acceptance of ab85944 confirmed confusing historical vs manual ports. Follow-up labels provenance and selected-port outcomes, clears stale retry/Stop state, and adds completed-session/manual-port Playwright coverage. Repeat Android acceptance remains pending. | [#53](https://github.com/apooravmalik/Relay/issues/53) |
+| Codex protocol overflow | Bounded per-message byte parsing and verified fixture recovery are candidates; physical Android acceptance remains. Full-history `thread/read` may still exceed the limit; pagination is separate. | [#55](https://github.com/apooravmalik/Relay/issues/55), [#56](https://github.com/apooravmalik/Relay/issues/56) |
 
 ## Managed-beta priorities
 

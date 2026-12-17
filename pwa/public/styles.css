@@ -229,3 +229,21 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent);
 .codex-expiry { color: var(--muted); font-size: .8rem; margin: 10px 0 0; }
 .codex-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
 .codex-actions[hidden] { display: none; }
+
+/* Dialog remains scrollable above a mobile keyboard and keeps Close reachable. */
+.preview-dialog { max-height: calc(100dvh - 24px); overflow-y: auto; overscroll-behavior: contain; }
+.preview-dialog header { position: sticky; top: 0; background: #0a1727; z-index: 1; gap: 12px; }
+.preview-dialog header strong { min-width: 0; overflow-wrap: anywhere; }
+.preview-dialog header button { flex-shrink: 0; }
+.preview-dialog .folder-actions { flex-wrap: wrap; }
+.preview-dialog input { min-width: 0; width: 100%; box-sizing: border-box; font-size: 16px; }
+.preview-detected, .local-preview-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.local-preview-controls { margin-top: 12px; }
+.local-preview-controls button { border: 0; cursor: pointer; min-height: 44px; }
+.preview-detected:empty { display: none; }
+
+.preview-selection { font-weight: 700; margin: 12px 0; }
+.preview-detected-group { width: 100%; }
+.preview-detected-label { color: var(--muted); font-size: .8rem; margin: 8px 0; }
+.preview-detected-port { border-left: 2px solid var(--border); padding-left: 8px; margin: 8px 0; }
+.preview-detected-port span { display: block; color: var(--muted); font-size: .8rem; }

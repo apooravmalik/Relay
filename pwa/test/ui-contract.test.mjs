@@ -23,8 +23,8 @@ test('chat UI bounds scrolling and prevents concurrent sends', () => {
 });
 
 test('PWA markup versions its UI assets after a controller deployment', () => {
-  assert.match(markup, /styles\.css\?v=sessions-v14-1/);
-  assert.match(markup, /app\.js\?v=workspace-file-links-1/);
+  assert.match(markup, /styles\.css\?v=preview-port-selection-1/);
+  assert.match(markup, /app\.js\?v=preview-port-selection-1/);
 });
 
 test('chat messages render safe Markdown instead of raw HTML text', () => {
@@ -104,6 +104,6 @@ test('completed Codex replies turn a live localhost address into a phone preview
 test('chat localhost links are opened through Relay instead of the phone loopback', () => {
   assert.match(app, /async function openChatPreview/);
   assert.match(app, /messageList\.addEventListener\('click', openChatPreview\)/);
-  assert.match(app, /api\(`\/api\/workspaces\/\$\{state\.workspace\.id\}\/preview`/);
-  assert.match(app, /previewWindow\.location\.replace\(target\.href\)/);
+  assert.match(app, /api\(`\/api\/workspaces\/\$\{context\.workspaceId\}\/preview`/);
+  assert.match(app, /popup\.location\.replace\(target\.url\)/);
 });

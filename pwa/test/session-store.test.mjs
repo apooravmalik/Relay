@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -161,4 +161,26 @@ test('SIGKILL during an event/state transaction leaves no partial committed exec
     assert.ok(store.db.prepare('SELECT 1 FROM workspace_guards').get());
     assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }
+}));
+
+
+test('join receipts survive uncertain and retained terminal sessions and expire only after metadata deletion', async () => fixture(async (store, directory) => {
+  const now = Date.now(); store.now = () => now;
+  const terminal = reserve(store).session;
+  store.transition(terminal.id, 'INTERRUPTED', null, { stopped: true });
+  const uncertain = reserve(store, { workspaceId: 'w2' }).session;
+  store.transition(uncertain.id, 'UNCERTAIN');
+  const evidence = path.join(directory, 'execution-evidence'); await mkdir(evidence);
+  const receipt = (id) => path.join(evidence, `${id}.json`);
+  const orphan = randomUUID();
+  for (const id of [terminal.id, uncertain.id, orphan]) await writeFile(receipt(id), '{}');
+  store.cleanup();
+  await stat(receipt(terminal.id)); await stat(receipt(uncertain.id));
+  await assert.rejects(stat(receipt(orphan)), { code: 'ENOENT' });
+  store.now = () => now + 31 * 86400000;
+  store.cleanup();
+  assert.equal(store.raw(terminal.id), undefined);
+  await assert.rejects(stat(receipt(terminal.id)), { code: 'ENOENT' });
+  assert.equal(store.raw(uncertain.id).state, 'UNCERTAIN');
+  await stat(receipt(uncertain.id));
 }));

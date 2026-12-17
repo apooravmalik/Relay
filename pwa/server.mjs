@@ -17,7 +17,6 @@ import {
   workspaceFile,
 } from './lib/workspaces.mjs';
 import {
-  CodexAppServerError,
   interruptTurn,
   listConversations,
   listModels,
@@ -29,9 +28,10 @@ import {
 import { SessionManager } from './lib/sessions.mjs';
 import { SessionError, terminalStates } from './lib/session-store.mjs';
 import { hiddenThreadIds, hideThread } from './lib/preferences.mjs';
-import { openPreview, stopPreview, assertPreviewAvailable } from './lib/previews.mjs';
-import { CodexLogin, CodexLoginError } from './lib/codex-login.mjs';
+import { openPreview, stopPreview, assertPreviewAvailable, createWorkspacePreviewResolver } from './lib/previews.mjs';
+import { CodexLogin } from './lib/codex-login.mjs';
 import { ACCESS_KEY_OWNER, LOGIN_PATHS, createAccessKeyAuth } from './lib/access-key.mjs';
+import { normalizeHttpError } from './lib/http-errors.mjs';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 const publicDirectory = path.join(currentDirectory, 'public');
@@ -191,15 +191,6 @@ function sseEvent(response, type, data) {
   response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function appError(error) {
-  if (error instanceof SessionError || error instanceof CodexLoginError) return [error.status, error.message];
-  if (error.code?.includes('SQLITE')) return [503, 'Session storage is unavailable. Workspace execution remains protected.'];
-  if (error.code === 'WORKSPACE_BUSY') return [409, error.message];
-  if (error instanceof CodexAppServerError && ['ACTIVE_WRITER', 'NO_ACTIVE_TURN'].includes(error.code)) return [409, error.message];
-  if (error instanceof CodexAppServerError) return [502, error.message];
-  return [400, error.message || 'Request could not be completed.'];
-}
-
 async function streamSession(manager, owner, workspaceId, id, after, response, legacy = false) {
   await manager.ensure();
   manager.store.get(id, owner, workspaceId);
@@ -263,6 +254,8 @@ export function createRelayServer(dependencies = {}) {
     codexLogin: dependencies.codexLogin ?? new CodexLogin(),
     openPreview: dependencies.openPreview ?? openPreview,
     stopPreview: dependencies.stopPreview ?? stopPreview,
+    logError: dependencies.logError ?? ((diagnostic) => console.error('Relay request failed', diagnostic)),
+    workspacePreview: dependencies.workspacePreview ?? createWorkspacePreviewResolver({ readConfig: () => readFile(path.join(publicDirectory, 'workspace-previews.json'), 'utf8') }),
   };
   // Test-only access-key mode: null (off) unless RELAY_AUTH_MODE=access-key.
   // Throws on an unknown RELAY_AUTH_MODE value or an unsafe access-key setup.
@@ -291,27 +284,27 @@ export function createRelayServer(dependencies = {}) {
     validateInput: async (input) => options.validateModelSelection(await options.listModels(), input),
   });
   const server = createServer(async (request, response) => {
-    let login;
-    if (accessKey) {
-      if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
-      login = await accessKeyGate(accessKey, request, response);
-      if (!login) return;
-    } else {
-      login = ownerFor(request, options);
-      if (!login) return writeError(response, 401, 'Relay is available only to the configured Tailnet owner.');
-      if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
-    }
-    const url = new URL(request.url, 'http://relay.local');
-    let parts;
-    try { parts = pathnameParts(url.pathname); } catch { return writeError(response, 400, 'Invalid request path.'); }
-    const isApi = parts[0] === 'api';
-    if (!isApi) {
-      if (request.method !== 'GET') return writeError(response, 405, 'Method not allowed.');
-      if (!accessKey && LOGIN_PATHS.has(url.pathname)) return writeError(response, 404, 'Not found.');
-      return serveStatic(url.pathname, response);
-    }
-
     try {
+      let login;
+      if (accessKey) {
+        if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
+        login = await accessKeyGate(accessKey, request, response);
+        if (!login) return;
+      } else {
+        login = ownerFor(request, options);
+        if (!login) return writeError(response, 401, 'Relay is available only to the configured Tailnet owner.');
+        if (isCrossOriginMutation(request)) return writeError(response, 403, 'Cross-origin mutations are not allowed.');
+      }
+      const url = new URL(request.url, 'http://relay.local');
+      let parts;
+      try { parts = pathnameParts(url.pathname); } catch { return writeError(response, 400, 'Invalid request path.'); }
+      const isApi = parts[0] === 'api';
+      if (!isApi) {
+        if (request.method !== 'GET') return writeError(response, 405, 'Method not allowed.');
+        if (!accessKey && LOGIN_PATHS.has(url.pathname)) return writeError(response, 404, 'Not found.');
+        return serveStatic(url.pathname, response);
+      }
+
       if (request.method === 'GET' && url.pathname === '/api/health') {
         return writeJson(response, 200, { status: 'ok', owner: login });
       }
@@ -351,6 +344,10 @@ export function createRelayServer(dependencies = {}) {
       if (!workspace) return writeError(response, 404, 'Workspace not found.');
       const suffix = parts.slice(3);
 
+      if (request.method === 'GET' && suffix.length === 1 && suffix[0] === 'preview') {
+        return writeJson(response, 200, { preview: await options.workspacePreview(workspace, url.searchParams.has('port') ? url.searchParams.get('port') : undefined) });
+      }
+
       if (request.method === 'GET' && suffix.length === 1 && suffix[0] === 'changes') {
         return writeJson(response, 200, { changes: await options.workspaceChanges(workspace.path) });
       }
@@ -377,7 +374,14 @@ export function createRelayServer(dependencies = {}) {
       if (request.method === 'POST' && suffix.length === 1 && suffix[0] === 'preview') {
         const { port, sessionId } = await requestBody(request);
         if (!sessionId) throw new SessionError('Select an active session before publishing a task preview.', 400);
-        return writeJson(response, 201, { preview: await sessions.preview(login, workspace.id, sessionId, Number(port)) });
+        const controller = new AbortController();
+        const cancelled = () => controller.abort(new Error('Preview request was cancelled.'));
+        response.once('close', cancelled);
+        try {
+          const preview = await sessions.preview(login, workspace.id, sessionId, Number(port), { signal: controller.signal });
+          if (!response.destroyed) return writeJson(response, 201, { preview });
+        } finally { response.off('close', cancelled); }
+        return;
       }
       if (request.method === 'DELETE' && suffix.length === 1 && suffix[0] === 'preview') {
         return writeJson(response, 200, { preview: await sessions.removePreview(login, workspace.id, Number(url.searchParams.get('port'))) });
@@ -439,8 +443,9 @@ export function createRelayServer(dependencies = {}) {
       }
       return writeError(response, 404, 'Not found.');
     } catch (error) {
-      const [status, message] = appError(error);
-      if (response.headersSent) return response.end();
+      const { status, message, diagnostic } = normalizeHttpError(error);
+      try { options.logError(diagnostic); } catch { /* Diagnostics must never break the HTTP boundary. */ }
+      if (response.headersSent || response.destroyed) return response.end();
       return writeError(response, status, message);
     }
   });

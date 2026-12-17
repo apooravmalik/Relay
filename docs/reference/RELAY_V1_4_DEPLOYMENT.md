@@ -36,7 +36,7 @@ New tasks return `503` when delegation is unavailable. This is a deployment bloc
 
 Session state and monotonically ordered events are stored transactionally in SQLite with WAL and `synchronous=FULL`; publish occurs after commit. Uncommitted events can be lost in a crash. Replay covers retained committed events, with client deduplication by ID. The application does not promise host power-loss durability beyond the filesystem/SQLite guarantees or automatic continuation of a crashed turn.
 
-After restart, pending sessions block execution and transfers immediately. A recorded scope with matching host boot ID, cgroup path and inode can prove it is empty only after the persisted initialization fence proves the child joined it (or a turn ID was recorded). Before that fence, a pre-join spawn wrapper could still exist outside an empty scope; recovery conservatively remains UNCERTAIN even if the scope is empty. A changed host boot ID proves prior-host processes ended. Missing or mismatched scope evidence remains `UNCERTAIN`; disappearance of a PID, HTTP connection or lock is not stop evidence. No prompt is repeated automatically.
+After restart, pending sessions block execution and transfers immediately. A recorded scope with matching host boot ID, cgroup path and inode can prove it is empty only after the persisted initialization fence proves the child joined it (or a turn ID was recorded). Before that fence, a pre-join spawn wrapper could still exist outside an empty scope; recovery conservatively remains UNCERTAIN even if the scope is empty. A changed host boot ID proves prior-host processes ended. Legacy missing or mismatched scope evidence remains `UNCERTAIN`; new v2 evidence can prove a replaced systemd invocation only with its durable join fence, verified termination policy, ended controller/wrapper identities and complete process membership inspection. Disappearance of a PID, HTTP connection or lock alone is not stop evidence. No prompt is repeated automatically.
 
 1. Open the uncertain session in the PWA, or inspect `GET /api/workspaces/:wid/sessions/:sid/recovery` through the authorized controller.
 2. Use **Recheck execution** to resolve only when current evidence proves stopped. Use **Terminate owned task and recover** to kill a positively identified owned scope, including its descendants, and recheck membership. Generation checks reject stale recovery actions. Recovery records actor, time and evidence in the private database.
@@ -53,3 +53,24 @@ Start retries reuse the original key, payload and creation timestamp. Matching r
 ## Verification limitations
 
 Actual delegated-cgroup/real-Codex, paired-SSH and physical-phone acceptance must be recorded on the deployment used. Injected process-group fixtures exercise HTTP, child-server lifetime and persistence, but do not establish production cgroup containment. Keep these outcomes separate in the progress report.
+
+
+## 14 December reliability candidate
+
+See the [incident/evidence record](RELAY_PWA_RELIABILITY_2026_12_14.md) and
+[administrative activation and rollback commands](RELAY_PWA_RELIABILITY_DEPLOYMENT.md).
+The candidate preserves schema 3 and the matched helper/CLI contract. It adds
+durable execution receipts, actionable conservative recovery, startup preview
+reconciliation, conditional owned Serve mutations, robust HTTP errors and
+workspace-bound mobile preview actions. Legacy missing execution evidence is
+not retroactively invented. Operator-configured persistent workspace services
+remain separate from task cgroups; a managed service supervisor is not included.
+
+The release drain gate `deploy/reliability-state.py --require-drained` checks
+pending sessions, execution guards, active handoffs and task-preview records
+without modifying the database. `--backup-directory` uses SQLite's backup API,
+private output permissions, integrity validation and file/directory fsync; run
+it after stopping the drained controller to prevent new writers racing the gate.
+Never restart the service hosting the implementation task. Fixture tests and
+small-viewport desktop browser evidence are not delegated-systemd or Android
+release acceptance.

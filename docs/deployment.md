@@ -115,6 +115,25 @@ preview dialog and its localhost links to port 3000. Provision and verify the
 route before registering it, and carry the file forward when replacing the
 deployed release. The preview service owns its own lifecycle.
 
+Saved routes now verify the actual loopback listener PID and Linux process start
+identity before and after HTTP readiness. A port-only mapping is accepted only
+when every listener process has a canonical working directory inside that
+workspace. Hidden PIDs, unreadable procfs evidence, other workspace processes and
+replaced listeners are rejected before opening the preview.
+
+An independently supervised service whose working directory is outside the
+workspace requires an administrator-verified process pin, for example:
+`{"WORKSPACE_ID":{"port":3001,"listener":{"bootId":"CURRENT_HOST_BOOT_ID","pid":1234,"startTicks":"123456"}}}`.
+Read `bootId` from `/proc/sys/kernel/random/boot_id`, identify the actual loopback
+listener PID with `ss -ltnHp`, and read its start time from field 22 of
+`/proc/PID/stat` (account for the parenthesized command name when parsing).
+Verify this service belongs to the workspace before registering the pin. Update
+the pin after a service restart or host reboot; a stale pin never authorizes a
+reused PID. Docker services require independently verified ownership and visible
+listener evidence; Relay does not adopt or stop their containers. Carry existing
+configuration forward, but migrate external port-only mappings before expecting
+them to open. Do not weaken procfs permissions globally to bypass a denial.
+
 V1.4 requires cgroup delegation. [`deploy/relay-pwa-v14.conf`](../deploy/relay-pwa-v14.conf)
 is an example administrator-installed systemd drop-in. The current service
 uses `NoNewPrivileges=true`, so the service cannot install its own delegation.
@@ -192,3 +211,15 @@ same helper configuration and retained journal.
   application-consistent database snapshots.
 - A local test or isolated candidate pass is not production or physical-phone
   acceptance.
+
+
+## Recovery and mobile preview reliability candidate — 14 December 2026
+
+The [incident report](reference/RELAY_PWA_RELIABILITY_2026_12_14.md) records the
+confirmed defects, implementation evidence, persistent-service lifecycle boundary
+and physical Android checklist. Use the [versioned administrative deployment and
+rollback runbook](reference/RELAY_PWA_RELIABILITY_DEPLOYMENT.md) after the current
+conversation finishes. The candidate is not deployed by this task. Keep private
+Serve configuration, the instance preview map and prior hotfixed release; update
+the controller/PWA/scope wrapper/helper/desktop CLI together. Real delegated
+service, private preview and physical-device gates remain explicit.

@@ -9,14 +9,16 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createPreviewManager } from '../lib/previews.mjs';
+import { serveConfigFixture } from './fixtures/preview-fixtures.mjs';
 import { createRelayServer } from '../server.mjs';
+import { bootId } from '../lib/execution-scope.mjs';
 
 // An explicitly injected test process group exercises real sockets/writes and RPC.
 // This does not replace the separately gated production cgroup test.
 class ProcessFixtureScopes {
   constructor(directory) { this.directory = directory; }
   async available() {}
-  async create(id) { const directory = path.join(this.directory, id); await mkdir(directory); return { directory }; }
+  async create(id) { const directory = path.join(this.directory, id); await mkdir(directory); return { directory, bootId: await bootId() }; }
   spawnOptions(scope) { return { command: 'setsid', args: [process.execPath, fileURLToPath(new URL('./fixtures/codex-process.mjs', import.meta.url)), scope.directory] }; }
   async verify(scope) {
     if (!scope) throw new Error('Missing scope');
@@ -54,12 +56,13 @@ for (const outcome of ['complete', 'stop']) test(`real process task survives HTT
   const directory = await mkdtemp(path.join(tmpdir(), 'relay-process-e2e-'));
   const stateDirectory = path.join(directory, 'controller');
   const publications = [];
+  const fixtureRun = async (file, args, options) => {
+    if (file === 'ss') return promisify(execFile)(file, args, options);
+    publications.push(args);
+    return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
+  };
   const previews = createPreviewManager({ initialDelayMs: 0, pollIntervalMs: 10, startupTimeoutMs: 5000,
-    run: async (file, args, options) => {
-      if (file === 'ss') return promisify(execFile)(file, args, options);
-      publications.push(args);
-      return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.example.ts.net.' } }) };
-    },
+    run: fixtureRun, serveConfig: serveConfigFixture(fixtureRun),
   });
   const server = createRelayServer({ allowLocalDevelopment: true,
     openPreview: (port, options) => previews.open(port, options),
@@ -101,5 +104,59 @@ for (const outcome of ['complete', 'stop']) test(`real process task survives HTT
   } finally {
     if (session && server.sessions.active.has(session.id)) { await writeFile(path.join(directory, session.id, 'finish'), 'finish'); await server.sessions.active.get(session.id).work; }
     server.closeAllConnections(); await new Promise((done) => server.close(done)); await server.sessions.close(); await rm(directory, { recursive: true, force: true });
+  }
+});
+
+for (const mode of ['overflow-before', 'overflow-active', 'overflow-stop', 'overflow-uncertain']) test(`protocol ${mode} preserves guard safety and supports recovery`, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'relay-overflow-e2e-'));
+  const { SessionManager } = await import('../lib/sessions.mjs');
+  const { streamNewTurn, interruptTurn } = await import('../lib/codex.mjs');
+  const scopes = new ProcessFixtureScopes(directory);
+  const realStop = scopes.stop.bind(scopes);
+  let refuseStop = mode === 'overflow-uncertain';
+  scopes.stop = async scope => { if (refuseStop) throw new Error('Unverified fixture stop'); return realStop(scope); };
+  const priorLimit = process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES;
+  process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES = '1024';
+  const manager = new SessionManager({ stateDirectory: path.join(directory, 'controller'), scopes, run: streamNewTurn, interrupt: interruptTurn });
+  const workspace = { id: 'fixture', path: directory };
+  const start = text => manager.start('owner', workspace, { text, createdAt: Date.now(), idempotencyKey: randomUUID() });
+  let session;
+  try {
+    await manager.ready;
+    session = await start(mode);
+    const scopeDir = path.join(directory, session.id);
+    await until(async () => (await readFile(path.join(scopeDir, 'ready'), 'utf8')) === mode);
+    await until(async () => JSON.parse(await readFile(path.join(scopeDir, 'server.json'), 'utf8')));
+    const work = manager.active.get(session.id).work;
+    assert.equal(manager.store.db.prepare('SELECT COUNT(*) AS n FROM workspace_guards').get().n, 1);
+    if (mode === 'overflow-stop') await manager.stop('owner', workspace.id, session.id);
+    await writeFile(path.join(scopeDir, 'overflow'), 'go');
+    await work;
+    const state = manager.store.raw(session.id).state;
+    assert.equal(state, mode === 'overflow-uncertain' ? 'UNCERTAIN' : mode === 'overflow-stop' ? 'INTERRUPTED' : 'FAILED');
+    assert.equal(await readFile(path.join(directory, 'workspace-edit'), 'utf8'), 'preserved edit');
+    assert.equal(await readFile(path.join(directory, 'saved-conversation'), 'utf8'), 'preserved conversation');
+    assert.equal(manager.store.raw(session.id).thread_id, 'fixture-thread');
+    if (refuseStop) {
+      await assert.rejects(start('next'), /active or uncertain/);
+      refuseStop = false;
+      const inspection = await manager.recovery('owner', workspace.id, session.id);
+      await manager.recovery('owner', workspace.id, session.id, 'terminate', inspection.session.generation);
+    }
+    assert.equal((await scopes.verify({ directory: scopeDir })).stopped, true);
+    assert.equal(manager.store.db.prepare('SELECT COUNT(*) AS n FROM workspace_guards').get().n, 0);
+    const next = await start('next');
+    const nextDir = path.join(directory, next.id);
+    await until(async () => JSON.parse(await readFile(path.join(nextDir, 'server.json'), 'utf8')));
+    const nextWork = manager.active.get(next.id).work;
+    await writeFile(path.join(nextDir, 'finish'), 'go'); await nextWork;
+    assert.equal(manager.store.raw(next.id).state, 'COMPLETED');
+  } finally {
+    refuseStop = false;
+    for (const [id, active] of manager.active) { await realStop({ directory: path.join(directory, id) }).catch(() => {}); await active.work; }
+    if (session) await realStop({ directory: path.join(directory, session.id) }).catch(() => {});
+    await manager.close();
+    if (priorLimit === undefined) delete process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES; else process.env.RELAY_CODEX_PROTOCOL_LIMIT_BYTES = priorLimit;
+    await rm(directory, { recursive: true, force: true });
   }
 });
