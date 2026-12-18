@@ -75,6 +75,8 @@ export PATH="$prefix/bin:$PATH"
 relay --version
 ```
 
+For onboarding help, run `relay diagnostics --vm relay-vm > relay-diagnostics.json` and share the resulting file voluntarily. The command runs fresh preflight checks and prints a bounded JSON report with CLI and Python versions, OS, check statuses and stable codes. It does not send the report anywhere or include preflight messages, paths, account names, project contents, prompts, credentials, or raw logs. Exit codes match preflight: 0 ready, 1 failure, 2 warnings. It does not capture past failures or all component versions.
+
 From a checkout you can also run `./relay`. For the managed flow, start with a
 [configured private VM](docs/deployment.md), a verified SSH alias for the VM's
 Relay service user, and a disposable workspace registered in the phone PWA.

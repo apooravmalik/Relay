@@ -7,6 +7,7 @@ usage() {
 Usage:
   relay --version
   relay preflight [--vm NAME] [--json]
+  relay diagnostics [--vm NAME]
   relay first-push-preview --project DIR [--vm NAME [--root-id ID --name NAME]]
   relay first-push --project DIR --vm NAME --root-id ID --name NAME --dry-run
   relay first-push --project DIR --vm NAME --root-id ID --name NAME --apply --expect PLAN_ID
@@ -382,6 +383,7 @@ REMOTE
 
 case ${1:-} in
   preflight) shift; run_python preflight.py "$@" ;;
+  diagnostics) shift; run_python diagnostics.py "$@" ;;
   setup-host) shift; run_python setup_host.py "$@" ;;
   doctor) shift; command_doctor "$@" ;;
   first-push-preview) shift; command_first_push_preview "$@" ;;

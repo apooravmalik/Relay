@@ -17,7 +17,7 @@
    for backgrounding, offline/reconnect, replay, duplicate prevention,
    Stop, and guarded uncertain recovery. Exercise interrupted publication
    or acknowledgment, compatible rollback and encrypted artifacts.
-5. **Share-safe diagnosis.** Provide opt-in export of release, platform
+5. **Share-safe diagnosis (partial).** `relay diagnostics` exports an opt-in, allowlisted report of current preflight checks, CLI/Python versions and OS; automated tests cover useful codes and exclusions. It does not yet record past setup failures or the full release and dependency versions. Provide opt-in export of release, platform
    and dependency versions, failed step, stable error code and sanitized
    checks. Exclude source, prompts, account identifiers, local paths and
    raw logs. Run a synthetic descriptor-limit fixture and check that

@@ -34,7 +34,7 @@ Key: `[x]` done and verified per the docs · `[~]` partly built, designed or tes
 - [x] C04 — Create a new project directly from phone
 - [~] C05 — One-command versioned NPX installation. Private tarball and packaging check exist; `npx` open (RLY-013).
 - [ ] C06 — Expiring, owner-bound desktop pairing
-- [x] C07 — Desktop dependency and connectivity diagnostics. `relay preflight` passed live (exit 0, no warnings) in 2 recorded cycles, and `ssh.pinned` caught an overriding `Host *` block in tests. The nologin and changed-host-key cases were only fake-SSH tested.
+- [~] C07 — Desktop dependency and connectivity diagnostics. `relay diagnostics` exports an opt-in allowlisted share-safe report of current preflight checks, locally tested; past failures, full release/dependency versions, and the descriptor-limit fixture remain open. `relay preflight` passed live (exit 0, no warnings) in 2 recorded cycles, and `ssh.pinned` caught an overriding `Host *` block in tests. The nologin and changed-host-key cases were only fake-SSH tested.
 - [ ] C08 — Project discovery within approved directories
 - [~] C09 — Transfer preview, exclusions and estimated size. Preview shows destination, exclusions, blockers; size estimate unconfirmed.
 - [~] C10 — Explicit consent before transferring secrets. Push and pull now list sensitive files (names and sizes) and need a typed `yes`; non-interactive runs need `--include-secrets`. Opt-out through `.relayignore` is manual: writing it on one side after pairing causes POLICY_MISMATCH, and on a plain folder a push would delete the file on the VM. Automatic opt-out needs a policy design decision.
