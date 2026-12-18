@@ -62,6 +62,7 @@ def main(argv):
             if pending.exists(): raise ValueError('RECOVERY_REQUIRED: resume the pending push first.')
             if not pairfile.is_file(): raise ValueError('UNPAIRED: import and pair the folder before batch push.')
             pair = json.loads(pairfile.read_text())
+            upd.require_completed_first_push(pair)
             if pair['installation_id'] != upd.installation_id(imp.write_json_atomic) or pair['destination'] != str(dest) or pair['workspace_id'] != args.workspace or pair['vm'] != args.vm: raise ValueError('Pairing identity mismatch.')
             if pair['git']['mode'] != 'plain':
                 from relay_lib import git_handoff

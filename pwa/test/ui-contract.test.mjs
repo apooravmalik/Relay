@@ -24,7 +24,7 @@ test('chat UI bounds scrolling and prevents concurrent sends', () => {
 
 test('PWA markup versions its UI assets after a controller deployment', () => {
   assert.match(markup, /styles\.css\?v=sessions-v14-1/);
-  assert.match(markup, /app\.js\?v=sessions-v14-1/);
+  assert.match(markup, /app\.js\?v=workspace-file-links-1/);
 });
 
 test('chat messages render safe Markdown instead of raw HTML text', () => {

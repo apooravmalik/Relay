@@ -95,6 +95,12 @@ workspace. See the [CLI and transfer guide](docs/spec.md#desktop-cli-and-workspa
 for prerequisites, data policy, repeat handoffs, and the legacy Git patch
 workflow.
 
+To create a new VM workspace from an existing desktop project, use the
+[managed first-push guide](docs/MANAGED_FIRST_PUSH.md). It covers reviewed-plan
+approval, matching CLI/helper/controller versions, recovery, and the pending
+real desktop-to-VM-to-phone hand test. Local first-push capture currently requires
+a supported Linux filesystem.
+
 ## Run the PWA locally
 
 Relay requires Node `>=22.18.0 <23`. Local development explicitly enables the

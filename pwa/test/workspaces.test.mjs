@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   countPorcelainRecords,
   createDirectory,
@@ -213,4 +214,28 @@ test('workspace transfer rules hide custom protected and excluded files from Rel
   assert.equal(changes.find(({ path }) => path === 'private.txt').previewAllowed, false);
   assert.equal(changes.find(({ path }) => path === 'public.txt').previewAllowed, true);
   assert.equal((await workspaceBrowseFile(root, 'public.txt')).content, 'OK');
+});
+
+test('controller and helper registration preserve concurrent workspace updates', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-registry-race-'));
+  const registry = path.join(root, 'state', 'workspaces.json');
+  const [{ id }] = await listProjectRoots([root]);
+  const names = Array.from({ length: 12 }, (_, index) => `project-${index}`);
+  await Promise.all(names.map((name) => mkdir(path.join(root, name))));
+  const helper = fileURLToPath(new URL('../../relay_lib/workspace_registry.py', import.meta.url));
+  await Promise.all(names.map((name, index) => index % 2
+    ? run('python3', [helper, registry, path.join(root, name)])
+    : openDirectory({ rootId: id, path: name, roots: [root], registry })));
+  const value = JSON.parse(await readFile(registry, 'utf8'));
+  assert.deepEqual(value.roots.sort(), names.map((name) => path.join(root, name)).sort());
+});
+
+test('registration refuses a damaged registry without overwriting it', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'relay-registry-corrupt-'));
+  const registry = path.join(root, 'workspaces.json');
+  await mkdir(path.join(root, 'project'));
+  await writeFile(registry, '{damaged');
+  const [{ id }] = await listProjectRoots([root]);
+  await assert.rejects(() => openDirectory({ rootId: id, path: 'project', roots: [root], registry }));
+  assert.equal(await readFile(registry, 'utf8'), '{damaged');
 });

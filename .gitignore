@@ -13,3 +13,4 @@ __pycache__/
 # Relay staging and retained recovery copies may contain secrets and databases.
 .relay-update-*/
 .relay-import-*/
+.relay-first-push-*/
