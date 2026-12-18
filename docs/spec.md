@@ -146,9 +146,9 @@ otherwise it remains uncertain and blocks managed writes and handoffs.
 See [PC setup for Relay VM pulls](relay-setup.md) for package dependencies,
 SSH prerequisites, and first-time pairing.
 
-Supported command families include `doctor`, `push`, `connect`, `pull`, `merge`,
-and `artifacts`. `push`/`pull` support an initial Git workflow and a registered
-workspace workflow. The registered workflow supports first import of plain or
+Supported command families include `doctor`, `first-push`, `push`, `connect`,
+`pull`, `merge`, and `artifacts`. `push`/`pull` support an initial Git workflow
+and a registered workspace workflow. The registered workflow supports first import of plain or
 eligible Git workspaces, repeat plain/Git handoffs, dry runs, identity-bound
 plans, recovery, and explicit merge review. It is not a general filesystem
 sync service.
@@ -170,6 +170,32 @@ First import of a VM-created workspace (destination must not already exist):
 ./relay pull --workspace WORKSPACE_ID --into ~/Projects --vm relay-do-v0 --dry-run
 ./relay pull --workspace WORKSPACE_ID --into ~/Projects --vm relay-do-v0
 ```
+
+First push of an existing desktop project into a new registered VM workspace:
+
+```bash
+# Discover the allowed destination roots, then select a returned ROOT_ID.
+./relay first-push --project /absolute/copied-project --vm relay-do-v0 --dry-run
+./relay first-push --project /absolute/copied-project --vm relay-do-v0 \
+  --root-id ROOT_ID --name relay-demo --dry-run
+./relay first-push --project /absolute/copied-project --vm relay-do-v0 \
+  --root-id ROOT_ID --name relay-demo --apply --expect PLAN_ID
+```
+
+Review the included/excluded inventory, sizes and sensitive-file warnings before
+applying the returned plan ID. The plan binds the source and destination; changed
+state requires a new review. The installed helper reserves the destination,
+verifies encrypted staging, publishes without replacement, registers the phone
+workspace, and pairs matching desktop/VM checkpoints before reporting success.
+Use `relay first-push --inspect OPERATION_ID`, `--resume OPERATION_ID`, or
+`--abort OPERATION_ID` for recovery. Abort is supported before publication;
+after publication, resume preserves the workspace and finishes the operation.
+
+This release requires Linux capture/verification, CLI and helper
+`0.1.0-alpha.1`, protocol 1, and the matching controller with session-store
+schema 3. Implementation and local tests passed; real desktop → VM → phone
+acceptance remains pending. See the [managed first-push guide](MANAGED_FIRST_PUSH.md)
+for exact configuration, project limits, retention and the manual checklist.
 
 Repeat handoff uses the same registered workspace and paired desktop path. Use
 the dry-run plan ID for guarded application:

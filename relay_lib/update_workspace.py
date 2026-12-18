@@ -30,6 +30,12 @@ def pairing_path(destination):
     return state_dir() / (hashlib.sha256(os.fsencode(str(destination))).hexdigest() + '.json')
 
 
+def require_completed_first_push(pair):
+    if pair.get('first_push_pending'):
+        raise ValueError('RECOVERY_REQUIRED: Complete the initial handoff with relay first-push --resume ' +
+                         pair['first_push_operation'] + ' before another push, pull or merge.')
+
+
 def installation_id(write_json):
     path = state_dir() / 'installation.json'
     if not path.exists():
@@ -172,6 +178,7 @@ def run(args, importer):
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: raise ValueError('BUSY: another transfer holds the pairing lock.')
         pair = json.loads(pairfile.read_text())
+        require_completed_first_push(pair)
         if (pair['installation_id'] != installation_id(importer.write_json_atomic) or pair['destination'] != str(dest)
                 or pair['workspace_id'] != args.workspace or pair['vm'] != args.vm):
             raise ValueError('Pairing identity, workspace or VM does not match.')
