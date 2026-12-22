@@ -8,8 +8,11 @@ Usage:
   relay --version
   relay vm use ALIAS [--check] [--json]   save the default VM (alias must exist and have a known_hosts entry)
   relay vm show [--json] | relay vm list [--json]
-  relay preflight [--vm NAME] [--json]
+  relay preflight [--vm NAME] [--workspace ID] [--json]   read-only readiness checks (SSH, pinned host key, helper, fence budget)
   relay setup-host --vm ALIAS --host H --port P --user U --identity PATH --fingerprint SHA256:... [--yes]
+  relay setup-host [--vm ALIAS] --helper-status [--releases DIR] [--json]
+  relay setup-host [--vm ALIAS] --upgrade-helper RELEASE_DIR [--yes] [--json]   (RELEASE_DIR is an absolute path on the VM)
+  relay setup-host [--vm ALIAS] --rollback-helper [--yes] [--json]
   relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]
   relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] --dry-run [--vm NAME] [--json]
@@ -21,7 +24,7 @@ Usage:
   relay artifacts restore --artifact ID --into NEW_PATH [--vm NAME --workspace WORKSPACE_ID]
   relay pull --project DIR [--vm NAME] [--apply] > remote.patch
   relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--vm NAME] --dry-run [--json]
-  relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--include-secrets] [--vm NAME] [--json]
+  relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--include-secrets] [--vm NAME] [--json] [--progress-json]
   relay pull --workspace WORKSPACE_ID --into DESTINATION --update [--commit OID] [--expect PLAN_ID] [--dry-run] [--include-secrets] [--vm NAME] [--json]
   relay pull --inspect-update DESTINATION [--vm NAME] [--json]
   relay pull --abort-update DESTINATION [--vm NAME] [--json]
@@ -31,6 +34,9 @@ Usage:
 
 --vm defaults to RELAY_VM, then the saved `relay vm use` profile, then relay-v0 if that
 Host block exists. With several candidates and no default, Relay stops and lists them.
+
+Progress: transfers print phase progress to stderr. RELAY_PROGRESS=auto (default: live
+on a terminal, plain lines otherwise), json (JSON lines; same as pull --progress-json) or off.
 
 Without --apply, pull writes the remote delta as a patch. The delta includes
 non-ignored untracked files. --apply checks that the local Git base is

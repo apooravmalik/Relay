@@ -27,14 +27,15 @@ const workspaces = ['before', 'after', 'rollback', 'git-after', 'writer', 'quota
   const root = side(name);
   return { id: hash(root).slice(0, 16), name, path: root, status: 'ready', gitAvailable: name === 'git-after', branch: name === 'git-after' ? 'main' : null };
 });
-const env = { ...process.env, HOME: directory, PATH: bin + ':' + process.env.PATH,
+const env = { ...process.env, HOME: directory, RELAY_VM: 'relay-v0', PATH: bin + ':' + process.env.PATH,
   RELAY_CONTROLLER_STATE_DIR: stateDirectory, RELAY_WORKSPACE_REGISTRY_FILE: registry, RELAY_REMOTE_HELPER: helper };
 const run = async (args, extra = {}, expected = 0) => {
   let result;
   try { result = { code: 0, ...await exec(path.join(repo, 'relay'), args, { cwd: repo, env: { ...env, ...extra }, timeout: 30000 }) }; }
   catch (error) { result = error; }
   assert.equal(result.code, expected, result.stdout + result.stderr);
-  return JSON.parse(result.stdout);
+  try { return JSON.parse(result.stdout); }
+  catch (error) { throw new Error('relay ' + args.join(' ') + ' printed no JSON: ' + result.stdout + result.stderr, { cause: error }); }
 };
 const git = async (cwd, ...args) => (await exec('git', ['-C', cwd, ...args], { env })).stdout.trim();
 const commit = (cwd, message) => git(cwd, '-c', 'user.name=Relay Test', '-c', 'user.email=test@example.com', 'commit', '-qm', message);
@@ -146,7 +147,7 @@ try {
   for (const workspace of workspaces) {
     const original = await signature(workspace.path);
     const originalGit = workspace.gitAvailable ? await gitState(workspace.path) : null;
-    const imported = await run(['pull', '--workspace', workspace.id, '--into', side('client'), '--json']);
+    const imported = await run(['pull', '--workspace', workspace.id, '--into', side('client'), '--json', '--include-secrets']);
     const initial = imported.transfer_id;
     const project = imported.destination;
     const pairing = JSON.parse(await readFile(side('.relay-v0/pairings/' + hash(project) + '.json'), 'utf8'));
@@ -246,6 +247,7 @@ try {
       assert.equal(await readFile(path.join(proposal, 'two.txt'), 'utf8'), 'new two');
       await assert.rejects(access(path.join(proposal, 'delete.txt')), { code: 'ENOENT' });
       assert.deepEqual(await checkpoint(workspace, endpoint), { checkpoint: beforeAck.checkpoint, pending: null });
+      await page.waitForTimeout(5200); // the file viewer reuses a read for up to 5 seconds
       await readInBrowser('one.txt', 'old one');
       await readInBrowser('two.txt', 'old two');
     } else {
@@ -259,6 +261,8 @@ try {
         '--artifact', receipt.recovery_artifact, '--into', restored]);
       assert.deepEqual(await signature(restored), original);
       await assert.rejects(access(path.join(side('.relay-v0/batch-pushes/' + receipt.transfer_id), 'previous')), { code: 'ENOENT' });
+      // The file viewer reuses a read for up to 5 seconds; wait it out to see the published content.
+      await page.waitForTimeout(5200);
       await readInBrowser('one.txt', 'new one');
       await readInBrowser('two.txt', 'new two');
       const acknowledged = await checkpoint(workspace, endpoint);

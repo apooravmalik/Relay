@@ -92,7 +92,8 @@ def main(argv):
             return finish(op, pending, pairfile, args.json)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         if str(exc).startswith('UNPAIRED'): return guidance.fail_unpaired(args, str(exc), imp)
-        return imp.fail(args, 'push_failed', str(exc))
+        from relay_lib import plain_push
+        return imp.fail(args, 'push_failed', str(exc), **plain_push.push_error_extra(args, exc, Path(args.project).expanduser().absolute()))
 
 
 def recover_push(args, destination, pending):

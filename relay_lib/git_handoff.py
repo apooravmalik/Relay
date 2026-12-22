@@ -97,6 +97,11 @@ def start(args, importer, dest, pairfile, pair, direction):
         engine.check_deletions(ops, target['exclusions'])
     except RuntimeError as exc:
         blockers.append(str(exc))
+    if direction == 'push' and getattr(args, 'dry_run', False):
+        # Read-only: what the writer fence would pin against the VM's limits.
+        plan['resources'] = importer.resource_report(ssh, host, args.workspace)
+        if plan['resources'].get('verdict') == 'insufficient' or plan['resources'].get('watch_verdict') == 'insufficient':
+            blockers.append('writer_fence_limits')
     plan['estimated_bytes'] = sum(op['new']['size'] for op in ops if op['action'] in ('add', 'modify'))
     plan['transfer_supported'] = not blockers
     plan['blockers'] = blockers
