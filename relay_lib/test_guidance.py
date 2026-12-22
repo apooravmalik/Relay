@@ -28,6 +28,9 @@ class UnpairedGuidanceTests(unittest.TestCase):
         data = json.loads(done.stdout)
         self.assertEqual(data['code'], 'UNPAIRED')
         self.assertEqual(data['next_command'], 'relay pull --workspace %s --into %s --name Dubbazi --vm relay-do-v0 --dry-run' % (WORKSPACE, guidance.PARENT_HINT))
+        self.assertEqual(data['prepare_command'], 'mkdir -p -m 700 ' + guidance.PARENT_HINT)
+        self.assertIn(data['prepare_command'], data['steps'][1])
+        self.assertLess(data['message'].index('mkdir -p -m 700'), data['message'].index('Safe next step'))
         self.assertIn('Assisted pairing', data['message'])
         self.assertIn('will not forge a receipt', data['message'])
         # No receipt, pairing or adoption was created.
@@ -47,6 +50,7 @@ class UnpairedGuidanceTests(unittest.TestCase):
                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertEqual(done.returncode, 1)
         self.assertIn('relay pull --workspace %s --into' % WORKSPACE, done.stderr)
+        self.assertIn('mkdir -p -m 700 ' + guidance.PARENT_HINT, done.stderr)
 
 
 class StalePlanTests(unittest.TestCase):

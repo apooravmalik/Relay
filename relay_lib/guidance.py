@@ -18,8 +18,10 @@ def unpaired_steps(workspace, project, vm):
     name = Path(project).name or 'NAME'
     pull = ('relay pull --workspace %s --into %s --name %s --vm %s --dry-run'
             % (workspace, PARENT_HINT, shlex.quote(name), shlex.quote(vm) if vm else 'ALIAS'))
+    prepare = 'mkdir -p -m 700 ' + PARENT_HINT
     steps = [
         'Relay only pushes from a folder that was created by `relay pull --workspace ... --into`. This folder has no import receipt.',
+        'First create the parent folder if it does not exist (relay will not create it for you): ' + prepare,
         'Safe next step (changes nothing): ' + pull,
         'Assisted pairing:',
         '  1. Run the command above without --dry-run (add --include-secrets only if env files should come along) to import the VM workspace into a paired copy.',
@@ -27,17 +29,17 @@ def unpaired_steps(workspace, project, vm):
         '  3. In the paired copy run `relay push --workspace %s --project <paired copy> --dry-run`, review it, then push with --commit and --expect.' % workspace,
         'Relay will not forge a receipt or adopt this folder automatically.',
     ]
-    return pull, steps
+    return pull, steps, prepare
 
 
 def fail_unpaired(args, reason, importer):
     project = getattr(args, 'project', None) or '.'
-    pull, steps = unpaired_steps(getattr(args, 'workspace', 'WORKSPACE_ID'), project, getattr(args, 'vm', None))
+    pull, steps, prepare = unpaired_steps(getattr(args, 'workspace', 'WORKSPACE_ID'), project, getattr(args, 'vm', None))
     message = reason + '\n' + '\n'.join(steps)
     if getattr(args, 'json', False):
         import sys
         print(json.dumps({'schema_version': 1, 'error': 'push_failed', 'message': message, 'code': 'UNPAIRED',
-                          'next_command': pull, 'steps': steps}), file=sys.stdout)
+                          'next_command': pull, 'prepare_command': prepare, 'steps': steps}), file=sys.stdout)
         return 1
     return importer.fail(args, 'push_failed', message)
 

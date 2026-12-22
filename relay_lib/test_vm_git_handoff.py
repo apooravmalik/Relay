@@ -61,9 +61,10 @@ import os, shlex, subprocess, sys
 args = sys.argv[1:]
 host, *command = args
 prefix = shlex.join(['env', {('HOME=' + root + '/home')!r}, {('RELAY_WORKSPACE_ROOTS=' + source)!r}])
-command = prefix + ' ' + (command[0] if len(command) == 1 else shlex.join(command))
+inner = command[0] if len(command) == 1 else shlex.join(command)
+command = prefix + ' /bin/sh -c ' + shlex.quote(inner)  # env cannot run a shell compound
 invocation = ['ssh', '-F', {str(config)!r}, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', host, command]
-if os.environ.get('RELAY_DROP_ACK') and command.endswith(' git_ack_push'):
+if os.environ.get('RELAY_DROP_ACK') and ' git_ack_push' in inner:
     result = subprocess.run(invocation, executable='/usr/bin/ssh', stdout=subprocess.DEVNULL)
     sys.exit(result.returncode or 255)
 os.execv('/usr/bin/ssh', invocation)
@@ -82,7 +83,8 @@ os.execv(args[0], args)
             env = {**os.environ, 'RELAY_VM': 'relay-v0', 'HOME': str(local_home), 'PATH': str(binary) + os.pathsep + os.environ['PATH']}
 
             def relay(command, *options, exit_code=0):
-                invocation = [str(RELAY), command, '--vm', VM, '--workspace', workspace, '--json', *options]
+                invocation = [str(RELAY), command, '--vm', VM, '--workspace', workspace, '--json', *options,
+                              *(['--include-secrets'] if command in ('pull', 'push') else [])]
                 result = subprocess.run(invocation, env=env, capture_output=True, text=True, timeout=120)
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
                 self.assertNotIn('TOKEN=', result.stdout)
