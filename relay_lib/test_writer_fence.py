@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,29 @@ class FenceBudgetTests(unittest.TestCase):
         self.assertEqual(budget['symlinks'], 1)
         self.assertEqual(budget['heaviest'][0], {'path': 'node_modules', 'files': 250})
         self.assertEqual(budget['required_descriptors'], 251 + budget['open_descriptors'] + engine.FENCE_FD_HEADROOM)
+
+    def test_budget_buckets_without_per_file_path_arithmetic(self):
+        # M1.2 B1: Path.relative_to per file was most of fence_budget's time on a 24k-file workspace.
+        # Only the three heaviest buckets are reported, so each case is checked in its own top three.
+        make_tree(self.root, files=40)
+        top_level = [p for p in self.root.iterdir() if p.is_file()]  # setUp's files, if any
+        for name in ('README.md', 'notes.txt', 'Makefile'):
+            (self.root / name).write_text('top')
+        (self.root / 'deep' / 'a' / 'b').mkdir(parents=True)
+        for index in range(2):
+            (self.root / 'deep' / 'a' / 'b' / ('x%d.txt' % index)).write_text('x')
+        other = Path(tempfile.mkdtemp(prefix='relay-fence-other-'))
+        self.addCleanup(shutil.rmtree, other, True)
+        for index in range(50):
+            (other / ('obj%d' % index)).write_text('o')
+        with patch.object(Path, 'relative_to', side_effect=AssertionError('per-file relative_to')):
+            budget = engine.fence_budget([str(self.root) + '/', other])
+            with_other = {item['path']: item['files'] for item in budget['heaviest']}
+            budget = engine.fence_budget([self.root])
+            alone = {item['path']: item['files'] for item in budget['heaviest']}
+        self.assertEqual(with_other['(other fenced root)'], 50)
+        self.assertEqual(with_other['node_modules'], 40)  # trailing slash on the root changes nothing
+        self.assertEqual(alone, {'node_modules': 40, '(top-level files)': 3 + len(top_level), 'deep': 2})
 
     def test_budget_is_bounded_and_read_only(self):
         make_tree(self.root, files=300)

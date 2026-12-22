@@ -754,6 +754,10 @@ def fence_budget(roots, limit=None, seconds=None):
 
     for index, root in enumerate(roots):
         root = Path(root)
+        # Paths from fence_entries are root / name / ..., so the first component is
+        # a string slice. Path.relative_to per file was most of this function's time
+        # (about 2 s of 2.6 s for 24,000 files; M1.2 benchmark B1).
+        prefix = len(str(root).rstrip('/')) + 1
         for kind, path, found in fence_entries(root, skip):
             if kind == 'leave':
                 continue
@@ -764,9 +768,11 @@ def fence_budget(roots, limit=None, seconds=None):
                 identity = found.st_dev, found.st_ino
                 if identity not in inodes:
                     inodes.add(identity)
-                    parts = path.relative_to(root).parts
-                    bucket = ('(other fenced root)' if index else
-                              '(top-level files)' if len(parts) == 1 else parts[0])
+                    if index:
+                        bucket = '(other fenced root)'
+                    else:
+                        top, nested, _ = str(path)[prefix:].partition('/')
+                        bucket = top if nested else '(top-level files)'
                     heavy[bucket] = heavy.get(bucket, 0) + 1
             elif kind == 'symlink':
                 counts['symlinks'] += 1
@@ -2577,6 +2583,22 @@ def resources(root, workspace_id):
     return {'schema_version': 1, 'workspace_id': workspace_id, 'fence': budget}
 
 
+def os_failure(exc):
+    """Type an OSError that no handler claimed.
+
+    Before this, str(OSError) reached the reply: '[Errno 28] No space left on device'
+    became the generic capture_failed, and an OSError with a filename put the errno
+    text in 'error' and a VM path in 'message'. The code stays capture_failed (older
+    CLIs know it); 'reason' and the errno name tell the cause apart. No path is sent.
+    """
+    name = errno.errorcode.get(exc.errno, 'unknown') if isinstance(exc.errno, int) else 'unknown'
+    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return RelayError('capture_failed', 'The VM account ran out of disk space (or disk quota) during this Relay operation. '
+                          'Next step: free space on the VM (check with `df -h ~` there), then retry.', 'disk_full', {'errno': name})
+    return RelayError('capture_failed', 'The VM helper hit an operating-system error (%s). Check permissions, disk space and '
+                      'dependencies on the VM, then retry.' % name, 'os_error', {'errno': name})
+
+
 def _request_transfer(request):
     if not isinstance(request, dict):
         return None
@@ -2678,6 +2700,8 @@ def main():
         else: error('invalid_request', 'Unknown operation.')
         print(json.dumps(result, ensure_ascii=True))
     except Exception as exc:
+        if isinstance(exc, OSError):
+            exc = os_failure(exc)
         message = str(exc)
         code, sep, detail = message.partition(': ')
         if not sep: code, detail = 'capture_failed', 'Capture failed; check permissions, disk space and dependencies.'

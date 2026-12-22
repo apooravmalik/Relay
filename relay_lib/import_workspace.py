@@ -66,6 +66,9 @@ def fail(args, code, message, **extra):
 def error_extra(exc, transfer_id=None, resume=None):
     """Typed fields for a failed command: reason, safe details, transfer ID, resume command."""
     extra = {}
+    # A transfer ID known only from the helper's reply was never recorded on this
+    # computer: report it, but do not tell the user to resume it.
+    recorded = transfer_id is not None
     if isinstance(exc, RemoteError):
         if exc.reason:
             extra.update(reason=exc.reason, details=exc.details)
@@ -79,7 +82,7 @@ def error_extra(exc, transfer_id=None, resume=None):
         extra['transfer_id'] = transfer_id
     if resume:
         extra['resume'] = resume
-        extra['next'] = progress.failure_summary(transfer_id, resume, phase)
+        extra['next'] = progress.failure_summary(transfer_id, resume, phase, resumable=recorded)
     return extra
 
 
@@ -179,6 +182,27 @@ def _stale_helper(ssh, host, identity):
                         'required_protocol': helper_release.MIN_HELPER_PROTOCOL, 'repair': repair, 'candidates': found})
 
 
+SSH_NO_RESPONSE = 'Could not obtain a response over SSH; check connectivity and remote Python and Git.'
+
+
+def ssh_failure(returncode, stderr):
+    """The error for a call that returned no helper reply.
+
+    When ssh itself failed (exit 255) and its stderr names a known cause (changed or
+    unknown host key, refused key, unreachable guest), say so with the one-line fix
+    from preflight; ssh's raw text is never echoed. Otherwise the generic message.
+    """
+    if returncode == 255 and stderr:
+        from relay_lib import preflight  # imports this module; resolve at call time
+        text = stderr.decode('utf-8', 'replace') if isinstance(stderr, bytes) else str(stderr)
+        reason, message, fix = preflight.classify_connect(returncode, text)
+        if reason != 'ssh_failed':
+            vm = shlex.quote(_last_vm or 'VM')
+            return RemoteError('ssh_unavailable', 'Could not obtain a response over SSH (%s): %s Next step: %s '
+                               'Details: relay preflight --vm %s' % (reason, message, fix, vm), reason)
+    return ValueError(SSH_NO_RESPONSE)
+
+
 def ensure_helper(ssh, host):
     """Handshake once per helper: refuse a stale or altered helper before any work."""
     command = remote_command('_', 'version')
@@ -189,7 +213,7 @@ def ensure_helper(ssh, host):
     try:
         identity = json.loads(done.stdout)
     except ValueError:
-        raise ValueError('Could not obtain a response over SSH; check connectivity and remote Python and Git.') from None
+        raise ssh_failure(done.returncode, done.stderr) from None
     if not isinstance(identity, dict):
         identity = {'error': 'invalid_reply'}
     if identity.get('error') in ('helper_upgrade_required', 'source_busy'):
@@ -225,10 +249,14 @@ def _run_helper(ssh, host, command, request):
     finally:
         os.close(write_fd)
 
+    # Non-progress stderr (ssh's own diagnostics), bounded; only classified, never echoed.
+    renderer.other = []
+
     def pump():
         with os.fdopen(read_fd, 'rb') as stream:
             for line in stream:
-                renderer.feed(line)
+                if not renderer.feed(line) and len(renderer.other) < 64:
+                    renderer.other.append(line[:512])
 
     reader = threading.Thread(target=pump, name='relay-helper-stderr', daemon=True)
     reader.start()
@@ -249,7 +277,7 @@ def remote(ssh, host, workspace, action, request=None):
     command = remote_command(workspace, action, () if progress.mode() == 'off' else ('--progress',))
     returncode, output, renderer = _run_helper(ssh, host, command, request)
     try: data = json.loads(output)
-    except ValueError: raise ValueError('Could not obtain a response over SSH; check connectivity and remote Python and Git.')
+    except ValueError: raise ssh_failure(returncode, b''.join(getattr(renderer, 'other', []))) from None
     if returncode or 'error' in data:
         phase = renderer.last['phase'] if renderer.last else None
         raise RemoteError(str(data.get('error', 'remote_error')), str(data.get('message', 'Remote operation failed.')),
@@ -585,15 +613,15 @@ def main(argv=None):
     if args.inspect_update or args.abort_update:
         if sum(bool(x) for x in (args.inspect_update, args.abort_update, args.resume_update, args.workspace, args.into, args.name, args.resume, args.update, args.dry_run, args.list)) != 1: parser.error('inspect/abort cannot be combined with other transfer options')
         try: return update_workspace.manage(args, sys.modules[__name__])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc), **error_extra(exc))
     if args.resume_update:
         if args.workspace or args.into or args.name or args.resume or args.update or args.dry_run or args.list: parser.error('--resume-update cannot be combined with other transfer options')
         try: return update_workspace.resume(args, sys.modules[__name__])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc), **error_extra(exc))
     if args.update:
         if not args.workspace or not args.into or args.name or args.resume or args.list: parser.error('--update requires --workspace and --into DESTINATION')
         try: return update_workspace.run(args, sys.modules[__name__])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc: return fail(args, 'update_failed', str(exc), **error_extra(exc))
     if args.list:
         if args.workspace or args.into or args.name or args.resume or args.dry_run: parser.error('--list cannot be combined with import options')
         try:

@@ -141,9 +141,16 @@ class Renderer:
                 self._live = False
 
 
-def failure_summary(transfer_id, resume, phase=None):
-    """One-line error suffix naming the transfer and how to continue."""
+def failure_summary(transfer_id, resume, phase=None, resumable=True):
+    """One-line error suffix naming the transfer and how to continue.
+
+    resumable=False: the VM assigned a transfer ID but this computer recorded
+    nothing for it, so the only way on is to retry the original command.
+    """
     where = (' during ' + phase) if phase else ''
-    if transfer_id:
+    if transfer_id and resumable:
         return 'Transfer %s stopped%s. Resume with: %s' % (transfer_id, where, resume)
+    if transfer_id:
+        return ('Transfer %s failed on the VM%s before this computer recorded it, so there is nothing to resume. '
+                'Retry with: %s' % (transfer_id, where, resume))
     return 'No transfer ID was assigned yet%s. Retry with: %s' % (where, resume)
