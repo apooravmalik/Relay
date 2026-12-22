@@ -13,3 +13,6 @@ __pycache__/
 # Relay staging and retained recovery copies may contain secrets and databases.
 .relay-update-*/
 .relay-import-*/
+
+# Sprint evidence (raw local artifacts, may contain sensitive logs; never commit).
+/.relay-sprint-artifacts/

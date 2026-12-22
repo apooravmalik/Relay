@@ -43,6 +43,7 @@ pages.
 | Persistent agent sessions (V1.4) | [docs/reference/RELAY_V1_4_DECISIONS.md](docs/reference/RELAY_V1_4_DECISIONS.md), [docs/reference/RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md](docs/reference/RELAY_V1_4_PERSISTENT_AGENT_SESSIONS_PLAN.md), [docs/reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md](docs/reference/RELAY_V1_4_SESSION_E2E_TEST_PLAN.md) |
 | Test plans and acceptance records | [docs/reference/RELAY_E2E_TEST_PLAN.md](docs/reference/RELAY_E2E_TEST_PLAN.md), [docs/reference/PWA_TEST_PROBLEMS.md](docs/reference/PWA_TEST_PROBLEMS.md) |
 | Historical / superseded | [docs/reference/RELAY_V1_3_HANDOFF_PRD.md](docs/reference/RELAY_V1_3_HANDOFF_PRD.md), [docs/reference/V0_STATUS_REPORT.md](docs/reference/V0_STATUS_REPORT.md), [docs/reference/BETA_ROADMAP.md](docs/reference/BETA_ROADMAP.md); full list in [docs/reference/README.md](docs/reference/README.md) |
+| New Year beta sprint plan, status, decisions, test matrix, handoff | [docs/sprint/](docs/sprint/NEW_YEAR_STATUS.md) |
 
 When a doc is added, renamed or removed, update this table in the same change.
 
