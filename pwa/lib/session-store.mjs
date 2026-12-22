@@ -95,6 +95,16 @@ export class SessionStore {
         ALTER TABLE handoff_guards ADD COLUMN replacement_device TEXT;
         ALTER TABLE handoff_guards ADD COLUMN replacement_inode TEXT;
         PRAGMA user_version=3;`));
+      // Provider columns are additive and detected by presence, so user_version stays 3.
+      // relay_lib/export_workspace.py refuses any other version, and older controllers
+      // can still read these rows. Existing rows become Codex sessions with no loss of history.
+      const columns = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map((column) => column.name));
+      if (!columns.has('provider') || !columns.has('provider_session_id')) this.transaction(() => {
+        if (!columns.has('provider')) this.db.exec("ALTER TABLE sessions ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex'");
+        if (!columns.has('provider_session_id')) this.db.exec('ALTER TABLE sessions ADD COLUMN provider_session_id TEXT');
+        this.db.exec('UPDATE sessions SET provider_session_id=thread_id WHERE provider_session_id IS NULL AND thread_id IS NOT NULL');
+      });
+      this.db.exec('CREATE INDEX IF NOT EXISTS session_provider_conversation ON sessions(owner,workspace_id,provider_session_id)');
       if (this.db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new SessionError('Session storage integrity check failed.', 503);
       if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new SessionError('Session storage references are inconsistent.', 503);
       if (this.db.prepare(`SELECT s.id FROM sessions s LEFT JOIN workspace_guards g ON g.session_id=s.id
@@ -116,7 +126,8 @@ export class SessionStore {
   raw(id) { return this.db.prepare('SELECT * FROM sessions WHERE id=?').get(id); }
   view(row) {
     if (!row) throw new SessionError('Session not found.', 404, 'NOT_FOUND');
-    return { id: row.id, requestKey: row.request_key, workspaceId: row.workspace_id, threadId: row.thread_id, turnId: row.turn_id,
+    return { id: row.id, requestKey: row.request_key, workspaceId: row.workspace_id, provider: row.provider || 'codex',
+      providerSessionId: row.provider_session_id ?? row.thread_id ?? null, threadId: row.thread_id, turnId: row.turn_id,
       model: row.model, effort: row.effort, state: row.state, phase: row.phase, reason: row.reason,
       createdAt: row.created_at, updatedAt: row.updated_at, lastEventId: row.last_event,
       eventsExpired: Boolean(row.events_expired), generation: row.last_event };
@@ -139,8 +150,13 @@ export class SessionStore {
     if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 8000) throw new SessionError('Prompt must be between 1 and 8000 characters.', 400);
     if (body.threadId != null && (typeof body.threadId !== 'string' || !body.threadId || body.threadId.length > 200)) throw new SessionError('Invalid conversation ID.', 400);
     for (const field of ['model', 'effort']) if (body[field] != null && (typeof body[field] !== 'string' || body[field].length > 200)) throw new SessionError('Invalid model selection.', 400);
-    const input = { text: body.text.trim(), threadId: body.threadId || null, model: body.model || null, effort: body.effort || null, createdAt: body.createdAt };
-    return { input, digest: createHash('sha256').update(JSON.stringify(input)).digest('hex') };
+    const provider = body.provider ?? 'codex';
+    if (typeof provider !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(provider)) throw new SessionError('Unsupported provider.', 400, 'UNSUPPORTED_PROVIDER');
+    const request = { text: body.text.trim(), threadId: body.threadId || null, model: body.model || null, effort: body.effort || null, createdAt: body.createdAt };
+    // A Codex request keeps the pre-provider digest, so retries from old clients still
+    // match. Any other provider is bound into the digest.
+    const digested = provider === 'codex' ? request : { ...request, provider };
+    return { input: { ...request, provider }, digest: createHash('sha256').update(JSON.stringify(digested)).digest('hex') };
   }
   assertWorkspaceIdle(workspace, workspaceIdentity) {
     if (this.db.prepare('SELECT 1 FROM workspace_guards WHERE workspace_id=?').get(workspace.id) || this.db.prepare("SELECT 1 FROM sessions WHERE workspace_id=? AND state NOT IN ('COMPLETED','FAILED','INTERRUPTED')").get(workspace.id)) throw new SessionError('Workspace has active or uncertain execution.');
@@ -171,8 +187,8 @@ export class SessionStore {
       if (this.db.prepare('SELECT COALESCE(SUM(event_bytes),0) AS n FROM sessions').get().n > this.maxTotalBytes - 65536) throw new SessionError('Session storage budget is full. No new task was started.', 507);
       const id = randomUUID(), now = this.now();
       const [device, inode] = workspaceIdentity ?? [null, null];
-      this.db.prepare(`INSERT INTO sessions(id,owner,workspace_id,workspace_path,request_key,request_digest,requested_at,thread_id,model,effort,state,created_at,updated_at,boot_id,workspace_device,workspace_inode)
-        VALUES(?,?,?,?,?,?,?,?,?,?,'STARTING',?,?,?,?,?)`).run(id, owner, workspace.id, workspace.path, key, digest, input.createdAt, input.threadId, input.model, input.effort, now, now, bootId, device, inode);
+      this.db.prepare(`INSERT INTO sessions(id,owner,workspace_id,workspace_path,request_key,request_digest,requested_at,thread_id,model,effort,state,created_at,updated_at,boot_id,workspace_device,workspace_inode,provider,provider_session_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,'STARTING',?,?,?,?,?,?,?)`).run(id, owner, workspace.id, workspace.path, key, digest, input.createdAt, input.threadId, input.model, input.effort, now, now, bootId, device, inode, input.provider || 'codex', input.threadId);
       this.db.prepare('INSERT INTO workspace_guards VALUES(?,?)').run(workspace.id, id);
       this.insertEvent(id, 'input', { text: input.text });
       this.insertEvent(id, 'status', { state: 'STARTING', phase: 'starting' });
@@ -197,7 +213,7 @@ export class SessionStore {
     return this.insertEvent(id, type, payload);
   }); }
   update(id, fields) {
-    const allowed = new Set(['thread_id', 'turn_id', 'scope', 'phase']);
+    const allowed = new Set(['thread_id', 'turn_id', 'scope', 'phase', 'provider_session_id']);
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([key]) => !allowed.has(key))) throw new Error('Invalid session metadata field.');
     this.db.prepare(`UPDATE sessions SET ${entries.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=?`).run(...entries.map(([, value]) => value), this.now(), id);
@@ -215,6 +231,53 @@ export class SessionStore {
       if (evidence) this.db.prepare('INSERT INTO recovery_audit(session_id,actor,action,evidence,created_at) VALUES(?,?,?,?,?)').run(id, evidence.actor || 'controller', state, JSON.stringify(evidence), this.now());
       return this.view(this.raw(id));
     });
+  }
+  // Refuses to resume a conversation with a provider other than the one that created it.
+  // When requireKnown is set, the conversation must be one Relay started in this workspace
+  // for this owner.
+  assertConversation(owner, workspaceId, provider, threadId, { requireKnown = false } = {}) {
+    const providers = this.db.prepare('SELECT DISTINCT provider FROM sessions WHERE owner=? AND workspace_id=? AND provider_session_id=?').all(owner, workspaceId, threadId).map((row) => row.provider);
+    const other = providers.find((candidate) => candidate !== provider);
+    if (other) throw new SessionError(`This conversation belongs to ${other === 'claude' ? 'Claude Code' : other === 'codex' ? 'Codex' : other}. Continue it with that provider, or start a new chat.`, 409, 'CROSS_PROVIDER');
+    if (requireKnown && !providers.includes(provider)) throw new SessionError('Conversation is not in this workspace.', 404, 'CONVERSATION_NOT_FOUND');
+  }
+  conversationProvider(owner, workspaceId, threadId) {
+    return this.db.prepare('SELECT provider FROM sessions WHERE owner=? AND workspace_id=? AND provider_session_id=? ORDER BY created_at DESC LIMIT 1').get(owner, workspaceId, threadId)?.provider ?? null;
+  }
+  // Conversation list and history for providers whose history Relay reconstructs from its own events.
+  conversations(owner, workspaceId, provider) {
+    const rows = this.db.prepare(`SELECT provider_session_id AS id, MIN(created_at) AS created, MAX(updated_at) AS updated FROM sessions
+      WHERE owner=? AND workspace_id=? AND provider=? AND provider_session_id IS NOT NULL GROUP BY provider_session_id ORDER BY updated DESC LIMIT 50`).all(owner, workspaceId, provider);
+    return rows.map((row) => {
+      const first = this.db.prepare('SELECT id FROM sessions WHERE owner=? AND workspace_id=? AND provider=? AND provider_session_id=? ORDER BY created_at LIMIT 1').get(owner, workspaceId, provider, row.id);
+      const latest = this.db.prepare('SELECT state, model FROM sessions WHERE owner=? AND workspace_id=? AND provider=? AND provider_session_id=? ORDER BY created_at DESC LIMIT 1').get(owner, workspaceId, provider, row.id);
+      const input = this.db.prepare("SELECT data FROM events WHERE session_id=? AND type='input' ORDER BY event_id LIMIT 1").get(first.id);
+      const text = input ? String(JSON.parse(input.data).text || '').split('\n')[0] : '';
+      const name = text ? (text.length > 80 ? `${text.slice(0, 77)}…` : text) : 'Claude Code conversation';
+      return { id: row.id, name, preview: text.slice(0, 200), model: latest.model, updatedAt: row.updated, status: latest.state, provider };
+    });
+  }
+  conversationHistory(owner, workspaceId, provider, threadId) {
+    const rows = this.db.prepare('SELECT * FROM sessions WHERE owner=? AND workspace_id=? AND provider=? AND provider_session_id=? ORDER BY created_at').all(owner, workspaceId, provider, threadId);
+    if (!rows.length) throw new SessionError('Conversation is not in this workspace.', 404, 'CONVERSATION_NOT_FOUND');
+    const messages = [];
+    for (const row of rows) {
+      const assistant = new Map();
+      for (const event of this.db.prepare("SELECT type,data FROM events WHERE session_id=? AND type IN ('input','delta') ORDER BY event_id").all(row.id)) {
+        const data = JSON.parse(event.data);
+        if (event.type === 'input') messages.push({ role: 'user', text: data.text, turnId: row.turn_id, sessionId: row.id });
+        else {
+          const key = data.itemId || 'assistant';
+          if (!assistant.has(key)) { const message = { role: 'assistant', text: '', itemId: key, turnId: row.turn_id, sessionId: row.id }; assistant.set(key, message); messages.push(message); }
+          assistant.get(key).text += data.text || '';
+        }
+      }
+    }
+    const latest = rows.at(-1), first = messages.find((message) => message.role === 'user')?.text || '';
+    return {
+      conversation: { id: threadId, name: first ? first.split('\n')[0].slice(0, 80) : 'Claude Code conversation', preview: first.slice(0, 200), model: latest.model, updatedAt: latest.updated_at, status: latest.state, provider },
+      messages, historySource: 'relay', historyIncomplete: rows.some((row) => row.events_expired),
+    };
   }
   events(id, after = 0, limit = 64) {
     const row = this.raw(id);

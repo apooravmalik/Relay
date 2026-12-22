@@ -61,7 +61,12 @@ export class ExecutionScopes {
     const events = await readFile(path.join(scope.directory, 'cgroup.events'), 'utf8');
     return { stopped: /^populated 0$/m.test(events), proof: 'verified-cgroup-membership', scope: path.basename(scope.directory) };
   }
-  spawnOptions(scope) { return { command: 'python3', args: [wrapper, scope.directory, scope.inode, 'codex', 'app-server', '--listen', 'stdio://'] }; }
+  // The default argv is Codex's App Server. `wrap(argv)` launches any provider CLI through
+  // the same pre-recorded cgroup wrapper. The CLI joins the task scope before its own code runs.
+  spawnOptions(scope) {
+    const wrap = (argv) => ({ command: 'python3', args: [wrapper, scope.directory, scope.inode, ...argv] });
+    return { ...wrap(['codex', 'app-server', '--listen', 'stdio://']), wrap };
+  }
   async processGroup(pid) {
     return (await readFile(`/proc/${pid}/cgroup`, 'utf8')).split('\n').find((line) => line.startsWith('0::'))?.slice(3);
   }
