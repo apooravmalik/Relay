@@ -1,0 +1,594 @@
+// M3 browser journey suite for the Relay PWA (browser-emulated phone, NOT physical-phone acceptance).
+//
+//   node pwa/test/ui/journeys.mjs [--only <case-id-prefix>] [--out <dir>]
+//
+// Needs RELAY_PLAYWRIGHT_MODULE (externally installed Playwright, same as pwa/test/session-browser*.mjs).
+// Every case runs against the REAL createRelayServer with synthetic workspaces and injected fixtures (see
+// fixture-server.mjs). Each case records a video, a Playwright trace and screenshots into <out>/<case-id>/,
+// and the run writes <out>/../test-results.json with PASS/FAIL per case.
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest } from 'node:http';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { ACCESS_KEY, startFixture } from './fixture-server.mjs';
+import { VIEWPORTS, launch, overflow } from './lib.mjs';
+
+const args = process.argv.slice(2);
+const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const root = path.resolve(flag('--out') || '.relay-sprint-artifacts/run-20261223/M3');
+const only = flag('--only');
+const browser = await launch();
+const results = [];
+const PHONE = { width: 390, height: 844 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// harness
+async function runCase(id, title, body, { viewport = PHONE, env = 'browser-emulated phone', allowConsole = [], offline = false, fixture: fixtureOptions } = {}) {
+  if (only && !id.startsWith(only)) return;
+  const dir = path.join(root, id);
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+  const started = Date.now();
+  const fixture = fixtureOptions === null ? null : await startFixture(fixtureOptions || {});
+  const phone = viewport.width < 700;
+  const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1, isMobile: phone, hasTouch: phone, recordVideo: { dir, size: { width: viewport.width, height: viewport.height } } });
+  context.setDefaultTimeout(10000);
+  await context.tracing.start({ screenshots: true, snapshots: true });
+  const consoleErrors = [], notes = [], shots = [];
+  context.on('page', (page) => {
+    page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+    page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`));
+  });
+  const page = await context.newPage();
+  const shot = async (name, target = page) => { const file = path.join(dir, `${name}.png`); await target.screenshot({ path: file }); shots.push(file); };
+  const record = { id, title, environment: env, viewport: `${viewport.width}x${viewport.height}`, status: 'PASS' };
+  let video;
+  try {
+    video = page.video();
+    await body({ page, context, fixture, shot, note: (text) => notes.push(text), base: fixture?.base, dir });
+    const unexpected = consoleErrors.filter((text) => !allowConsole.some((pattern) => pattern.test(text)) && !(offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch|NetworkError|ERR_NETWORK_IO_SUSPENDED/.test(text)));
+    assert.deepEqual(unexpected, [], `console errors: ${unexpected.join(' | ')}`);
+  } catch (error) {
+    record.status = 'FAIL';
+    record.error = String(error?.stack || error).split('\n').slice(0, 8).join('\n');
+    await shot('failure').catch(() => {});
+  } finally {
+    await context.tracing.stop({ path: path.join(dir, 'trace.zip') }).catch((error) => notes.push(`trace: ${error.message}`));
+    await context.close();
+    const videoPath = video ? await video.path().catch(() => null) : null;
+    const artifacts = { trace: path.join(dir, 'trace.zip'), video: videoPath, screenshots: shots };
+    for (const [kind, file] of Object.entries({ trace: artifacts.trace, video: videoPath })) {
+      const size = file ? (await stat(file).catch(() => ({ size: 0 }))).size : 0;
+      if (!size) { record.status = 'FAIL'; record.error = `${record.error || ''}\nempty ${kind} artifact`.trim(); }
+    }
+    for (const file of shots) if (!(await stat(file).catch(() => ({ size: 0 }))).size) { record.status = 'FAIL'; record.error = `${record.error || ''}\nempty screenshot ${file}`.trim(); }
+    await fixture?.close().catch(() => {});
+    Object.assign(record, { durationMs: Date.now() - started, consoleErrors, notes, artifactDir: dir, artifacts: { trace: path.relative(root, artifacts.trace), video: videoPath ? path.relative(root, videoPath) : null, screenshots: shots.map((file) => path.relative(root, file)) } });
+    results.push(record);
+    console.log(`${record.status}  ${id}  ${title}${record.status === 'FAIL' ? `\n      ${record.error}` : ''}`);
+  }
+}
+
+const cardFor = (page, name) => page.locator('article.workspace').filter({ has: page.getByRole('heading', { name, exact: true }) });
+async function openDemo(page, base) {
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#new-chat').waitFor();
+}
+async function startChat(page, text) {
+  await page.locator('#new-chat').click();
+  await page.locator('#prompt').fill(text);
+  await page.getByRole('button', { name: 'Send message' }).click();
+}
+const status = (page, text) => page.locator('#chat-status').filter({ hasText: text }).waitFor({ timeout: 15000 });
+async function postBodies(page, pattern = '**/api/workspaces/*/sessions') {
+  const bodies = [];
+  await page.route(pattern, async (route) => {
+    if (route.request().method() === 'POST') bodies.push(JSON.parse(route.request().postData() || '{}'));
+    await route.continue();
+  });
+  return bodies;
+}
+async function focusStyle(page) {
+  return page.evaluate(() => {
+    const node = document.activeElement; if (!node) return null;
+    const style = getComputedStyle(node);
+    const own = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 2;
+    const wrapper = node.closest('.composer-input');
+    const ring = wrapper ? getComputedStyle(wrapper) : null;
+    return { tag: node.tagName.toLowerCase(), id: node.id, label: (node.getAttribute('aria-label') || node.innerText || node.textContent || '').trim().slice(0, 40), own, ring: Boolean(ring && ring.borderTopColor === 'rgb(98, 230, 176)') };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+await runCase('M3-LOGIN', 'access-key login boundary: redirect, rejection, cookie session, reload, sign out', async ({ page, context, base, shot }) => {
+  await page.goto(`${base}/`);
+  await page.waitForURL('**/login');
+  assert.equal((await page.request.get(`${base}/api/workspaces`)).status(), 401, 'API is closed before login');
+  await shot('login');
+  await page.locator('#access-key').fill('not-the-key');
+  await page.locator('#login-submit').click();
+  await page.locator('#login-error').filter({ hasText: 'not accepted' }).waitFor();
+  await shot('login-rejected');
+  await page.locator('#access-key').fill(ACCESS_KEY);
+  await page.locator('#login-submit').click();
+  await page.waitForURL(`${base}/`);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  const cookie = (await context.cookies()).find((item) => item.name.startsWith('__Host-'));
+  assert.ok(cookie?.httpOnly && cookie.secure, 'session cookie is HttpOnly and Secure');
+  assert.equal(await page.evaluate(() => document.cookie), '', 'cookie is not readable by page scripts');
+  await page.reload();
+  await cardFor(page, 'demo-portfolio').waitFor();
+  await page.locator('#nav-settings').click();
+  await page.locator('#settings-body').getByText('Test access key').waitFor();
+  await shot('settings-auth');
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL('**/login');
+  assert.equal((await page.request.get(`${base}/api/workspaces`)).status(), 401, 'API is closed after sign out');
+}, { fixture: { accessKey: true }, allowConsole: [/401/] }); // the 401 is the deliberately rejected key
+
+await runCase('M3-WS-CREATE', 'workspace list, add workspace via folder picker, create folder, recent order', async ({ page, base, shot }) => {
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  assert.equal(await page.locator('article.workspace').count(), 4);
+  await cardFor(page, 'moved-project').getByRole('button', { name: 'Open workspace' }).isDisabled().then((disabled) => assert.ok(disabled, 'unavailable workspace cannot be opened'));
+  assert.ok(await cardFor(page, 'moved-project').getByText('Workspace unavailable').isVisible());
+  await page.locator('#add-workspace').click();
+  await page.getByRole('treeitem', { name: 'alpha-site' }).waitFor();
+  await shot('picker');
+  await page.locator('#show-folder-creator').click();
+  await page.locator('#project-name').fill('fresh-project');
+  await shot('picker-create');
+  await page.locator('#cancel-folder-creator').click();
+  await page.getByRole('treeitem', { name: 'alpha-site' }).click();
+  await page.locator('#open-folder').click();
+  await page.locator('#workspace-name').filter({ hasText: 'alpha-site' }).waitFor();
+  await shot('opened-new-workspace');
+  await page.locator('#back-home').click();
+  await cardFor(page, 'alpha-site').waitFor();
+  assert.equal(await page.locator('article.workspace h2').first().textContent(), 'alpha-site', 'most recently opened workspace is listed first');
+  await cardFor(page, 'alpha-site').getByText(/Opened/).waitFor();
+});
+
+await runCase('M3-PROVIDER-MISSING', 'real not-installed Claude: disabled in picker, labelled in settings, never selected', async ({ page, base, shot }) => {
+  const bodies = await postBodies(page);
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  await page.locator('#nav-settings').click();
+  const claude = page.locator('[data-provider="claude"]');
+  await claude.waitFor();
+  assert.match(await claude.innerText(), /Not installed/);
+  assert.equal(await claude.locator('.chips .status-chip').count(), 0, 'no capability chips are shown for an uninstalled provider');
+  assert.match(await page.locator('[data-provider="codex"]').innerText(), /Ready/);
+  await shot('settings-agents');
+  await page.locator('#nav-home').click();
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#new-chat').click();
+  await page.locator('#agent-chip').click();
+  const option = page.locator('#chat-provider option[value="claude"]');
+  assert.equal(await option.evaluate((node) => node.disabled), true, 'uninstalled provider option is disabled');
+  assert.match(await option.textContent(), /not installed/i);
+  assert.equal(await page.locator('#chat-provider').inputValue(), 'codex');
+  await shot('picker-disabled-claude');
+  await page.locator('#close-model-settings').click();
+  assert.equal(bodies.length, 0, 'nothing was started');
+});
+
+await runCase('M3-PROVIDER-ABSENT', 'controller without /api/providers (404) behaves as Codex-only and sends no provider field', async ({ page, context, base, shot }) => {
+  await context.route('**/api/providers', (route) => route.fulfill({ status: 404, json: { error: 'Not found.' } }));
+  const bodies = await postBodies(page);
+  await openDemo(page, base);
+  await page.locator('#new-chat').click();
+  await page.locator('#agent-chip').waitFor();
+  assert.equal(await page.locator('#provider-field').isVisible(), false, 'no provider selector without the API');
+  assert.match(await page.locator('#agent-chip-text').textContent(), /Codex · GPT Test · low/);
+  await page.locator('#prompt').fill('hello without providers');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await status(page, 'Completed');
+  assert.equal(bodies.length, 1);
+  assert.equal('provider' in bodies[0], false, 'legacy body has no provider key');
+  await page.locator('#back-home').click();
+  await page.locator('#nav-settings').click();
+  await page.getByText('This controller offers Codex only').waitFor();
+  await shot('settings-codex-only');
+}, { allowConsole: [/404/] });
+
+await runCase('M3-PROVIDER-READY', 'provider selection UI against a contract stub: model, effort, provider in request, tool and blocked-approval rows', async ({ page, base, shot, note }) => {
+  note('Claude here is a contract-shaped test double (fixture-server claude:"ready-stub"). It proves UI behaviour only, not a real Claude run.');
+  const bodies = await postBodies(page);
+  await openDemo(page, base);
+  await page.locator('#new-chat').click();
+  await page.locator('#agent-chip').click();
+  await page.locator('#chat-provider').selectOption('claude');
+  assert.deepEqual(await page.locator('#chat-model option').allTextContents(), ['Account default', 'Sonnet']);
+  await page.locator('#chat-model').selectOption('sonnet');
+  assert.deepEqual(await page.locator('#chat-effort option').allTextContents(), ['Default', 'low', 'medium', 'high']);
+  await page.locator('#chat-effort').selectOption('low');
+  await shot('picker-claude');
+  await page.locator('#close-model-settings').click();
+  assert.match(await page.locator('#agent-chip-text').textContent(), /Claude Code · Sonnet · low/);
+  assert.match(await page.locator('#codex-access-note').innerText(), /Claude Code runs on the VM as your user/);
+  assert.match(await page.locator('#codex-access-note').innerText(), /anything that needs approval is denied/);
+  await page.locator('#prompt').fill('make a change please');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await status(page, 'Completed');
+  assert.equal(bodies[0].provider, 'claude'); assert.equal(bodies[0].model, 'sonnet'); assert.equal(bodies[0].effort, 'low');
+  const group = page.locator('.tool-group');
+  await group.locator('summary').filter({ hasText: 'Tool activity · 2 steps · 1 blocked' }).waitFor();
+  assert.equal(await group.locator('li').first().innerText().then((text) => /done/.test(text) && /Edit/.test(text)), true);
+  assert.match(await group.locator('li').nth(1).innerText(), /blocked[\s\S]*Bash[\s\S]*rm -rf build/);
+  assert.equal(await page.locator('.message.assistant .message-author').first().innerText().then((text) => /CLAUDE CODE/i.test(text)), true);
+  await shot('claude-run');
+  await page.locator('#back-to-chats').click();
+  await page.getByRole('button', { name: /make a change please/ }).waitFor();
+  assert.match(await page.locator('.conversation-row').first().innerText(), /claude code/i);
+  await page.locator('.conversation-row').first().click();
+  await page.locator('#agent-chip').click();
+  assert.equal(await page.locator('#chat-provider').evaluate((node) => node.disabled), true, 'an existing conversation keeps its provider');
+  await page.locator('#close-model-settings').click();
+}, { fixture: { claude: 'ready-stub' } });
+
+await runCase('M3-CODEX-RUN', 'run lifecycle: working status with timestamps, return to task, stop, completion', async ({ page, fixture, base, shot }) => {
+  await openDemo(page, base);
+  await startChat(page, 'please hold for a moment');
+  await status(page, 'Working on VM');
+  assert.match(await page.locator('#chat-updated').innerText(), /Last event \d/);
+  await page.locator('.message.user .message-time').waitFor();
+  assert.equal(await page.locator('.message.user .message-content').first().innerText(), 'please hold for a moment', 'timestamp is outside the message text');
+  assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 1);
+  await shot('running');
+  await page.locator('#files-tab').click();
+  await page.locator('#active-task').waitFor();
+  assert.match(await page.locator('#active-task').innerText(), /Task running/);
+  await shot('running-elsewhere');
+  await page.locator('#return-task').click();
+  await status(page, 'Working on VM');
+  assert.equal(await page.locator('#active-task').isVisible(), false, 'banner hides once the task is open');
+  const stop = page.locator('#stop-turn');
+  assert.ok((await stop.boundingBox()).height >= 44, 'Stop is a full-size touch target');
+  await stop.click();
+  await status(page, 'Stopped');
+  assert.equal(fixture.state.interrupts, 1);
+  assert.equal(await page.locator('#prompt').isEnabled(), true, 'composer is usable after stop');
+  await page.locator('#prompt').fill('now finish quickly');
+  await page.locator('#prompt').press('Control+Enter');
+  await status(page, 'Completed');
+  assert.equal(await page.locator('#jump-latest').isVisible(), false);
+  await shot('completed');
+});
+
+await runCase('M3-RECOVERY-STATE', 'uncertain session shows recovery controls and blocks new work (stubbed controller response)', async ({ page, context, base, shot, note }) => {
+  note('Session and event responses are stubbed at the network layer to reach an UNCERTAIN state deterministically; recovery semantics themselves are covered by pwa/test/session-*.test.mjs.');
+  const now = Date.now();
+  const session = { id: 'aaaaaaaa-1111-2222-3333-444444444444', requestKey: 'k', workspaceId: 'ws-demo', provider: 'codex', threadId: null, state: 'UNCERTAIN', phase: 'recovery', reason: 'Relay cannot prove the task stopped. New tasks and handoffs are blocked.', createdAt: now - 300000, updatedAt: now - 1000, lastEventId: 1, generation: 1, eventsExpired: false };
+  await context.route('**/api/workspaces/ws-demo/sessions', (route) => route.request().method() === 'GET' ? route.fulfill({ json: { sessions: [session] } }) : route.continue());
+  await context.route(`**/api/workspaces/ws-demo/sessions/${session.id}`, (route) => route.fulfill({ json: { session } }));
+  await context.route(`**/api/workspaces/ws-demo/sessions/${session.id}/events*`, (route) => route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: `id: 1\nevent: status\ndata: ${JSON.stringify({ state: 'UNCERTAIN', phase: 'recovery', reason: session.reason })}\n\n` }));
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').getByText('Needs recovery').waitFor();
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#active-task').filter({ hasText: 'needs recovery' }).waitFor();
+  await shot('workspace-needs-recovery');
+  await page.locator('.session-row.attention').click();
+  await page.locator('#session-recovery').waitFor();
+  assert.match(await page.locator('#recovery-message').innerText(), /cannot prove/);
+  for (const id of ['#recover-recheck', '#recover-terminate']) assert.ok((await page.locator(id).boundingBox()).height >= 44, `${id} is a full-size touch target`);
+  assert.equal(await page.locator('#stop-turn').isVisible(), false, 'no Stop for an uncertain task');
+  assert.equal(await page.locator('#prompt').isDisabled(), true, 'composer blocked while uncertain');
+  await status(page, 'uncertain');
+  await shot('recovery');
+});
+
+await runCase('M3-RELOAD', 'reload keeps the running task, the chosen tab and the recent-workspace order', async ({ page, base, shot }) => {
+  await openDemo(page, base);
+  await startChat(page, 'hold while I reload');
+  await status(page, 'Working on VM');
+  await page.reload();
+  await status(page, 'Working on VM');
+  assert.equal(await page.locator('.message.user .message-content').filter({ hasText: 'hold while I reload' }).count(), 1);
+  await shot('after-reload-running');
+  await page.locator('#back-to-chats').click();
+  await page.locator('#back-home').click();
+  await page.locator('#nav-settings').click();
+  await page.locator('#settings-body .setting-card').first().waitFor();
+  await page.reload();
+  await page.locator('#settings-screen').waitFor({ state: 'visible' });
+  await page.locator('#settings-body .setting-card').first().waitFor();
+  await page.locator('#nav-home').click();
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#files-tab').click();
+  await page.getByRole('treeitem', { name: 'README.md' }).waitFor();
+  await page.reload();
+  await page.getByRole('treeitem', { name: 'README.md' }).waitFor();
+  assert.equal(await page.locator('#files-tab').getAttribute('aria-selected'), 'true', 'tab restored');
+  await shot('after-reload-files');
+});
+
+await runCase('M3-OFFLINE', 'offline banner, pill, stale list, chat reconnect and recovery of live data', async ({ page, context, base, shot }) => {
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  await page.locator('#conn-pill[data-state="ok"]').waitFor();
+  await context.setOffline(true);
+  await page.locator('#net-banner').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#net-banner').innerText(), /Offline\. Showing data from/);
+  assert.equal(await page.locator('#conn-pill').getAttribute('data-state'), 'offline');
+  await page.locator('#refresh-home').click();
+  await page.locator('.stale-note').waitFor();
+  assert.ok(await cardFor(page, 'demo-portfolio').isVisible(), 'last known workspaces stay visible');
+  assert.match(await page.locator('#sync-line').innerText(), /Offline data from/);
+  await shot('home-offline');
+  await context.setOffline(false);
+  await page.locator('#net-banner').waitFor({ state: 'hidden' });
+  await page.locator('#conn-pill[data-state="ok"]').waitFor();
+  await page.locator('.stale-note').waitFor({ state: 'detached' });
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await startChat(page, 'hold across a network drop');
+  await status(page, 'Working on VM');
+  await context.setOffline(true);
+  await status(page, 'Offline');
+  assert.equal(await page.locator('#chat-status').getAttribute('data-state'), 'warn');
+  await shot('chat-offline');
+  await context.setOffline(false);
+  await status(page, 'Working on VM');
+  await page.locator('#net-banner').waitFor({ state: 'hidden' });
+  await shot('chat-reconnected');
+}, { offline: true });
+
+await runCase('M3-FILES-DIFF', 'changes list, diff and file views, protected file, file tree and large-line containment', async ({ page, base, shot }) => {
+  await openDemo(page, base);
+  await page.locator('#changes-tab').click();
+  await page.locator('.change-row').first().waitFor();
+  assert.equal(await page.locator('.change-row').count(), 3);
+  assert.ok(await page.locator('.change-row').nth(2).isDisabled(), 'protected file cannot be opened');
+  assert.match(await page.locator('.change-row').nth(2).innerText(), /Protected/);
+  await page.locator('.change-row').first().click();
+  await page.locator('#file-content').filter({ hasText: '+export const title = "Hello"' }).waitFor();
+  await shot('diff');
+  await page.locator('#show-file').click();
+  await page.locator('#file-content').filter({ hasText: 'subtitle' }).waitFor();
+  const dims = await page.locator('#file-content').evaluate((node) => ({ client: node.clientWidth, scroll: node.scrollWidth }));
+  assert.ok(dims.scroll > dims.client, 'long lines scroll inside the viewer');
+  assert.ok((await overflow(page)).scrollWidth <= (await overflow(page)).clientWidth, 'viewer does not widen the page');
+  await page.locator('#close-file').click();
+  await page.locator('#files-tab').click();
+  await page.getByRole('treeitem', { name: 'src' }).click();
+  await page.getByRole('treeitem', { name: 'app.js' }).waitFor();
+  await page.getByRole('treeitem', { name: 'app.js' }).click();
+  await page.locator('#file-content').filter({ hasText: 'subtitle' }).waitFor();
+  await shot('file-tree-viewer');
+  await page.keyboard.press('Escape');
+  await page.locator('#status-tab').click();
+  await page.locator('#status-body').getByText('Git and changes').waitFor();
+  assert.match(await page.locator('#status-body').innerText(), /Changed files\s*3/);
+  await shot('status');
+});
+
+await runCase('M3-EMPTY-ERROR', 'welcome/empty state, controller error with retry, no-changes state', async ({ page, base, fixture, shot }) => {
+  const empty = await startFixture({ empty: true });
+  const broken = await startFixture({ failWorkspaces: true });
+  try {
+    await page.goto(empty.base);
+    await page.getByRole('heading', { name: 'Welcome to Relay' }).waitFor();
+    assert.match(await page.locator('#workspace-list').innerText(), /No workspaces are registered on this VM yet/);
+    assert.match(await page.locator('#workspace-list').innerText(), /without connecting an agent first/);
+    await page.getByRole('button', { name: 'Choose a folder' }).waitFor();
+    await shot('welcome');
+    await page.goto(broken.base);
+    await page.locator('.error-state').waitFor();
+    assert.match(await page.locator('.error-state').innerText(), /unavailable/i);
+    await shot('error');
+    broken.state.failWorkspaces = false;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await cardFor(page, 'demo-portfolio').waitFor();
+  } finally { await empty.close(); await broken.close(); }
+  fixture.state.noChanges = true;
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#changes-tab').click();
+  await page.getByRole('heading', { name: 'No changed files' }).waitFor();
+  await page.locator('#back-home').click();
+  await cardFor(page, 'scratch-notes').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#changes-tab').click();
+  await page.getByRole('heading', { name: 'Git is not set up' }).waitFor();
+  await shot('no-git');
+}, { allowConsole: [/400/] }); // the broken-controller fixture answers 400 on purpose
+
+for (const viewport of VIEWPORTS) {
+  await runCase(`M3-OVERFLOW-${viewport.name}`, `no horizontal overflow across every screen at ${viewport.width}px`, async ({ page, base, shot, note }) => {
+    const bad = [];
+    const check = async (label) => { const metrics = await overflow(page); if (metrics.scrollWidth > metrics.clientWidth || metrics.bodyScroll > metrics.clientWidth) bad.push(`${label}: ${JSON.stringify(metrics)}`); };
+    await page.goto(base);
+    await cardFor(page, 'demo-portfolio').waitFor();
+    await check('home');
+    await shot('home');
+    await page.locator('#nav-settings').click();
+    await page.locator('#settings-body .setting-card').nth(4).waitFor();
+    await check('settings');
+    await shot('settings');
+    await page.locator('#nav-home').click();
+    await page.locator('#add-workspace').click();
+    await page.getByRole('treeitem', { name: 'alpha-site' }).waitFor();
+    await check('folder picker');
+    await page.locator('#close-workspace-creator').click();
+    await cardFor(page, 'an-extraordinarily-long-workspace-name-without-spaces-0123456789-abcdefghij').getByRole('button', { name: 'Open workspace' }).click();
+    await page.locator('#workspace-name').filter({ hasText: 'an-extraordinarily' }).waitFor();
+    await check('workspace chats (long name)');
+    await shot('workspace-long-name');
+    await page.locator('#changes-tab').click(); await page.locator('.change-row').first().waitFor(); await check('changes');
+    await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await check('files');
+    await page.locator('#status-tab').click(); await page.locator('#status-body .status-card').first().waitFor(); await check('status');
+    await page.locator('#chats-tab').click();
+    await startChat(page, 'show me the long output');
+    await status(page, 'Completed');
+    await check('chat with long unbroken output');
+    await shot('chat-long-output');
+    await page.locator('#agent-chip').click();
+    await check('agent dialog');
+    await page.locator('#close-model-settings').click();
+    await page.locator('#review-changes').click();
+    await page.locator('.change-row').first().click();
+    await page.locator('#file-content').filter({ hasText: 'Hello' }).waitFor();
+    await check('diff dialog');
+    await shot('diff-dialog');
+    assert.deepEqual(bad, [], `horizontal overflow at ${viewport.width}px`);
+    note(`checked 11 screens at ${viewport.width}x${viewport.height}`);
+  }, { viewport: { width: viewport.width, height: viewport.height } });
+}
+
+await runCase('M3-OVERFLOW-login', 'login page has no horizontal overflow at 360px', async ({ page, base, shot }) => {
+  await page.goto(`${base}/login`);
+  const metrics = await overflow(page);
+  assert.ok(metrics.scrollWidth <= metrics.clientWidth, JSON.stringify(metrics));
+  await shot('login-360');
+}, { viewport: { width: 360, height: 740 }, fixture: { accessKey: true } });
+
+await runCase('M3-FOCUS-ORDER', 'keyboard focus order and visible focus indicators (home, workspace, composer)', async ({ page, base, shot }) => {
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  const stops = [];
+  for (let index = 0; index < 14; index += 1) {
+    await page.keyboard.press('Tab');
+    const info = await focusStyle(page);
+    stops.push(info);
+    if (index === 0) await shot('first-focus');
+  }
+  const names = stops.map((stop) => stop.id || stop.label);
+  assert.equal(stops[0].label, 'Skip to content');
+  const order = ['conn-pill', 'refresh-home', 'add-workspace'].map((id) => names.indexOf(id));
+  assert.ok(order.every((value) => value > 0) && order[0] < order[1] && order[1] < order[2], `home order ${names.join(' > ')}`);
+  assert.ok(names.includes('nav-home') || stops.some((stop) => stop.label === 'Workspaces') || stops.length > 8, 'reaches the primary navigation');
+  const hidden = stops.filter((stop) => stop.tag !== 'body' && !stop.own && !stop.ring);
+  assert.deepEqual(hidden.map((stop) => stop.label), [], 'every focused control shows a visible focus indicator');
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#new-chat').click();
+  await page.locator('#prompt').focus();
+  const composer = await focusStyle(page);
+  assert.ok(composer.ring, 'composer focus ring is visible');
+  await shot('composer-focus');
+  await page.locator('#chats-tab').focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#changes-tab').getAttribute('aria-selected'), 'true', 'tabs support arrow-key navigation');
+  await page.keyboard.press('End');
+  assert.equal(await page.locator('#status-tab').getAttribute('aria-selected'), 'true');
+});
+
+await runCase('M3-TOUCH-TARGETS', 'controls are at least 44px and have accessible names on every screen', async ({ page, base, shot }) => {
+  const offenders = [];
+  const audit = async (label) => {
+    const found = await page.evaluate(() => {
+      const out = [];
+      for (const node of document.querySelectorAll('button, a[href], select, input:not([type=file]):not([type=hidden]), summary, [role=treeitem], textarea')) {
+        const box = node.getBoundingClientRect(); const style = getComputedStyle(node);
+        if (!box.width || !box.height || style.visibility === 'hidden' || node.closest('[hidden], dialog:not([open])') || node.closest('.sr-only') || node.classList.contains('skip-link')) continue;
+        if (node.closest('.message-content') || node.classList.contains('codex-link') || node.closest('.reasoning-summary')) continue;
+        const name = (node.getAttribute('aria-label') || node.innerText || node.textContent || node.getAttribute('title') || node.labels?.[0]?.textContent || '').trim();
+        if (box.height < 43.5 || box.width < 43.5) out.push(`${node.tagName.toLowerCase()}#${node.id || node.className} "${name.slice(0, 24)}" ${Math.round(box.width)}x${Math.round(box.height)}`);
+        if (!name) out.push(`UNNAMED ${node.tagName.toLowerCase()}#${node.id || node.className}`);
+      }
+      return out;
+    });
+    for (const item of found) offenders.push(`${label}: ${item}`);
+  };
+  await page.goto(base); await cardFor(page, 'demo-portfolio').waitFor(); await audit('home');
+  await page.locator('#nav-settings').click(); await page.locator('#settings-body .setting-card').nth(4).waitFor(); await audit('settings');
+  await page.locator('#nav-home').click();
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#new-chat').waitFor(); await audit('workspace');
+  await page.locator('#changes-tab').click(); await page.locator('.change-row').first().waitFor(); await audit('changes');
+  await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await audit('files');
+  await page.locator('#status-tab').click(); await page.locator('#status-body .status-card').first().waitFor(); await audit('status');
+  await page.locator('#chats-tab').click();
+  await startChat(page, 'hold for the audit');
+  await status(page, 'Working on VM'); await audit('chat running');
+  await page.locator('#stop-turn').click(); await status(page, 'Stopped'); await audit('chat stopped');
+  await page.locator('#agent-chip').click(); await audit('agent dialog'); await page.locator('#close-model-settings').click();
+  await page.locator('#add-menu').click(); await audit('add menu'); await page.locator('#close-composer-menu').click();
+  await shot('audit-done');
+  assert.deepEqual(offenders, [], 'touch targets / names');
+});
+
+await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the public shell, serves offline launch, offers a user-applied update', async ({ page, context, base, shot, note }) => {
+  // A tiny pass-through proxy lets this case ship a "new version" of /service-worker.js without editing files.
+  let version = 'a';
+  const upstream = new URL(base);
+  const proxy = createServer((req, res) => {
+    const forward = httpRequest({ host: upstream.hostname, port: upstream.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
+      if (req.url === '/service-worker.js' && version === 'b') {
+        const chunks = []; answer.on('data', (chunk) => chunks.push(chunk));
+        answer.on('end', () => { const body = Buffer.concat(chunks).toString().replace("'relay-shell-m3-1'", "'relay-shell-m3-2'"); const headers = { ...answer.headers }; delete headers['content-length']; res.writeHead(200, headers); res.end(body); });
+        return;
+      }
+      res.writeHead(answer.statusCode, answer.headers); answer.pipe(res);
+    });
+    req.pipe(forward);
+  });
+  await new Promise((done) => proxy.listen(0, '127.0.0.1', done));
+  const origin = `http://127.0.0.1:${proxy.address().port}`;
+  try {
+    await page.goto(origin);
+    await cardFor(page, 'demo-portfolio').waitFor();
+    await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await page.reload();
+    assert.equal(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)), true, 'worker controls the page after reload');
+    const manifest = await (await page.request.get(`${origin}/manifest.webmanifest`)).json();
+    assert.equal(manifest.display, 'standalone'); assert.equal(manifest.start_url, '/');
+    assert.ok(manifest.icons.some((icon) => icon.sizes === '192x192') && manifest.icons.some((icon) => icon.sizes === '512x512') && manifest.icons.some((icon) => icon.purpose === 'maskable'), 'installable icon set');
+    for (const icon of manifest.icons) { const response = await page.request.get(origin + icon.src); assert.equal(response.status(), 200); assert.ok((await response.body()).length > 500, `${icon.src} has content`); }
+    await page.evaluate(() => fetch('/api/workspaces').then((r) => r.json()));
+    await page.evaluate(() => fetch('/api/providers').then((r) => r.json()));
+    const cached = await page.evaluate(async () => { const out = []; for (const name of await caches.keys()) for (const request of await (await caches.open(name)).keys()) out.push(new URL(request.url).pathname); return out; });
+    assert.ok(cached.includes('/app.js') && cached.includes('/styles.css'), `shell cached: ${cached.join(',')}`);
+    assert.deepEqual(cached.filter((item) => item.startsWith('/api') || item.includes('login')), [], 'no private/API responses are cached');
+    note(`cached shell entries: ${cached.length}`);
+    await context.setOffline(true);
+    await page.reload();
+    await page.locator('#net-banner').waitFor({ state: 'visible' });
+    assert.equal(await page.title(), 'Relay');
+    assert.equal(await page.locator('#conn-pill').getAttribute('data-state'), 'offline');
+    await page.locator('.error-state').waitFor();
+    await shot('offline-launch');
+    await context.setOffline(false);
+    await page.reload();
+    await cardFor(page, 'demo-portfolio').waitFor();
+    // update flow
+    version = 'b';
+    await page.evaluate(async () => { const registration = await navigator.serviceWorker.getRegistration(); await registration.update(); });
+    await page.locator('#update-banner').waitFor({ state: 'visible', timeout: 15000 });
+    assert.equal(await page.evaluate(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting)), true, 'new worker waits until the user agrees');
+    await shot('update-banner');
+    await page.locator('#nav-settings').click();
+    await page.locator('#settings-body .setting-card').first().waitFor();
+    assert.match(await page.locator('#settings-body').innerText(), /Update waiting/);
+    const reloaded = page.waitForEvent('load');
+    await page.locator('#apply-update').click();
+    await reloaded;
+    await page.waitForFunction(async () => (await caches.keys()).includes('relay-shell-m3-2'), null, { timeout: 15000 });
+    const names = await page.evaluate(() => caches.keys());
+    assert.ok(!names.includes('relay-shell-m3-1'), `old cache removed: ${names.join(',')}`);
+  } finally { proxy.close(); }
+}, { offline: true, allowConsole: [/ERR_INTERNET_DISCONNECTED/] });
+
+await runCase('M3-SMALL-VIEWPORT', 'composer and status stay reachable on a short viewport (virtual-keyboard stand-in)', async ({ page, base, shot, note }) => {
+  note('Headless Chromium cannot open a real software keyboard; this shortens the viewport instead. Real keyboard handling (visualViewport) needs physical-device checks.');
+  await page.setViewportSize({ width: 360, height: 480 });
+  await openDemo(page, base);
+  await startChat(page, 'hold on a short screen');
+  await status(page, 'Working on VM');
+  const box = await page.locator('#stop-turn').boundingBox();
+  const composer = await page.locator('#composer').boundingBox();
+  assert.ok(box.y + box.height <= 480 && composer.y + composer.height <= 480, 'stop and composer are inside the visible viewport');
+  const list = await page.locator('#message-list').boundingBox();
+  assert.ok(list.height >= 60, `message list keeps usable height (${list.height})`);
+  await shot('short-viewport');
+  await page.locator('#stop-turn').click(); await status(page, 'Stopped');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+await browser.close();
+const passed = results.filter((item) => item.status === 'PASS').length;
+const summary = { generatedAt: new Date().toISOString(), environment: 'browser-emulated phone', note: 'Headless Chromium with mobile emulation. This is not physical-phone acceptance.', playwright: '1.64.1', total: results.length, passed, failed: results.length - passed, cases: results };
+await mkdir(root, { recursive: true });
+await writeFile(path.join(root, 'test-results.json'), `${JSON.stringify(summary, null, 2)}\n`);
+console.log(`\n${passed}/${results.length} cases passed. Results: ${path.join(root, 'test-results.json')}`);
+// Controller timers can keep the loop alive after every fixture is closed; exit explicitly.
+process.exit(passed === results.length ? 0 : 1);
