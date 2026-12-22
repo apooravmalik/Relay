@@ -35,7 +35,7 @@ class ImportPreviewTests(unittest.TestCase):
         rsync.chmod(0o755)
         registry = self.base / 'registry.json'
         registry.write_text(json.dumps({'roots': [str(self.source)]}))
-        self.env = {**os.environ, 'HOME': str(self.base), 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'], 'RELAY_WORKSPACE_REGISTRY_FILE': str(registry)}
+        self.env = {**os.environ, 'RELAY_VM': 'relay-v0', 'HOME': str(self.base), 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'], 'RELAY_WORKSPACE_REGISTRY_FILE': str(registry)}
         self.workspace_id = hashlib.sha256(os.fsencode(str(self.source))).hexdigest()[:16]
 
     @contextlib.contextmanager
@@ -340,7 +340,7 @@ class ImportPreviewTests(unittest.TestCase):
                 parent = Path(temp); source = parent / 'source'; dest = parent / 'dest'; source.mkdir(); dest.mkdir()
                 (source / 'existing').write_text('old')
                 registry = parent / 'registry.json'; registry.write_text(json.dumps({'roots':[str(source)]}))
-                env = {**self.env, 'HOME':str(parent), 'RELAY_WORKSPACE_REGISTRY_FILE':str(registry)}
+                env = {**self.env, 'RELAY_VM':'relay-v0', 'HOME':str(parent), 'RELAY_WORKSPACE_REGISTRY_FILE':str(registry)}
                 workspace = hashlib.sha256(os.fsencode(str(source))).hexdigest()[:16]
                 initial = subprocess.run([str(RELAY), 'pull', '--workspace', workspace, '--into', str(dest), '--json'], env=env, capture_output=True, text=True)
                 self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
@@ -840,6 +840,13 @@ class ImportPreviewTests(unittest.TestCase):
         selected = git(project, 'rev-parse', 'HEAD').decode()
         refused = subprocess.run(push, env=self.env, capture_output=True, text=True)
         self.assertIn('COMMIT_APPROVAL_REQUIRED', refused.stdout)
+        dry = json.loads(subprocess.run([*push, '--dry-run'], env=self.env, capture_output=True, text=True).stdout)
+        self.assertEqual(dry['approval']['commit'], selected)
+        self.assertIn('--commit ' + selected, dry['next_command']); self.assertIn('--expect ' + dry['plan_id'], dry['next_command'])
+        (project / 'stale-probe.txt').write_text('after the dry run')
+        stale = subprocess.run([*push, '--commit', selected, '--expect', dry['plan_id']], env=self.env, capture_output=True, text=True)
+        self.assertIn('STALE_PREVIEW', stale.stdout); self.assertIn('file set on this computer', stale.stdout)
+        (project / 'stale-probe.txt').unlink()
         check(subprocess.run([*push, '--commit', selected], env=self.env, capture_output=True, text=True))
         self.assertEqual(git(self.source, 'rev-parse', 'HEAD').decode(), selected)
         assert_equal_state()

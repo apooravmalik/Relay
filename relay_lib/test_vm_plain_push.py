@@ -34,7 +34,7 @@ class RealSshPlainPushTest(unittest.TestCase):
                     "remote='env HOME='+shlex.quote(" + repr(root + '/home') + ")+ ' RELAY_WORKSPACE_ROOTS='+shlex.quote(" + repr(source) + ")+ ' '+ (args[0] if len(args)==1 else ' '.join(shlex.quote(x) for x in args))\n" +
                     "os.execv('/usr/bin/ssh',['ssh','-F'," + repr(ssh_config) + ",' -o'.strip(),'BatchMode=yes','-o','ConnectTimeout=8',host,remote])\n")
                 wrapper.chmod(0o700)
-                env = {**os.environ, 'HOME':str(local / 'home'), 'PATH':str(local / 'bin') + os.pathsep + os.environ['PATH']}
+                env = {**os.environ, 'RELAY_VM':'relay-v0', 'HOME':str(local / 'home'), 'PATH':str(local / 'bin') + os.pathsep + os.environ['PATH']}
                 def relay(*args, expected_exit=0):
                     r = subprocess.run([str(RELAY), *args], env=env, capture_output=True, text=True, timeout=120)
                     self.assertEqual(r.returncode, expected_exit, r.stdout + r.stderr)

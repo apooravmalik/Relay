@@ -11,7 +11,7 @@ import tempfile
 import sys
 import uuid
 
-from relay_lib import export_workspace as engine, update_workspace as upd
+from relay_lib import export_workspace as engine, guidance, update_workspace as upd
 from relay_lib.stream_staging import stage_file
 from relay_lib.transfer_plan import build_plan, git_state_changes
 
@@ -115,10 +115,15 @@ def start(args, importer, dest, pairfile, pair, direction):
         {key: side[key] for key in ('git', 'entries', 'exclusions')} for side in (local, cloud)
     ]
     plan['plan_id'] = hashlib.sha256(json.dumps(input_state, sort_keys=True).encode()).hexdigest()
+    components = guidance.plan_components(direction, pair, local, cloud, plan['policy'])
     if getattr(args, 'expect', None) and args.expect != plan['plan_id']:
-        raise ValueError('STALE_PREVIEW: endpoint state changed. Review a new dry run.')
+        raise ValueError(guidance.explain_stale(pairfile, args.expect, components))
+    plan['approval'] = guidance.approval_summary(direction, pair, source['git']['head'], head_changed, selected, plan['policy'], dest, args.vm)
+    plan['next_command'] = guidance.next_command(direction, args, dest, plan['plan_id'], source['git']['head'], head_changed)
     plan['estimated_bytes_scope'] = 'working files; staged blobs and an optional history bundle are separate'
     if getattr(args, 'dry_run', False):
+        guidance.store_plan(pairfile, plan['plan_id'], components)
+        if not args.json: print(guidance.human_summary(plan, plan['next_command']), file=sys.stderr)
         return print_result(plan, args.json)
     if blockers:
         raise ValueError(' '.join(blockers))

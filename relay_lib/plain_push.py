@@ -10,7 +10,7 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import import_workspace as imp, update_workspace as upd
+from relay_lib import import_workspace as imp, update_workspace as upd, vm_profile, guidance
 from relay_lib.transfer_plan import build_plan
 
 
@@ -23,13 +23,15 @@ def main(argv=None):
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--project', required=True)
     parser.add_argument('--file', help='one existing relative file path (required for execution)')
-    parser.add_argument('--vm', default='relay-v0')
+    parser.add_argument('--vm')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--commit')
     parser.add_argument('--expect', metavar='PLAN_ID', help='reject changes since a Git dry run')
     args = parser.parse_args(argv)
+    failed = vm_profile.resolve_args(args)
+    if failed: return failed
     try:
         dest = Path(args.project).expanduser().absolute()
         if dest.is_symlink() or not dest.is_dir() or dest.resolve() != dest: raise ValueError('Project must be an existing canonical directory.')
@@ -106,6 +108,7 @@ def main(argv=None):
             imp.write_json_atomic(pending, op)
             return finish(op, pending, pairfile, args.json)
     except (OSError, ValueError, KeyError, TypeError) as exc:
+        if str(exc).startswith('UNPAIRED'): return guidance.fail_unpaired(args, str(exc), imp)
         return imp.fail(args, 'push_failed', str(exc))
 
 

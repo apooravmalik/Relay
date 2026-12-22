@@ -99,6 +99,54 @@ class ConsentTests(unittest.TestCase):
         code, shown = self.run_gate('no\n', files=[('keys/k%d.pem' % i, 1500) for i in range(25)])
         self.assertIn('and 5 more', shown); self.assertNotIn(SECRET, shown)
 
+    def test_listing_shows_types_sizes_direction_never_values(self):
+        files = (('.env', 18), ('.env.example', 40), ('certs/site.pem', 2048), ('secrets/token.txt', 5))
+        out = io.StringIO()
+        with mock.patch.object(consent, 'pull_files', return_value=list(files)):
+            consent.main(['pull', '--workspace', self.workspace_id, '--into', str(self.dest)], stdin=Tty('no\n'), stderr=out)
+        shown = out.getvalue()
+        for text in ('env file', 'env template', 'key/certificate', 'marked protect', '2.0 KiB', 'VM -> this computer'):
+            self.assertIn(text, shown)
+        out = io.StringIO()
+        with mock.patch.object(consent, 'push_files', return_value=list(files)):
+            consent.main(['push', '--workspace', self.workspace_id, '--project', str(self.dest)], stdin=Tty('no\n'), stderr=out)
+        self.assertIn('this computer -> VM', out.getvalue()); self.assertIn('to the VM', out.getvalue())
+        self.assertNotIn(SECRET, shown + out.getvalue())
+
+    def test_non_interactive_error_is_typed_and_names_the_rerun_command(self):
+        done = self.pull()
+        data = json.loads(done.stdout)
+        self.assertEqual(data['direction'], 'pull')
+        self.assertEqual(data['file_details'], [{'path': '.env', 'size': len('TOKEN=' + SECRET + '\n'), 'type': 'env file'}])
+        self.assertTrue(data['rerun_command'].startswith('relay pull --workspace ' + self.workspace_id))
+        self.assertTrue(data['rerun_command'].endswith('--include-secrets'))
+        self.assertIn('--include-secrets', data['options'])
+        self.assertNotIn(SECRET, done.stdout + done.stderr)
+
+    def test_non_interactive_text_error_names_the_rerun_command(self):
+        done = subprocess.run([str(RELAY), 'pull', '--workspace', self.workspace_id, '--into', str(self.dest)], env=self.env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('Rerun with --include-secrets', done.stderr)
+        self.assertIn('relay pull --workspace', done.stderr)
+
+    def test_env_example_and_synthetic_markers_follow_policy(self):
+        (self.source / '.env.example').write_text('TOKEN=changeme\n')
+        (self.source / '.env.local').write_text('TOKEN=' + SECRET + '\n')
+        (self.source / 'id_rsa').write_text('-----BEGIN FAKE KEY-----\n')
+        (self.source / 'plain.txt').write_text('not secret\n')
+        done = self.pull()
+        data = json.loads(done.stdout)
+        kinds = {d['path']: d['type'] for d in data['file_details']}
+        self.assertEqual(kinds, {'.env': 'env file', '.env.example': 'env template', '.env.local': 'env file', 'id_rsa': 'key/certificate'})
+        self.assertNotIn('plain.txt', kinds)
+        self.assertNotIn(SECRET, done.stdout)
+
+    def test_unresolvable_vm_defers_to_the_transfer_error(self):
+        from relay_lib import vm_profile
+        with mock.patch.object(vm_profile, 'resolve_vm', side_effect=vm_profile.VmProfileError('vm_ambiguous', 'x')):
+            self.assertEqual(consent.main(['pull', '--workspace', self.workspace_id, '--into', str(self.dest)], stdin=Tty('')), 0)
+
     def test_recovery_and_inspection_options_skip_the_gate(self):
         for option in (['--resume', 'abc'], ['--inspect'], ['--rollback'], ['--abort-import', 'abc'], ['--dry-run']):
             with self.subTest(option=option), mock.patch.object(consent, 'pull_files', side_effect=AssertionError('must not scan')):
