@@ -20,7 +20,12 @@ relay-admin upgrade     --name NAME --release DIR --sha LABEL [--tree-sha256 H |
                         [--yes] [--start] [--no-backup] [--drained] [--health-timeout S] [--json]
 relay-admin rollback    --name NAME [--to LABEL] [--yes] [--start] [--drained] [--json]
 relay-admin release-digest --release DIR [--sha LABEL]                                    # read-only
+relay-admin stage-release  --checkout DIR --sha SHA [--out DIR] [--json]                  # new dir only
+relay-admin egress-up      (--config FILE | --allowlist-sha256 H) [--core-sha256 H] [--restart] [--yes] [--json]
+relay-admin egress-status  [--config FILE | --allowlist-sha256 H] [--probe] [--recent N] [--json]   # read-only
 ~~~
+
+The exact live sequence is in [OPERATOR_RUNBOOK](../../sprint/OPERATOR_RUNBOOK.md).
 
 Exit codes: 0 means ok, 1 means a stage failed (it can be resumed), 2 means the run was
 refused (invalid config, failed validation or a config mismatch, and nothing changed),
@@ -52,7 +57,7 @@ config's directory.
 | `release.tree_sha256` | Required when the release has no manifest (see below). |
 | `limits` | `vcpu`, `guest_mem_mib`, `unit_mem_max_mib` (cgroup MemoryMax, at least the guest memory plus 256), `cpu_quota_pct`, `tasks_max` (PIDs), `disk_mib` (must be at least the base image size, which is the disk bound because there is no resize), `runtime_sec` (0 means unlimited). They are recorded in `spec.json`, so later `start` runs reuse them. |
 | `reserve` | `host_mem_mib`, `host_disk_mib`, `max_guests`, `max_load1`: host headroom that must remain after this guest. |
-| `egress` | `allowlist` and its pinned `allowlist_sha256`, plus `core_socket`. |
+| `egress` | `allowlist` and its pinned `allowlist_sha256`, `core_socket` (must be `/run/relay-egress/core.sock`), and an optional `core_proxy_sha256` pin of the installed `core-proxy.mjs`. |
 | `host` | Pinned `firecracker_sha256`, `jailer_sha256` and `kernel_sha256`, plus the accepted `os` list and the minimum kernel, Node and Python versions. |
 | `tailscale.min_version` | Minimum Tailscale version in the guest base image. |
 | `secrets` | **File paths only**: `key_record`, `ssh_pubkey`, `authkey`. |
@@ -91,6 +96,10 @@ redactor as defence in depth.
 - Egress: the allowlist matches its pin and passes the `core-proxy.mjs` rules plus breadth
   limits (no alternation, `.*`, `.+` or inline flags; a literal domain suffix; at most 64
   entries). The core socket must be present and the front code installed.
+  `egress.unit` fails when the core that `egress-up` started loaded a different allowlist than
+  the pin. It warns when the running core was started some other way, because its sandbox and
+  loaded allowlist are then unknown. With `core_proxy_sha256` set, `egress.core_code` checks the
+  installed proxy code.
 
 **Admission control** refuses the run, which puts the tester on the waitlist, instead of
 overcommitting the host:
@@ -162,7 +171,22 @@ After hand-over, the explicit `stop`, `backup` and `destroy` path is the only on
   file the manifest does not cover is therefore accepted only when a `release.tree_sha256`
   pin over the whole tree also matches (integrity `manifest+tree-pin`). Otherwise
   validation fails and prints the digest to verify. Covering the PWA in the pack-time
-  manifest would remove the need for the tree pin.
+  manifest would remove the need for the tree pin. relay-admin does not edit `relay_lib`,
+  so the tree pin stays.
+- **`stage-release`** builds a release dir from exactly one commit and writes its pack-time
+  manifest with that tool:
+  `python3 relay_lib/helper_release.py manifest --root RELEASE --source CHECKOUT --out RELEASE/release-manifest.json`.
+  - It runs `git archive` of `relay`, `package.json`, `deploy/relay-handoff`, `pwa/` and
+    `relay_lib/`, with `add_tree`'s skip rules: no `test*` dirs, no symlinks, and no absolute or
+    `..` paths.
+  - It refuses when the checkout HEAD is not the commit, because the tool records HEAD.
+  - It refuses when those paths have uncommitted changes, and when the output dir already exists.
+  - It stages under a temporary name, verifies the result with both pins, and renames it into place.
+  - It prints `manifest_sha256` and `tree_sha256` as a ready `release` config block. The tree digest
+    comes from the commit's git objects, which is the out-of-band verification.
+
+  At `755add6` the manifest covers 21 files and the tree pin covers the other 60. `release-digest`
+  reports `manifest_covers` and `uncovered`.
 - Without a manifest, a `release.tree_sha256` pin is required:
   `sha256("<sha256>  <relpath>\n"...)` over the installable files, sorted. It is the same
   skip rules as `add_tree`. `relay-admin release-digest` prints it. Pin it only after
@@ -221,11 +245,62 @@ The output covers what the owner sends the tester through a trusted channel:
 
 Tailnet IPs are not printed.
 
+## Egress core proxy (`egress-up`, `egress-status`)
+
+**The earlier launch** was recovered from the host's sudo journal. It ran
+`sudo systemd-run --unit=relay-egress-core -p User=relay -p Group=relay -p MemoryMax=256M -p TasksMax=64 -p RuntimeMaxSec=86400 -p KillMode=control-group`
+with `PROXY_SOCKET=/run/relay-egress/core.sock`, `PROXY_LOG=/home/relay/relay-egress/log/proxy.jsonl`
+and `PROXY_ALLOWLIST=/usr/local/lib/relay-egress/allowlist.txt`. That launch had three problems:
+- It ran as the operator, who has passwordless sudo.
+- It had no sandbox.
+- It ended itself after a day.
+
+The fronts reached its `relay:relay` socket only because `relaylab` is a member of group `relay`.
+
+**`egress-up`** starts the transient unit `relay-egress-core` as follows:
+- `DynamicUser=yes` with `User=relay-egress` and `Group=relaylab`.
+- Socket `/run/relay-egress/core.sock`, mode 0660 in a 0750 `RuntimeDirectory`, so only the
+  `relaylab` front units can connect.
+- Log `/var/log/relay-egress/proxy.jsonl` (`LogsDirectory`, root-readable).
+- The pinned allowlist, with its sha256 recorded in the unit environment.
+- A systemd sandbox: no capabilities, `ProtectSystem=strict`, `ProtectHome`, a syscall filter
+  and restricted address families.
+- `IPAddressDeny` for loopback, private, CGNAT/tailnet and link-local ranges. Only the
+  resolv.conf nameservers inside those ranges are allowed.
+- `Restart=on-failure` and no runtime limit.
+
+Before starting, it checks:
+- the allowlist against its pin and the breadth rules;
+- that the code and the allowlist are root-owned and not group/world-writable;
+- Node, systemd 247 or later, the socket group, the socket path and `sudo -n`.
+
+After starting, it connects as `relaylab` and expects `403` for `CONNECT relay-selftest.invalid:443`.
+On failure it stops only the unit it started.
+
+A running core that egress-up started with the pinned allowlist is left unchanged. A core started
+any other way, or with another allowlist, needs `--restart`. `egress-status` reports:
+- the unit, whether egress-up manages it, and the socket;
+- the loaded allowlist against the file on disk and the pin;
+- optionally a live probe and a summary of recent decisions (`--recent N`).
+
+**Why a separate prerequisite and not a provision stage.** One core serves every guest.
+- The per-guest ledger and `abandon` must never stop or restart egress that other guests use.
+- `validate` must stay read-only, so that `plan` and `provision` check the same things.
+- The core must come back after every host reboot, whether or not anyone provisions.
+
+`provision` refuses until the core is up and enforcing the pinned allowlist.
+
+Unit-tested only: `deploy/relay-admin/tests/test_egress.py`. The generated unit passes
+`systemd-analyze verify`. **No live run yet.** Steps and fallbacks are in
+[OPERATOR_RUNBOOK §C](../../sprint/OPERATOR_RUNBOOK.md#c-egress-core-proxy-unit-not-run-live).
+
 ## Not covered (follow-ups)
 
-- **Egress core proxy launch.** `validate` requires the core socket, but no relay-admin
-  command starts the core proxy, and the original launch parameters (user, log path) are
-  not recorded. Document them or add an `egress-up`.
+- **Shared core concurrency.** The core's limit of 32 connections is shared by all guests. The
+  Dec proxy log has 527 `CONCURRENCY_LIMIT` denials during DERP connection bursts. Add per-front
+  fairness, or a higher limit after capacity testing, before a second guest.
+- **Persistent core unit.** The transient core does not survive a reboot. A unit file under `/etc`
+  is an admin change.
 - **Revoke before destroy.** Tailnet node deletion and share revocation are manual (no API
   token).
 - **Scheduled backups and uninstall** of the host prerequisites.

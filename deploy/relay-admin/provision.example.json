@@ -11,7 +11,8 @@
   "egress": {
     "allowlist": "/usr/local/lib/relay-egress/allowlist.txt",
     "allowlist_sha256": "REPLACE-with-sha256-of-the-reviewed-allowlist",
-    "core_socket": "/run/relay-egress/core.sock"
+    "core_socket": "/run/relay-egress/core.sock",
+    "core_proxy_sha256": "REPLACE-with-sha256-of-the-installed-core-proxy.mjs-or-remove"
   },
   "host": {
     "firecracker_sha256": "REPLACE-with-the-upstream-published-sha256",

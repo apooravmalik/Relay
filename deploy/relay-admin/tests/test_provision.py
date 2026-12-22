@@ -49,6 +49,13 @@ class FakeHost:
         self.taps, self.nft_taps = set(), set()
         self.sudo_ok = True
         self.dpkg = 'Package: tailscale\nStatus: install ok installed\nPriority: optional\nVersion: 1.104.6\n\n'
+        self.egress = {}  # `systemctl show relay-egress-core` properties
+
+    def egress_running(self, allowlist, sha, managed=True):
+        self.egress = {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'NRestarts': '0', 'User': 'relay-egress', 'Group': 'relaylab',
+                       'Description': 'relay-egress-core (relay-admin egress-up v1)' if managed else '/usr/local/bin/node /usr/local/lib/relay-egress/core-proxy.mjs',
+                       'DynamicUser': 'yes' if managed else 'no',
+                       'Environment': 'PROXY_SOCKET=/run/relay-egress/core.sock PROXY_ALLOWLIST=%s%s' % (allowlist, ' RELAY_ALLOWLIST_SHA256=' + sha if managed else '')}
 
     def sh(self, *cmd, check=True, sudo=False, capture=True, **kw):
         cmd = list(cmd)
@@ -58,6 +65,7 @@ class FakeHost:
         return subprocess.CompletedProcess(cmd, rc, out, '')
 
     def answer(self, c):
+        if c[:3] == ['systemctl', 'show', 'relay-egress-core']: return ''.join('%s=%s\n' % kv for kv in self.egress.items()), 0
         if c[:2] == ['systemctl', 'is-active']: return ('active\n', 0) if c[2] in self.active_units else ('inactive\n', 3)
         if c[:2] == ['systemctl', 'list-units']: return ''.join('%s.service loaded active running x\n' % u for u in sorted(self.active_units) if u.startswith('rlab-')), 0
         if c[:2] == ['systemctl', 'show']:
@@ -135,6 +143,7 @@ class Harness(unittest.TestCase):
             'health_timeout_sec': 30,
         }
         self.cfg_path = t / 'beta.json'; self.write_config()
+        self.fake.egress_running(str(allow), self.config['egress']['allowlist_sha256'])
         self.healthy = True
         self.install_stage_fakes()
 
@@ -212,7 +221,7 @@ class PlanTests(Harness):
         checks = self.checks(out)
         for cid in ('name.format', 'name.collision', 'slot.collision', 'slot.stale', 'secrets.files', 'release.integrity', 'host.os', 'host.arch', 'host.kernel', 'host.python',
                     'host.node', 'host.tools', 'host.systemd', 'host.cgroup2', 'host.kvm', 'host.firecracker', 'host.jailer', 'host.kernel_image', 'host.base_image',
-                    'tailscale.guest_version', 'egress.allowlist', 'egress.core', 'reserve.memory', 'reserve.disk', 'reserve.cpu'):
+                    'tailscale.guest_version', 'egress.allowlist', 'egress.core', 'egress.unit', 'reserve.memory', 'reserve.disk', 'reserve.cpu'):
             self.assertEqual(checks[cid]['status'], 'pass', (cid, checks[cid]))
         self.assertEqual(checks['host.sudo']['status'], 'deferred')
         self.assertEqual(self.tree(), before, 'plan must not create files (no ledger, no lock, no fleet dir)')
@@ -362,7 +371,29 @@ class ValidationTests(Harness):
         checks = self.checks(out)
         self.assertEqual(code, 2)
         self.assertIn('not running', checks['egress.core']['detail'])
+        self.assertIn('relay-admin egress-up', checks['egress.core']['detail'])
         self.assertIn('pinned egress.allowlist_sha256', checks['egress.allowlist']['detail'])
+
+    def test_running_core_with_another_allowlist_fails(self):
+        self.fake.egress_running('/usr/local/lib/relay-egress/allowlist.txt', 'f' * 64)
+        code, out, _ = self.plan()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.checks(out)['egress.unit']['status'], 'fail'); self.assertIn('--restart', self.checks(out)['egress.unit']['detail'])
+
+    def test_unmanaged_core_is_a_warning(self):
+        self.fake.egress_running('/usr/local/lib/relay-egress/allowlist.txt', None, managed=False)
+        code, out, _ = self.plan()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.checks(out)['egress.unit']['status'], 'warn')
+        self.assertIn('egress.unit', [e for e in self.events(out) if e['event'] == 'plan'][-1]['warnings'])
+
+    def test_core_code_pin(self):
+        (self.mod.EGRESS_LIB / 'core-proxy.mjs').write_text('// core\n')
+        self.config['egress']['core_proxy_sha256'] = hashlib.sha256(b'// core\n').hexdigest(); self.write_config()
+        self.assertEqual(self.checks(self.plan()[1])['egress.core_code']['status'], 'pass')
+        self.config['egress']['core_proxy_sha256'] = '0' * 64; self.write_config()
+        code, out, _ = self.plan()
+        self.assertEqual(code, 2); self.assertEqual(self.checks(out)['egress.core_code']['status'], 'fail')
 
     def test_world_readable_authkey_refused(self):
         os.chmod(self.tmp / '.in', 0o755); os.chmod(self.tmp / '.in' / 'authkey', 0o644)

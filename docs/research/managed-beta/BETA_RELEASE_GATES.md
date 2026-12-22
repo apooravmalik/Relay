@@ -62,7 +62,28 @@ host without sudo, and the host was unchanged: no ledger, no lock file, no units
   14 December, so the netns is gone too), and no Tailscale auth key file is present.
 - **Deferred:** the firecracker, jailer and kernel hashes, which are root-only.
 
+**M4 follow-up (23 Dec): egress, release staging, runbook.**
+- **Unit-tested:** `relay-admin egress-up` and `egress-status`, and `stage-release`. The relay-admin
+  suite is now 91 tests, all passing, and the guest-egress node suite is 19 tests, all passing.
+  - `egress-up` closes the "egress core proxy not running" refusal. It starts the core as a
+    sandboxed DynamicUser unit with the pinned, root-owned allowlist, then probes it as the front
+    user.
+  - `stage-release` writes the pack-time manifest with `relay_lib/helper_release.py` and keeps the
+    tree pin for `pwa/**` and `package.json`, which the manifest does not cover.
+- **Allowlist:** a reviewed `[claude]` group was added: `api.anthropic.com`,
+  `platform.claude.com` and `claude.ai`. It is not live-verified, because Claude Code is not yet in
+  the guest base image.
+- **Live (read-only):**
+  - The earlier core launch parameters were recovered from the host journal.
+  - The proxy log shows no denied Codex host in the 8-11 Dec runs.
+  - The deployed `core-proxy.mjs` and `front-relay.mjs` match the repo. The deployed allowlist does
+    not, and needs a reinstall.
+  - A release staged from a clean clone at `755add6` passed the helper's own upgrade dry run.
+- Operator sequence, tester procedure and the unit-tested versus live status of each step:
+  [OPERATOR_RUNBOOK](../../sprint/OPERATOR_RUNBOOK.md).
+
 **Not yet run:**
+- `egress-up` on the host, and the allowlist reinstall it needs.
 - Live `provision`, plus health and enroll-info on a real guest.
 - Interrupted and second invocations on the host.
 - A live distinct-release upgrade and rollback with the new code.
@@ -71,4 +92,5 @@ host without sudo, and the host was unchanged: no ledger, no lock file, no units
 
 Gate 2 (release integrity) is also only partly met: the base image is not pinned, the
 kernel checksum is a trust-on-first-use pin, and the pack-time release manifest has not
-yet been consumed live.
+yet been consumed live. It covers only the CLI and helper files, so `release.tree_sha256` remains
+required for the PWA.

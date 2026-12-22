@@ -22,14 +22,22 @@ One-command provisioning (see docs/research/managed-beta/PROVISIONER_DESIGN.md):
   relay-admin upgrade    --name NAME --release DIR --sha LABEL [--tree-sha256 H] [--manifest-sha256 H] [--yes] [--start] [--no-backup] [--drained]
   relay-admin rollback   --name NAME [--to LABEL] [--yes] [--start] [--drained]
   relay-admin release-digest --release DIR [--sha LABEL]                               (read-only)
+  relay-admin stage-release --checkout DIR --sha SHA [--out DIR] [--json]   (git archive + pack-time manifest; new dir only)
+
+Egress core proxy (fleet-wide prerequisite, shared by every guest; see PROVISIONER_DESIGN.md):
+
+  relay-admin egress-up     (--config FILE | --allowlist-sha256 H) [--core-sha256 H] [--restart] [--yes] [--json]
+  relay-admin egress-status [--config FILE | --allowlist-sha256 H] [--probe] [--recent N] [--json]   (read-only)
 
 State root: ~/relay-fleet (override RELAY_FLEET). Base images: ~/guest-build (override RELAY_BASE_DIR).
 """
 import argparse
 import contextlib
 import fcntl
+import grp
 import hashlib
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -41,6 +49,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -829,7 +838,7 @@ CONFIG_KEYS = {
     'release': {'dir': str, 'label': str, 'manifest_sha256': str, 'tree_sha256': str},
     'limits': {k: int for k in DEFAULT_LIMITS},
     'reserve': {'host_mem_mib': int, 'host_disk_mib': int, 'max_guests': int, 'max_load1': float},
-    'egress': {'allowlist': str, 'allowlist_sha256': str, 'core_socket': str},
+    'egress': {'allowlist': str, 'allowlist_sha256': str, 'core_socket': str, 'core_proxy_sha256': str},
     'host': {'firecracker_sha256': str, 'jailer_sha256': str, 'kernel_sha256': str, 'os': list, 'min_kernel': str, 'min_node': int, 'min_python': str},
     'tailscale': {'min_version': str},
     'secrets': {'key_record': str, 'ssh_pubkey': str, 'authkey': str},
@@ -884,7 +893,7 @@ def load_config(path):
         if not low <= cfg['limits'][key] <= high: errors.append('limits.%s must be between %d and %d' % (key, low, high))
     if cfg['limits']['unit_mem_max_mib'] < cfg['limits']['guest_mem_mib'] + 256: errors.append('limits.unit_mem_max_mib must exceed guest_mem_mib by at least 256 (VMM overhead)')
     if not 30 <= cfg['health_timeout_sec'] <= 1800: errors.append('health_timeout_sec must be between 30 and 1800')
-    for dotted in ('release.manifest_sha256', 'release.tree_sha256', 'egress.allowlist_sha256', 'host.firecracker_sha256', 'host.jailer_sha256', 'host.kernel_sha256'):
+    for dotted in ('release.manifest_sha256', 'release.tree_sha256', 'egress.allowlist_sha256', 'egress.core_proxy_sha256', 'host.firecracker_sha256', 'host.jailer_sha256', 'host.kernel_sha256'):
         section, _, key = dotted.partition('.')
         value = cfg[section].get(key)
         if value is not None and not HEX64.match(value): errors.append('%s must be a lowercase sha256 hex digest' % dotted)
@@ -1198,7 +1207,24 @@ def validate(cfg, name, privileged, ledger=None, adopt_stale=False):
     except FileNotFoundError: is_sock = False
     except PermissionError: is_sock = (sh('test', '-S', sock, sudo=True, check=False).returncode == 0) if privileged else None
     if is_sock is None: add('egress.core', 'deferred', 'core proxy socket is root-only; provision checks it with sudo -n')
-    else: add('egress.core', 'pass' if is_sock else 'fail', 'core proxy socket present' if is_sock else 'egress core proxy is not running (%s missing); start it before provisioning' % sock)
+    else: add('egress.core', 'pass' if is_sock else 'fail', 'core proxy socket present' if is_sock else
+              'egress core proxy is not running (%s missing); start it first: relay-admin egress-up --config FILE --yes' % sock)
+    core = egress_unit_state()
+    if core['active'] and core['managed']:
+        loaded = core['loaded_allowlist_sha256']
+        add('egress.unit', 'pass' if loaded == cfg['egress']['allowlist_sha256'] else 'fail',
+            'started by egress-up with the pinned allowlist' if loaded == cfg['egress']['allowlist_sha256'] else
+            'the running core loaded allowlist sha256 %s, not the pinned one; relay-admin egress-up --config FILE --restart --yes' % (loaded or '?')[:16])
+    elif core['active']:
+        add('egress.unit', 'warn', '%s is running but was not started by relay-admin egress-up, so its sandbox and loaded allowlist are unknown; '
+            'restart it: relay-admin egress-up --config FILE --restart --yes' % EGRESS_UNIT)
+    elif is_sock:
+        add('egress.unit', 'warn', 'a core socket exists but %s is not active (unknown listener); restart it with relay-admin egress-up' % EGRESS_UNIT)
+    pin = cfg['egress'].get('core_proxy_sha256')
+    if pin:
+        try: got = file_sha256(EGRESS_LIB / 'core-proxy.mjs')
+        except OSError as error: got = None; add('egress.core_code', 'fail', 'cannot read %s: %s' % (EGRESS_LIB / 'core-proxy.mjs', error.strerror))
+        if got: add('egress.core_code', 'pass' if got == pin else 'fail', 'core-proxy.mjs sha256 %s%s' % (got[:16], '' if got == pin else ' != pinned egress.core_proxy_sha256'))
     add('egress.front_code', 'pass' if os.path.isfile(EGRESS_LIB / 'front-relay.mjs') else 'fail', str(EGRESS_LIB / 'front-relay.mjs'))
 
     # admission control: refuse (waitlist) rather than overcommit the shared host
@@ -1267,7 +1293,7 @@ def authorize(args, out, actions):
     if getattr(args, 'yes', False):
         out.event('authorized', by='--yes', actions=[a['id'] for a in actions]); return True
     if not getattr(args, 'json', False) and sys.stdin.isatty():
-        if input('Type the guest name (%s) to authorize exactly these changes: ' % args.name).strip() == args.name:
+        if input('Type the %s (%s) to authorize exactly these changes: ' % (getattr(args, 'confirm_label', 'guest name'), args.name)).strip() == args.name:
             out.event('authorized', by='interactive', actions=[a['id'] for a in actions]); return True
     out.event('result', ok=False, authorization_required=True, actions=[a['id'] for a in actions], hint='rerun with --yes to authorize exactly the listed changes')
     return False
@@ -1494,6 +1520,11 @@ def cmd_release_digest(args):
     report = {'release': str(release), 'tree_sha256': tree_digest(release), 'files': len(installable_files(release)), 'manifest': (release / MANIFEST_NAME).is_file()}
     if report['manifest']:
         report['manifest_sha256'] = file_sha256(release / MANIFEST_NAME)
+        try: listed = set(manifest_files(json.loads((release / MANIFEST_NAME).read_text())))
+        except ValueError: listed = set()
+        # helper_release.py lists only package.json "files" (CLI and helper), so pwa/** and package.json need the tree pin too.
+        report['manifest_covers'] = sum(1 for rel in installable_files(release) if rel in listed)
+        report['uncovered'] = report['files'] - report['manifest_covers'] - 1
         if args.sha: report['manifest_check'] = verify_release(release, args.sha, required=('pwa/server.mjs', 'deploy/relay-handoff'), label_re=LABEL_RE)
     print(json.dumps(report)); return 0
 
@@ -1544,6 +1575,375 @@ def cmd_abandon(args):
         return 0
 
 
+# =====================================================================================================
+# Egress core proxy: egress-up / egress-status.
+# One core proxy serves every guest (each slot's front relay dials the same socket), so starting it is a
+# fleet-wide prerequisite run once per host boot, not a per-guest provision stage: provision's ledger and
+# abandon model is per guest and must never stop or restart egress that other guests depend on.
+# =====================================================================================================
+EGRESS_UNIT = 'relay-egress-core'
+EGRESS_SOCKET = '/run/relay-egress/core.sock'     # RuntimeDirectory=relay-egress; net-up's front units dial this exact path
+EGRESS_LOG = '/var/log/relay-egress/proxy.jsonl'  # LogsDirectory=relay-egress (with DynamicUser it lives in /var/log/private: root reads it)
+EGRESS_USER = 'relay-egress'  # DynamicUser: a fresh unprivileged uid per start, unless an admin created a static user of this name
+EGRESS_GROUP = 'relaylab'     # the socket's group: the front units run as relaylab, so they (and only they) may connect
+FRONT_USER = 'relaylab'
+EGRESS_MARK = 'relay-admin egress-up v1'
+EGRESS_MIN_SYSTEMD = 247      # ProtectProc=
+TRUSTED_CODE_UIDS = (0,)      # the core trusts its code and allowlist: they must be root-owned and not group/world-writable
+RESOLV_CONF = Path('/etc/resolv.conf')
+# Defence in depth under the proxy's own per-connection address vetting: the unit's cgroup cannot reach these at all.
+EGRESS_IP_DENY = ('0.0.0.0/8', '127.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
+                  '224.0.0.0/4', '240.0.0.0/4', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8')
+EGRESS_SHOW = ('LoadState', 'ActiveState', 'SubState', 'NRestarts', 'Description', 'DynamicUser', 'User', 'Group', 'Environment', 'ActiveEnterTimestamp')
+PROBE_HOST = 'relay-selftest.invalid'  # valid DNS syntax, never allowlisted, never resolved: the proxy must answer 403
+PROBE_PY = ('import socket,sys\n'
+            's=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect(sys.argv[1])\n'
+            's.sendall(b"CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n")\n'
+            'print(s.recv(128).decode("latin1").split("\\r\\n")[0])\n') % (PROBE_HOST, PROBE_HOST)
+
+
+def group_entry(name): return grp.getgrnam(name)
+def user_entry(name): return pwd.getpwnam(name)
+
+
+def resolver_allow():
+    """Nameservers in /etc/resolv.conf inside EGRESS_IP_DENY (such as the 127.0.0.53 resolved stub) get an exact IPAddressAllow."""
+    nets = [ipaddress.ip_network(n) for n in EGRESS_IP_DENY]
+    try: text = RESOLV_CONF.read_text()
+    except OSError: return []
+    allow = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != 'nameserver': continue
+        try: ip = ipaddress.ip_address(parts[1].split('%')[0])
+        except ValueError: continue
+        if any(ip.version == n.version and ip in n for n in nets): allow.add('%s/%d' % (ip, 32 if ip.version == 4 else 128))
+    return sorted(allow)
+
+
+def egress_unit_args(allowlist, allowlist_sha256):
+    """The exact systemd-run command egress-up uses. Every property is documented in docs/sprint/OPERATOR_RUNBOOK.md."""
+    allow = resolver_allow()
+    props = ['Description=%s (%s)' % (EGRESS_UNIT, EGRESS_MARK),
+             'DynamicUser=yes', 'User=' + EGRESS_USER, 'Group=' + EGRESS_GROUP,
+             'RuntimeDirectory=relay-egress', 'RuntimeDirectoryMode=0750', 'LogsDirectory=relay-egress', 'LogsDirectoryMode=0750', 'UMask=0027',
+             'Environment=PROXY_SOCKET=' + EGRESS_SOCKET, 'Environment=PROXY_LOG=' + EGRESS_LOG,
+             'Environment=PROXY_ALLOWLIST=' + allowlist, 'Environment=RELAY_ALLOWLIST_SHA256=' + allowlist_sha256,
+             'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=', 'PrivateTmp=yes', 'PrivateDevices=yes',
+             'ProtectSystem=strict', 'ProtectHome=yes', 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
+             'ProtectControlGroups=yes', 'ProtectClock=yes', 'ProtectHostname=yes', 'ProtectProc=invisible', 'RestrictNamespaces=yes',
+             'RestrictRealtime=yes', 'RestrictSUIDSGID=yes', 'LockPersonality=yes', 'RemoveIPC=yes',
+             'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', 'SystemCallArchitectures=native',
+             'SystemCallFilter=@system-service', 'SystemCallErrorNumber=EPERM',
+             'IPAddressDeny=' + ' '.join(EGRESS_IP_DENY)] + (['IPAddressAllow=' + ' '.join(allow)] if allow else []) + \
+            ['MemoryMax=256M', 'TasksMax=64', 'LimitNOFILE=1024', 'Restart=on-failure', 'RestartSec=2', 'KillMode=control-group', 'TimeoutStopSec=10']
+    cmd = ['systemd-run', '--unit=' + EGRESS_UNIT, '--quiet']
+    for prop in props: cmd += ['-p', prop]
+    return cmd + [NODE_BIN, str(EGRESS_LIB / 'core-proxy.mjs')], allow
+
+
+def unit_env(value):
+    try: items = shlex.split(value or '')
+    except ValueError: items = []
+    return dict(item.split('=', 1) for item in items if '=' in item)
+
+
+def egress_unit_state():
+    """What systemd says about the core unit (no root needed)."""
+    done = sh('systemctl', 'show', EGRESS_UNIT, *[a for p in EGRESS_SHOW for a in ('-p', p)], check=False)
+    props = dict(line.split('=', 1) for line in (done.stdout or '').splitlines() if '=' in line)
+    env = unit_env(props.get('Environment'))
+    return {'unit': EGRESS_UNIT, 'load': props.get('LoadState') or None, 'active': props.get('ActiveState') == 'active', 'state': props.get('ActiveState') or 'unknown', 'sub_state': props.get('SubState') or None,
+            'managed': props.get('Description') == '%s (%s)' % (EGRESS_UNIT, EGRESS_MARK) and props.get('DynamicUser') == 'yes',
+            'user': props.get('User') or None, 'group': props.get('Group') or None,
+            'restarts': int(props['NRestarts']) if props.get('NRestarts', '').isdigit() else None, 'since': props.get('ActiveEnterTimestamp') or None,
+            'allowlist': env.get('PROXY_ALLOWLIST'), 'loaded_allowlist_sha256': env.get('RELAY_ALLOWLIST_SHA256'), 'log': env.get('PROXY_LOG')}
+
+
+def socket_state(path, privileged):
+    """True / False, or None when the socket dir is not readable and sudo -n may not be used."""
+    try: return stat.S_ISSOCK(os.stat(path).st_mode)
+    except FileNotFoundError: return False
+    except PermissionError:
+        if not privileged: return None
+        return sh('test', '-S', path, sudo=True, check=False).returncode == 0
+
+
+def egress_state(privileged=True):
+    state = egress_unit_state()
+    state['socket_path'] = EGRESS_SOCKET
+    state['socket'] = socket_state(EGRESS_SOCKET, privileged)
+    return state
+
+
+def egress_inputs(args, require_pin):
+    """The allowlist, its pin and the socket, from the provision config or from --allowlist-sha256 with the installed default path."""
+    if getattr(args, 'config', None):
+        cfg, _, errors = load_config(args.config)
+        if errors: return None, errors
+        e = cfg['egress']
+        return {'allowlist': e['allowlist'], 'allowlist_sha256': e['allowlist_sha256'], 'core_socket': e['core_socket'],
+                'core_proxy_sha256': getattr(args, 'core_sha256', None) or e.get('core_proxy_sha256'), 'min_node': cfg['host']['min_node']}, []
+    pin, core_pin = getattr(args, 'allowlist_sha256', None), getattr(args, 'core_sha256', None)
+    if require_pin and not pin: return None, ['pass --config FILE (the provision config) or --allowlist-sha256 H for %s' % (EGRESS_LIB / 'allowlist.txt')]
+    for name, value in (('--allowlist-sha256', pin), ('--core-sha256', core_pin)):
+        if value and not HEX64.match(value): return None, ['%s must be a lowercase sha256 hex digest' % name]
+    return {'allowlist': str(EGRESS_LIB / 'allowlist.txt'), 'allowlist_sha256': pin, 'core_socket': EGRESS_SOCKET, 'core_proxy_sha256': core_pin, 'min_node': 20}, []
+
+
+def untrusted(path):
+    """Why the core should not load this file with its authority (owner or write bits of the file and its directory), or None."""
+    problems = []
+    for item in (Path(path), Path(path).parent):
+        try: info = os.stat(item)
+        except OSError as error: return '%s: %s' % (item, error.strerror)
+        if info.st_uid not in TRUSTED_CODE_UIDS: problems.append('%s is not root-owned' % item)
+        if info.st_mode & 0o022: problems.append('%s is group- or world-writable' % item)
+    return '; '.join(problems) or None
+
+
+def egress_preflight(inp, privileged):
+    """Read-only checks before the core is started. Fails closed."""
+    checks = []
+    def add(cid, status, detail=''): checks.append({'id': cid, 'status': status, 'detail': detail})
+    allow = str(inp['allowlist'])
+    if not os.path.isabs(allow) or re.search(r'\s', allow) or allow.startswith(('/home/', '/root/', '/run/user/')):
+        add('egress.allowlist', 'fail', 'the allowlist must be an absolute path without spaces, outside /home, /root and /run/user (the core runs with ProtectHome=yes)')
+    else:
+        try:
+            raw = Path(allow).read_bytes(); digest = hashlib.sha256(raw).hexdigest()
+            entries, problems = check_allowlist(raw.decode())
+            if inp.get('allowlist_sha256') and digest != inp['allowlist_sha256']: problems.insert(0, 'sha256 %s != pinned %s' % (digest[:16], inp['allowlist_sha256'][:16]))
+            trust = untrusted(allow)
+            if trust: problems.append(trust)
+            add('egress.allowlist', 'fail' if problems else 'pass', '; '.join(problems[:4]) if problems else '%s: %d entries, sha256 %s (pinned), root-owned' % (allow, entries, digest[:16]))
+        except (OSError, UnicodeDecodeError) as error: add('egress.allowlist', 'fail', 'cannot read %s: %s' % (allow, getattr(error, 'strerror', None) or 'not UTF-8'))
+    code = EGRESS_LIB / 'core-proxy.mjs'
+    try:
+        got = file_sha256(code); problems = []
+        if inp.get('core_proxy_sha256') and got != inp['core_proxy_sha256']: problems.append('sha256 %s != pinned %s' % (got[:16], inp['core_proxy_sha256'][:16]))
+        trust = untrusted(code)
+        if trust: problems.append(trust)
+        add('egress.core_code', 'fail' if problems else 'pass', '; '.join(problems) if problems else '%s sha256 %s%s, root-owned' % (code, got[:16], ' (pinned)' if inp.get('core_proxy_sha256') else ' (not pinned)'))
+    except OSError as error: add('egress.core_code', 'fail', 'cannot read %s: %s' % (code, error.strerror))
+    node = sh(NODE_BIN, '--version', check=False).stdout.strip() if os.access(NODE_BIN, os.X_OK) else ''
+    add('egress.node', 'pass' if node and vtuple(node)[:1] >= (inp['min_node'],) else 'fail', '%s at %s (minimum %d)' % (node or 'missing', NODE_BIN, inp['min_node']))
+    systemd = vtuple(sh('systemctl', '--version', check=False).stdout.split('\n')[0])
+    add('egress.systemd', 'pass' if systemd and systemd[0] >= EGRESS_MIN_SYSTEMD else 'fail', 'systemd %s (minimum %d for the sandbox properties)' % (systemd[0] if systemd else 'unknown', EGRESS_MIN_SYSTEMD))
+    try:
+        group = group_entry(EGRESS_GROUP); front = user_entry(FRONT_USER)
+        ok = front.pw_gid == group.gr_gid or FRONT_USER in group.gr_mem
+        add('egress.group', 'pass' if ok else 'fail', 'socket group %s (gid %d); front user %s %s' % (EGRESS_GROUP, group.gr_gid, FRONT_USER, 'is a member' if ok else 'is NOT a member, so the front relays could not connect'))
+    except KeyError: add('egress.group', 'fail', 'group %s or user %s does not exist (the jailer/front user, a host prerequisite)' % (EGRESS_GROUP, FRONT_USER))
+    add('egress.socket_path', 'pass' if inp['core_socket'] == EGRESS_SOCKET else 'fail',
+        EGRESS_SOCKET if inp['core_socket'] == EGRESS_SOCKET else 'egress.core_socket must be %s (the path net-up gives every front relay)' % EGRESS_SOCKET)
+    if privileged: add('host.sudo', 'pass' if sh('true', sudo=True, check=False).returncode == 0 else 'fail', 'passwordless sudo for systemd-run and the socket probe')
+    return checks
+
+
+def wait_egress(timeout=20):
+    deadline = _clock() + timeout
+    while True:
+        state = egress_state(privileged=True)
+        if (state['active'] and state['socket']) or state['state'] == 'failed' or _clock() >= deadline: return state
+        _sleep(1)
+
+
+def wait_unloaded(timeout=10):
+    """After stop + reset-failed a transient unit is garbage-collected; systemd-run --unit fails while the old one is still loaded."""
+    deadline = _clock() + timeout
+    while egress_unit_state()['load'] == 'loaded' and _clock() < deadline: _sleep(0.5)
+
+
+def egress_probe():
+    """Connect as the front user (proves the socket permissions the front relays need) and expect a policy denial."""
+    done = sh('-u', FRONT_USER, 'python3', '-I', '-c', PROBE_PY, EGRESS_SOCKET, sudo=True, check=False, cwd='/')
+    lines = (done.stdout or '').strip().splitlines()
+    status = lines[0].strip() if lines else ''
+    return {'ok': status.startswith('HTTP/1.1 403'), 'as_user': FRONT_USER, 'request': 'CONNECT %s:443' % PROBE_HOST,
+            'response': status[:60] or 'no reply (exit %d)' % done.returncode, 'expected': 'HTTP/1.1 403 (not allowlisted, never resolved)'}
+
+
+def egress_journal(lines=20):
+    done = sh('journalctl', '-u', EGRESS_UNIT, '-n', str(lines), '-o', 'cat', '--no-pager', sudo=True, check=False)
+    return [redact(line)[:300] for line in (done.stdout or '').splitlines()[-lines:]]
+
+
+def recent_decisions(count):
+    """Summary of the last COUNT proxy log lines (read with sudo -n tail). Hosts in the log are validated DNS names."""
+    count = max(1, min(int(count), 5000))
+    done = sh('tail', '-n', str(count), EGRESS_LOG, sudo=True, check=False)
+    totals, denied, parsed = {}, {}, 0
+    for line in (done.stdout or '').splitlines():
+        try: record = json.loads(line)
+        except ValueError: continue
+        if not isinstance(record, dict): continue
+        parsed += 1
+        key = '%s:%s' % (record.get('decision'), record.get('reason'))
+        totals[key] = totals.get(key, 0) + 1
+        if record.get('reason') == 'NOT_ALLOWLISTED':
+            host = record.get('host') if isinstance(record.get('host'), str) and HOSTNAME_RE.match(record.get('host')) else '<invalid>'
+            denied[host] = denied.get(host, 0) + 1
+    return {'log': EGRESS_LOG, 'read': parsed, 'by_decision': totals, 'not_allowlisted': sorted(denied.items(), key=lambda kv: (-kv[1], kv[0]))[:10],
+            'note': 'denied hosts are never added automatically; any allowlist change is a reviewed edit plus a new pin'}
+
+
+def cmd_egress_up(args):
+    out = Out(args.json)
+    args.name, args.confirm_label = EGRESS_UNIT, 'unit name'
+    inp, errors = egress_inputs(args, require_pin=True)
+    if errors:
+        for error in errors: out.event('check', id='egress.config', status='fail', detail=error)
+        out.event('result', ok=False, refused=True, reason='invalid input'); return EXIT_REFUSED
+    with fleet_lock():
+        checks = egress_preflight(inp, privileged=True)
+        for check in checks: out.event('check', **check)
+        failed = [c['id'] for c in checks if c['status'] == 'fail']
+        if failed:
+            out.event('result', ok=False, refused=True, failed=failed, reason='preflight failed; nothing was changed'); return EXIT_REFUSED
+        state = egress_state(privileged=True)
+        out.event('egress', **state)
+        current = state['active'] and state['managed'] and state['socket'] is True and state['loaded_allowlist_sha256'] == inp['allowlist_sha256']
+        if current and not args.restart:
+            out.event('result', ok=True, changed=False, unit=EGRESS_UNIT, socket=EGRESS_SOCKET, log=EGRESS_LOG, detail='already running with the pinned allowlist'); return EXIT_OK
+        cmd, resolvers = egress_unit_args(inp['allowlist'], inp['allowlist_sha256'])
+        describe = ('start transient unit %s: %s %s as DynamicUser %s, group %s; socket %s (0660, dir 0750); log %s; allowlist %s (sha256 %s); '
+                    'sandboxed (no capabilities, ProtectSystem=strict, ProtectHome, syscall filter); IPAddressDeny loopback/private/link-local/CGNAT%s; '
+                    'MemoryMax=256M TasksMax=64 Restart=on-failure' % (EGRESS_UNIT, NODE_BIN, EGRESS_LIB / 'core-proxy.mjs', EGRESS_USER, EGRESS_GROUP, EGRESS_SOCKET,
+                                                                      EGRESS_LOG, inp['allowlist'], inp['allowlist_sha256'][:16], ' except resolver %s' % ', '.join(resolvers) if resolvers else ''))
+        if state['active']:
+            why = ('not started by egress-up' if not state['managed'] else 'socket missing' if state['socket'] is not True else
+                   'loaded a different allowlist' if state['loaded_allowlist_sha256'] != inp['allowlist_sha256'] else 'restart requested')
+            if not args.restart:
+                out.event('result', ok=False, refused=True, reason='%s is running but %s; rerun with --restart to replace it (open guest tunnels drop and reconnect)' % (EGRESS_UNIT, why))
+                return EXIT_REFUSED
+            actions = [{'id': 'unit:restart:' + EGRESS_UNIT, 'change': 'stop the running %s (%s; every guest\'s open tunnels drop) and %s' % (EGRESS_UNIT, why, describe)}]
+        elif state['socket'] is True:
+            out.event('result', ok=False, refused=True, reason='%s exists but %s is not active: another process may be listening there; stop it first' % (EGRESS_SOCKET, EGRESS_UNIT))
+            return EXIT_REFUSED
+        else:
+            actions = [{'id': 'unit:start:' + EGRESS_UNIT, 'change': describe}]
+        if not authorize(args, out, actions): return EXIT_AUTH
+        if state['active']: sh('systemctl', 'stop', EGRESS_UNIT, sudo=True, check=False)
+        sh('systemctl', 'reset-failed', EGRESS_UNIT, sudo=True, check=False)
+        wait_unloaded()
+        started = sh(*cmd, sudo=True, check=False)
+        after = wait_egress() if started.returncode == 0 else egress_state(privileged=True)
+        probe = egress_probe() if after['active'] and after['socket'] else {'ok': False, 'response': 'not probed (unit %s, socket %s)' % (after['state'], after['socket'])}
+        if started.returncode or not (after['active'] and after['managed'] and after['socket'] and probe['ok']):
+            journal = egress_journal()
+            sh('systemctl', 'stop', EGRESS_UNIT, sudo=True, check=False); sh('systemctl', 'reset-failed', EGRESS_UNIT, sudo=True, check=False)
+            out.event('result', ok=False, changed=True, stopped=True, systemd_run=redact((started.stderr or '').strip())[-300:] or None, state=after, probe=probe, journal=journal,
+                      reason='the core did not come up healthy; the unit this run started was stopped, so guests have no egress until egress-up succeeds')
+            return EXIT_FAILED
+        out.event('result', ok=True, changed=True, unit=EGRESS_UNIT, socket=EGRESS_SOCKET, log=EGRESS_LOG, allowlist=inp['allowlist'], allowlist_sha256=inp['allowlist_sha256'],
+                  resolver_allow=resolvers, probe=probe, state=after)
+        return EXIT_OK
+
+
+def cmd_egress_status(args):
+    """Read-only (sudo -n only for `test -S` and, with --recent, `tail` of the root-only log). --probe adds one deny line to the proxy log."""
+    out = Out(args.json)
+    inp, errors = egress_inputs(args, require_pin=False)
+    if errors:
+        for error in errors: out.event('check', id='egress.config', status='fail', detail=error)
+        return EXIT_REFUSED
+    state = egress_state(privileged=True)
+    allowlist = state['allowlist'] or inp['allowlist']
+    try: current = file_sha256(allowlist)
+    except OSError: current = None
+    pin, problems = inp.get('allowlist_sha256'), []
+    if not state['active']: problems.append('%s is not active (run relay-admin egress-up)' % EGRESS_UNIT)
+    elif not state['managed']: problems.append('%s was not started by relay-admin egress-up: unknown sandbox and loaded allowlist (egress-up --restart)' % EGRESS_UNIT)
+    if state['active'] and state['socket'] is False: problems.append('%s is missing' % EGRESS_SOCKET)
+    if state['socket'] is None: problems.append('socket state unknown (sudo -n unavailable)')
+    if state['managed'] and current and state['loaded_allowlist_sha256'] != current: problems.append('the allowlist file changed since the core started; it still enforces the old one (egress-up --restart)')
+    if pin and current != pin: problems.append('the allowlist file does not match the pin')
+    if pin and state['managed'] and state['loaded_allowlist_sha256'] != pin: problems.append('the running core loaded a different allowlist than the pin')
+    report = dict(state, allowlist_file=allowlist, allowlist_file_sha256=current, allowlist_pinned=pin)
+    if args.probe:
+        report['probe'] = egress_probe()
+        if not report['probe']['ok']: problems.append('probe as %s did not get a policy denial' % FRONT_USER)
+    if args.recent: report['recent'] = recent_decisions(args.recent)
+    report.update(ok=not problems, problems=problems)
+    out.event('egress-status', **report)
+    return EXIT_OK if not problems else EXIT_FAILED
+
+
+# ---- release staging: git archive of one commit + the pack-time manifest (relay_lib/helper_release.py) ----
+STAGE_PATHS = ('relay', 'package.json', 'deploy/relay-handoff', 'pwa', 'relay_lib')  # what a guest and the VM helper install
+PACK_TOOL = 'relay_lib/helper_release.py'
+
+
+def git_run(checkout, *args, binary=False):
+    try: done = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=not binary, timeout=300)
+    except (OSError, subprocess.SubprocessError) as error: die('git %s failed: %s' % (args[0], type(error).__name__), EXIT_REFUSED)
+    if done.returncode:
+        err = done.stderr.decode(errors='replace') if binary else done.stderr
+        die('git %s failed: %s' % (args[0], err.strip()[:200]), EXIT_REFUSED)
+    return done.stdout
+
+
+def extract_release(data, dest):
+    """Write a git-archive tar into dest with add_tree's skip rules. No symlinks, no absolute or .. paths, explicit modes."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
+        for member in tar.getmembers():
+            parts = Path(member.name).parts
+            if member.name.startswith('/') or '..' in parts: raise StageError('unsafe path in the archive: %r' % member.name)
+            dirs = parts if member.isdir() else parts[:-1]
+            if any(d in TREE_SKIP or d.startswith('test') for d in dirs): continue
+            target = dest.joinpath(*parts)
+            if member.isdir(): target.mkdir(mode=0o755, parents=True, exist_ok=True); os.chmod(target, 0o755)
+            elif member.isfile():
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle: shutil.copyfileobj(source, handle)
+                os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+            # symlinks and other member types are skipped, exactly as add_tree skips them
+
+
+def cmd_stage_release(args):
+    """Stage an immutable release dir from one commit and write its pack-time manifest with the checkout's own tool:
+    python3 relay_lib/helper_release.py manifest --root RELEASE --source CHECKOUT --out RELEASE/release-manifest.json"""
+    out = Out(args.json)
+    if not SHA_RE.match(args.sha): die('--sha must be a hex commit id (7-40 characters)', EXIT_REFUSED)
+    checkout = Path(args.checkout).resolve()
+    if not (checkout / PACK_TOOL).is_file(): die('%s has no %s' % (checkout, PACK_TOOL), EXIT_REFUSED)
+    commit = git_run(checkout, 'rev-parse', '--verify', '--quiet', args.sha + '^{commit}').strip()
+    head = git_run(checkout, 'rev-parse', 'HEAD').strip()
+    if not commit.startswith(args.sha): die('%s resolves to %s, not a commit with that prefix' % (args.sha, commit[:12]), EXIT_REFUSED)
+    if commit != head: die('the manifest tool records the checkout HEAD (%s) as git_sha; check out %s first' % (head[:12], commit[:12]), EXIT_REFUSED)
+    dirty = git_run(checkout, 'status', '--porcelain', '--', *STAGE_PATHS).strip()
+    if dirty: die('the checkout has uncommitted changes under %s; the manifest would record git_dirty' % ', '.join(STAGE_PATHS), EXIT_REFUSED)
+    dest = Path(args.out).resolve() if args.out else FLEET / 'releases' / args.sha
+    if dest.exists() or dest.is_symlink(): die('release dir exists: %s (releases are immutable; choose another --out)' % dest, EXIT_REFUSED)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix='.stage-%s.' % args.sha, dir=dest.parent))
+    try:
+        extract_release(git_run(checkout, 'archive', '--format=tar', commit, '--', *STAGE_PATHS, binary=True), tmp)
+        os.chmod(tmp, 0o755)
+        tool = [sys.executable, '-I', PACK_TOOL, 'manifest', '--root', str(tmp), '--source', str(checkout), '--out', str(tmp / MANIFEST_NAME)]
+        try: made = subprocess.run(tool, cwd=str(checkout), capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as error: raise StageError('the manifest tool did not run: %s' % type(error).__name__)
+        if made.returncode or not (tmp / MANIFEST_NAME).is_file(): raise StageError('the manifest tool failed (exit %d): %s' % (made.returncode, redact(made.stdout + made.stderr).strip()[-200:]))
+        os.chmod(tmp / MANIFEST_NAME, 0o644)
+        tree = tree_digest(tmp)
+        verdict = verify_release(tmp, args.sha, tree_pin=tree)
+        if verdict['status'] != 'pass': raise StageError('the staged release did not verify: %s' % verdict['detail'])
+        os.rename(tmp, dest)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True); raise
+    doc = json.loads((dest / MANIFEST_NAME).read_text())
+    files = [rel for rel in installable_files(dest) if rel != MANIFEST_NAME]
+    listed = set(manifest_files(doc))
+    covered = [rel for rel in files if rel in listed]
+    manifest_sha = file_sha256(dest / MANIFEST_NAME)
+    out.event('result', ok=True, release=str(dest), label=args.sha, commit=commit, files=len(files), manifest_covers=len(covered), uncovered=len(files) - len(covered),
+              integrity=verdict['integrity'], manifest_sha256=manifest_sha, tree_sha256=tree,
+              config={'release': {'dir': str(dest), 'label': args.sha, 'manifest_sha256': manifest_sha, 'tree_sha256': tree}},
+              note='the pack-time manifest covers the package.json "files" (CLI and helper); pwa/** and package.json are verified by the tree_sha256 pin')
+    return EXIT_OK
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='relay-admin', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='command', required=True)
@@ -1578,11 +1978,26 @@ def main(argv=None):
     s = sub.add_parser('backup'); s.add_argument('--name', required=True)
     s = sub.add_parser('restore'); s.add_argument('--name', required=True); s.add_argument('--backup', required=True)
     s = sub.add_parser('destroy'); s.add_argument('--name', required=True); s.add_argument('--release-slot', action='store_true')
+    for command in ('egress-up', 'egress-status'):
+        e = sub.add_parser(command)
+        e.add_argument('--config', help='the provision config: its egress.allowlist, egress.allowlist_sha256 and egress.core_socket are used')
+        e.add_argument('--allowlist-sha256', help='without --config: the pin of %s' % (EGRESS_LIB / 'allowlist.txt'))
+        e.add_argument('--core-sha256', help='optional pin of the installed core-proxy.mjs')
+        e.add_argument('--json', action='store_true')
+        if command == 'egress-up':
+            e.add_argument('--yes', action='store_true', help='authorize exactly the listed change')
+            e.add_argument('--restart', action='store_true', help='replace a running core (drops every guest\'s open tunnels)')
+        else:
+            e.add_argument('--probe', action='store_true', help='connect as the front user and expect a 403 (adds one deny line to the proxy log)')
+            e.add_argument('--recent', type=int, default=0, metavar='N', help='summarize the last N proxy log lines (sudo -n tail)')
+    e = sub.add_parser('stage-release'); e.add_argument('--checkout', required=True); e.add_argument('--sha', required=True)
+    e.add_argument('--out', help='new release dir (default: FLEET/releases/SHA)'); e.add_argument('--json', action='store_true')
     args = p.parse_args(argv)
     if getattr(args, 'name', None) and not NAME_RE.match(args.name): die('invalid guest name')
     commands = {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy,
                 'upgrade': cmd_upgrade, 'rollback': cmd_rollback, 'backup': cmd_backup, 'restore': cmd_restore, 'plan': cmd_plan, 'provision': cmd_provision,
-                'enroll-info': cmd_enroll_info, 'abandon': cmd_abandon, 'release-digest': cmd_release_digest}
+                'enroll-info': cmd_enroll_info, 'abandon': cmd_abandon, 'release-digest': cmd_release_digest,
+                'egress-up': cmd_egress_up, 'egress-status': cmd_egress_status, 'stage-release': cmd_stage_release}
     try:
         if args.command == 'build':
             with fleet_lock(): return cmd_build(args)
