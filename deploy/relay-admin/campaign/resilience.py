@@ -128,14 +128,16 @@ def main():
 
         # 6. upgrade and rollback
         host(admin + 'stop --name %s' % c.name)
-        host('rm -rf ~/relay-fleet/releases/%s && cp -a ~/relay-fleet/releases/%s ~/relay-fleet/releases/%s && echo "// second release marker" >> ~/relay-fleet/releases/%s/pwa/server.mjs' % (second, args.sha, second, second))
+        # The copy is a deliberately modified release: drop any copied manifest (it would no longer match) and pin the copy's tree digest instead.
+        host('rm -rf ~/relay-fleet/releases/%s && cp -a ~/relay-fleet/releases/%s ~/relay-fleet/releases/%s && echo "// second release marker" >> ~/relay-fleet/releases/%s/pwa/server.mjs && rm -f ~/relay-fleet/releases/%s/release-manifest.json' % (second, args.sha, second, second, second))
+        digest = json.loads(host(admin + 'release-digest --release releases/%s' % second).stdout.strip().splitlines()[-1])['tree_sha256']
         pre_upgrade = sums()
-        done = host(admin + 'upgrade --name %s --release releases/%s --sha %s' % (c.name, second, second)); record('upgrade installs a second release', done.returncode == 0, done.stderr[-100:])
+        done = host(admin + 'upgrade --name %s --release releases/%s --sha %s --tree-sha256 %s --yes --no-backup' % (c.name, second, second, digest)); record('upgrade installs a second release', done.returncode == 0, done.stderr[-100:])
         host(admin + 'start --name %s' % c.name); wait_health(240)
         record('service runs from the new release', second in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
         record('login works on the upgraded release', lcurl('/api/auth/login', {'key': c.key}) == '200')
         host(admin + 'stop --name %s' % c.name)
-        done = host(admin + 'upgrade --name %s --release releases/%s --sha %s' % (c.name, args.sha, args.sha)); record('rollback to the first release', done.returncode == 0)
+        done = host(admin + 'rollback --name %s --yes' % c.name); record('rollback to the first release', done.returncode == 0)
         host(admin + 'start --name %s' % c.name); wait_health(240)
         record('service back on the original release', args.sha in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout and second not in gssh('systemctl show relay-test-pwa -p ExecStart --value').stdout)
         record('data unchanged by upgrade and rollback (exact hashes)', not pre_upgrade.startswith('UNREADABLE') and sums() == pre_upgrade, pre_upgrade[:40])
