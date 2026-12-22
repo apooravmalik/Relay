@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from relay_lib import preflight, setup_host
 
@@ -59,7 +60,20 @@ if re.search(r' _ list', command):
 if re.search(r' _ version', command):
     mode = env('FAKE_VERSION', 'match')
     if mode == 'none': print(json.dumps({'error': 'workspace_not_found', 'message': 'x'})); sys.exit(1)
-    print(json.dumps({'schema_version': 1, 'helper_version': %(version)r if mode == 'match' else '9.9.9'})); sys.exit(0)
+    reply = {'schema_version': 1, 'helper_version': %(version)r if mode in ('match', 'stale', 'tampered') else '9.9.9'}
+    if mode != 'stale': reply.update(helper_protocol=2, release={'integrity': 'mismatch' if mode == 'tampered' else 'verified'})
+    print(json.dumps(reply)); sys.exit(0)
+if re.search(r' resources', command):
+    mode = env('FAKE_RESOURCES', 'ok')
+    if mode == 'error': print(json.dumps({'error': 'workspace_not_found', 'message': 'x'})); sys.exit(1)
+    fence = {'files': 24013, 'directories': 3100, 'soft_limit': 1024, 'hard_limit': 1048576, 'open_descriptors': 5, 'headroom': 512,
+             'required_descriptors': 24530, 'verdict': 'raise', 'max_user_watches': 125592, 'watch_verdict': 'ok',
+             'publication_required_descriptors': 48543, 'publication_verdict': 'raise', 'truncated': False,
+             'heaviest': [{'path': 'node_modules', 'files': 24000}]}
+    if mode == 'ok': fence.update(soft_limit=1048576, verdict='ok', publication_verdict='ok')
+    if mode == 'insufficient': fence.update(hard_limit=4096, verdict='insufficient', publication_verdict='insufficient')
+    if mode == 'watches': fence.update(max_user_watches=1000, watch_verdict='insufficient')
+    print(json.dumps({'schema_version': 1, 'workspace_id': 'a' * 16, 'fence': fence})); sys.exit(0)
 if command.startswith('df '): print(env('FAKE_DISK_KIB', '52428800')); sys.exit(0)
 if 'command -v python3' in command: sys.exit(1 if env('FAKE_PY') == 'missing' else 0)
 if 'command -v git' in command: sys.exit(0)
@@ -255,10 +269,83 @@ class PreflightTests(PreflightBase):
         self.assertEqual(done.returncode, 2)
         self.assert_check(data, 'remote.helper_version', 'warn', 'version_mismatch')
 
-    def test_helper_without_version_action_warns(self):
+    def test_helper_without_version_action_fails(self):
+        # Transfers refuse such a helper (handshake), so preflight must not pass it.
         done, data = self.run_preflight(FAKE_VERSION='none')
+        self.assertEqual(done.returncode, 1)
+        found = self.assert_check(data, 'remote.helper_version', 'fail', 'helper_stale')
+        self.assertIn('--upgrade-helper', found['fix'])
+
+    def test_helper_without_protocol_fails(self):
+        done, data = self.run_preflight(FAKE_VERSION='stale')
+        self.assertEqual(done.returncode, 1)
+        found = self.assert_check(data, 'remote.helper_version', 'fail', 'helper_stale')
+        self.assertIn('protocol none', found['message'])
+
+    def test_tampered_helper_fails(self):
+        done, data = self.run_preflight(FAKE_VERSION='tampered')
+        self.assertEqual(done.returncode, 1)
+        self.assert_check(data, 'remote.helper_version', 'fail', 'helper_integrity')
+
+    def test_workspace_resources_within_limits(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_RESOURCES='ok')
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assert_check(data, 'workspace.fence_descriptors', 'pass', 'ok')
+        self.assert_check(data, 'workspace.fence_watches', 'pass', 'ok')
+        self.assertEqual(data['resources']['files'], 24013)
+        self.assertEqual(data['workspace'], 'a' * 16)
+
+    def test_workspace_resources_raise_soft_limit_passes(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_RESOURCES='raise')
+        self.assertEqual(done.returncode, 0, done.stdout)
+        found = self.assert_check(data, 'workspace.fence_descriptors', 'pass', 'raise')
+        self.assertIn('24,013 files', found['message'])
+        self.assertIn('soft 1,024', found['message'])
+
+    def test_workspace_resources_over_hard_limit_fails(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_RESOURCES='insufficient')
+        self.assertEqual(done.returncode, 1)
+        found = self.assert_check(data, 'workspace.fence_descriptors', 'fail', 'fd_limit')
+        self.assertIn('node_modules', found['message'])
+        self.assertIn('24,530', found['fix'])
+        self.assertNotIn('bashrc', found['fix'].replace('no ~/.bashrc change', ''))
+        self.assert_check(data, 'workspace.publication_descriptors', 'warn', 'fd_limit')
+
+    def test_workspace_watch_limit_fails(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_RESOURCES='watches')
+        self.assertEqual(done.returncode, 1)
+        self.assert_check(data, 'workspace.fence_watches', 'fail', 'inotify_watch_limit')
+
+    def test_workspace_checks_skipped_for_stale_helper(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_VERSION='stale')
+        self.assert_check(data, 'workspace.fence_descriptors', 'skipped')
+        self.assertFalse(any(' resources' in line for line in self.log.read_text().splitlines()))
+
+    def test_workspace_resources_error_fails(self):
+        done, data = self.run_preflight('--workspace', 'a' * 16, FAKE_RESOURCES='error')
+        self.assertEqual(done.returncode, 1)
+        self.assert_check(data, 'workspace.fence_descriptors', 'fail', 'resources_failed')
+
+    def test_invalid_workspace_id_is_a_usage_error(self):
+        done = subprocess.run([sys.executable, str(PREFLIGHT), '--vm', 'guest', '--workspace', '../x'], env=self.env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 2)
-        self.assert_check(data, 'remote.helper_version', 'warn', 'no_version_action')
+        self.assertFalse(self.log.exists())
+
+    def test_unresolved_vm_is_a_typed_error(self):
+        (self.home / '.ssh' / 'config').unlink()
+        done = subprocess.run([sys.executable, str(PREFLIGHT), '--json'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        data = json.loads(done.stdout)
+        self.assertEqual(data['error'], 'vm_not_configured')
+        self.assertIn('relay', data['message'])
+        self.assertFalse(self.log.exists())
+
+    def test_default_vm_comes_from_the_profile(self):
+        config = self.home / '.config' / 'relay'
+        config.mkdir(parents=True)
+        (config / 'profile.json').write_text(json.dumps({'schema_version': 1, 'vm': 'guest'}))
+        done = subprocess.run([sys.executable, str(PREFLIGHT), '--json'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout)['vm'], 'guest')
 
     def test_low_disk_warns(self):
         done, data = self.run_preflight(FAKE_DISK_KIB='1000')
@@ -321,9 +408,15 @@ class PreflightTests(PreflightBase):
         self.assertEqual(export_workspace.HELPER_VERSION, VERSION)
 
     def test_helper_version_action_output(self):
+        from relay_lib import export_workspace
         done = subprocess.run([sys.executable, str(ROOT / 'relay_lib/export_workspace.py'), '_', 'version'], capture_output=True, text=True,
                               env={**os.environ, 'HOME': str(self.home)})
-        self.assertEqual(json.loads(done.stdout), {'schema_version': 1, 'helper_version': VERSION})
+        reply = json.loads(done.stdout)
+        # Older CLIs read only these two keys; the rest is additive.
+        self.assertEqual((reply['schema_version'], reply['helper_version']), (1, VERSION))
+        self.assertEqual(reply['helper_protocol'], export_workspace.HELPER_PROTOCOL)
+        self.assertEqual(set(reply['files_sha256']), set(export_workspace.HELPER_FILES))
+        self.assertIn(reply['release']['integrity'], ('verified', 'unverified'))
 
 
 class SetupHostTests(PreflightBase):
@@ -339,6 +432,11 @@ class SetupHostTests(PreflightBase):
         self.addCleanup(self.restore_home)
         os.environ['RELAY_SSH_KEYSCAN'] = str(self.bin / 'ssh-keyscan')
         self.addCleanup(os.environ.pop, 'RELAY_SSH_KEYSCAN', None)
+        # The default-VM profile must land in the temporary home, never the real one.
+        self.old_xdg = os.environ.get('XDG_CONFIG_HOME')
+        os.environ['XDG_CONFIG_HOME'] = str(self.home / '.config')
+        self.addCleanup(lambda: os.environ.__setitem__('XDG_CONFIG_HOME', self.old_xdg) if self.old_xdg is not None
+                        else os.environ.pop('XDG_CONFIG_HOME', None))
 
     def restore_home(self):
         if self.old_home is None: os.environ.pop('HOME', None)
@@ -432,6 +530,46 @@ class SetupHostTests(PreflightBase):
         self.assertTrue((ssh / 'config').is_symlink())
         self.assertIn('Host newguest', real.read_text())
         self.assertIn('Host other', real.read_text())
+
+    def test_verified_setup_saves_the_default_vm(self):
+        from relay_lib import vm_profile
+        with unittest.mock.patch.object(vm_profile, 'check_host_key', return_value=None):
+            code, out = self.run_setup(*self.args('--yes'))
+        self.assertEqual(code, 0)
+        self.assertIn('Saved newguest as the default VM', out)
+        profile = json.loads((self.home / '.config' / 'relay' / 'profile.json').read_text())
+        self.assertEqual(profile['vm'], 'newguest')
+
+    def test_setup_keeps_an_existing_working_default(self):
+        from relay_lib import vm_profile
+        ssh = self.home / '.ssh'; ssh.mkdir(exist_ok=True)
+        (ssh / 'config').write_text('Host older\n    HostName old.example\n')
+        (self.home / '.config' / 'relay').mkdir(parents=True)
+        (self.home / '.config' / 'relay' / 'profile.json').write_text(json.dumps({'schema_version': 1, 'vm': 'older'}))
+        with unittest.mock.patch.object(vm_profile, 'check_host_key', return_value=None):
+            code, out = self.run_setup(*self.args('--yes'))
+        self.assertEqual(code, 0)
+        self.assertIn('Default VM stays older', out)
+        self.assertIn('relay vm use newguest', out)
+
+    def test_dry_run_saves_no_default(self):
+        code, _ = self.run_setup(*self.args())
+        self.assertEqual(code, 0)
+        self.assertFalse((self.home / '.config' / 'relay' / 'profile.json').exists())
+
+    def test_helper_flags_use_their_own_parser(self):
+        with self.assertRaises(SystemExit) as caught:
+            setup_host.main(['--upgrade-helper', '/opt/relay/releases/x', '--rollback-helper'], stdin=io.StringIO(), stdout=io.StringIO())
+        self.assertEqual(caught.exception.code, 2)  # mutually exclusive
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {'RELAY_VM': 'guest'}), \
+                unittest.mock.patch.object(setup_host, '_run_release_tool',
+                                           return_value={'schema_version': 1, 'status': 'PLANNED', 'link': '/h/.relay-v0/bin/relay-handoff',
+                                                         'from': '/old/deploy/relay-handoff', 'to': '/new/deploy/relay-handoff'}) as tool:
+            code = setup_host.main(['--upgrade-helper', '/new'], stdin=io.StringIO(), stdout=out)
+        self.assertEqual(code, 0)
+        tool.assert_called_once_with('guest', 'upgrade', '/new', '--dry-run')  # no --yes: plan only
+        self.assertIn('Dry run: nothing was changed', out.getvalue())
 
     def test_alias_in_included_file_refuses(self):
         ssh = self.home / '.ssh'; (ssh / 'conf.d').mkdir(parents=True)

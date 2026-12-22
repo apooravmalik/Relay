@@ -10,10 +10,12 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import import_workspace, setup_host
+from relay_lib import helper_release, import_workspace, setup_host, vm_profile
 
 MIN_FREE_KIB = 1024 * 1024  # warn below 1 GiB free in the guest $HOME
 SSH_TIMEOUT = 30  # hard stop for one probe; ConnectTimeout covers the handshake
+RESOURCES_TIMEOUT = 180  # the VM-side count stops itself after 60 s
+WORKSPACE_RE = re.compile(r'^[0-9a-f]{16}$')
 PROBE_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5']
 DEFAULT_KNOWN_HOSTS = {'~/.ssh/known_hosts', '~/.ssh/known_hosts2'}
 
@@ -170,8 +172,9 @@ def remote(ssh, host, command):
     return run([*ssh, *PROBE_OPTIONS, host, command])
 
 
-def check_remote(report, target, version):
+def check_remote(report, target, version, vm='VM'):
     ssh, host = target
+    helper_ok = False
     py_ok = remote(ssh, host, 'command -v python3 >/dev/null 2>&1')[0] == 0
     if py_ok: report.passed('remote.python3', 'present', 'python3 found on the guest.')
     else: report.add('remote.python3', 'fail', 'missing', 'python3 is missing on the guest.', 'Operator action: install python3 in the guest image.')
@@ -214,7 +217,7 @@ def check_remote(report, target, version):
                     data = None
                 else:
                     report.passed('remote.helper_list', 'ok', 'Helper lists %d workspace(s).' % len(data['workspaces']))
-            check_version(report, ssh, host, version_command, version, data is not None)
+            helper_ok = check_version(report, ssh, host, version_command, version, data is not None, vm)
             if data is None:
                 report.skipped('workspaces.registered', 'the helper list check did not pass.')
             elif data['workspaces']:
@@ -235,53 +238,152 @@ def check_remote(report, target, version):
                    'Free space on the guest (needs at least %d MiB) before large transfers.' % (MIN_FREE_KIB // 1024))
     else:
         report.passed('remote.disk_free', 'ok', '%d MiB free in the guest home.' % (free // 1024))
+    return helper_ok
 
 
-def check_version(report, ssh, host, command, version, list_ok):
+def check_version(report, ssh, host, command, version, list_ok, vm='VM'):
+    """Same rule the transfer commands enforce: refuse a helper below the CLI's minimum protocol."""
     if not list_ok:
         report.skipped('remote.helper_version', 'the helper list check did not pass.')
-        return
+        return False
     code, out, _ = remote(ssh, host, command)
     try:
         reply = json.loads(out)
         helper = reply['helper_version'] if isinstance(reply, dict) and reply.get('schema_version') == 1 else None
     except (ValueError, KeyError):
-        helper = None
+        reply, helper = None, None
+    repair = 'relay setup-host --vm %s --helper-status, then relay setup-host --vm %s --upgrade-helper RELEASE_DIR --yes' % (vm, vm)
+    protocol = reply.get('helper_protocol') if isinstance(reply, dict) else None
+    release = reply.get('release') if isinstance(reply, dict) and isinstance(reply.get('release'), dict) else {}
     if not isinstance(helper, str):
-        report.add('remote.helper_version', 'warn', 'no_version_action', 'The helper has no version action (older helper).',
-                   'Operator action: update the guest helper to match CLI %s.' % version)
-    elif helper != version:
-        report.add('remote.helper_version', 'warn', 'version_mismatch', 'Helper %s differs from CLI %s.' % (redact(helper, 40), version),
-                   'Update the CLI or ask the operator to update the guest helper.')
+        report.add('remote.helper_version', 'fail', 'helper_stale', 'The helper has no version action (older helper); transfers will refuse it.',
+                   'Upgrade the guest helper: ' + repair)
+        return False
+    if not isinstance(protocol, int) or protocol < helper_release.MIN_HELPER_PROTOCOL:
+        report.add('remote.helper_version', 'fail', 'helper_stale',
+                   'Helper %s speaks protocol %s; this CLI needs %d or newer, so transfers will refuse it.'
+                   % (redact(helper, 40), protocol if isinstance(protocol, int) else 'none', helper_release.MIN_HELPER_PROTOCOL),
+                   'Upgrade the guest helper: ' + repair)
+        return False
+    if release.get('integrity') == 'mismatch':
+        report.add('remote.helper_version', 'fail', 'helper_integrity', 'The helper files differ from their release manifest.',
+                   'Reinstall the release on the guest, then: ' + repair)
+        return False
+    if helper != version:
+        report.add('remote.helper_version', 'warn', 'version_mismatch', 'Helper %s differs from CLI %s (protocol %d is compatible).'
+                   % (redact(helper, 40), version, protocol), 'Update the CLI or ask the operator to update the guest helper.')
     else:
-        report.passed('remote.helper_version', 'match', 'Helper and CLI are both %s.' % version)
+        report.passed('remote.helper_version', 'match', 'Helper and CLI are both %s (protocol %d).' % (version, protocol))
+    return True
+
+
+def check_resources(report, ssh, host, workspace):
+    """Read-only count of what the writer fence would pin, against the guest's limits."""
+    try:
+        command = import_workspace.remote_command(workspace, 'resources')
+    except ValueError as exc:
+        report.add('workspace.fence_descriptors', 'fail', 'helper_env_invalid', str(exc), 'Fix the RELAY_REMOTE_* environment variables.')
+        return None
+    _, out, _ = run([*ssh, *PROBE_OPTIONS, host, command], timeout=RESOURCES_TIMEOUT)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get('fence'), dict):
+        reason = data.get('error') if isinstance(data, dict) and isinstance(data.get('error'), str) else 'no JSON reply'
+        report.add('workspace.fence_descriptors', 'fail', 'resources_failed', 'Could not count the workspace on the guest (%s).' % redact(reason, 80),
+                   'Check the workspace ID with relay workspaces, then retry.')
+        return None
+    fence = data['fence']
+    number = lambda value: 'unlimited' if value is None else '{:,}'.format(value)
+    heavy = ', '.join('%s (%s files)' % (redact(item.get('path', ''), 40), number(item.get('files'))) for item in fence.get('heaviest', [])[:3])
+    sizes = '%s files, %s directories%s' % (number(fence.get('files')), number(fence.get('directories')),
+                                            ' (count stopped early)' if fence.get('truncated') else '')
+    limits = 'soft %s, hard %s' % (number(fence.get('soft_limit')), number(fence.get('hard_limit')))
+    verdict = fence.get('verdict')
+    if verdict == 'ok':
+        report.passed('workspace.fence_descriptors', 'ok', 'The fence needs %s descriptors for %s; the limit allows it (%s).'
+                      % (number(fence.get('required_descriptors')), sizes, limits))
+    elif verdict == 'raise':
+        report.passed('workspace.fence_descriptors', 'raise', 'The fence needs %s descriptors for %s; the helper raises its own soft limit '
+                      'for the transfer (%s).' % (number(fence.get('required_descriptors')), sizes, limits))
+    else:
+        report.add('workspace.fence_descriptors', 'fail', 'fd_limit', 'The fence needs %s descriptors for %s but the guest allows %s. Largest: %s.'
+                   % (number(fence.get('required_descriptors')), sizes, limits, heavy or 'n/a'),
+                   'Operator action: raise the hard nofile limit for the guest account to at least %s (no ~/.bashrc change is needed).'
+                   % number(fence.get('required_descriptors')))
+    if fence.get('watch_verdict') == 'insufficient':
+        report.add('workspace.fence_watches', 'fail', 'inotify_watch_limit', 'The fence needs %s inotify watches but fs.inotify.max_user_watches is %s.'
+                   % (number(fence.get('directories')), number(fence.get('max_user_watches'))),
+                   'Operator action: raise fs.inotify.max_user_watches on the guest.')
+    else:
+        report.passed('workspace.fence_watches', 'ok', '%s directories to watch (fs.inotify.max_user_watches %s).'
+                      % (number(fence.get('directories')), number(fence.get('max_user_watches'))))
+    if fence.get('publication_verdict') == 'insufficient':
+        report.add('workspace.publication_descriptors', 'warn', 'fd_limit', 'Publishing a push fences the workspace and its copy together (%s descriptors), '
+                   'above the guest hard limit %s.' % (number(fence.get('publication_required_descriptors')), number(fence.get('hard_limit'))),
+                   'Operator action: raise the hard nofile limit to at least %s before pushing.' % number(fence.get('publication_required_descriptors')))
+    elif 'publication_verdict' in fence:
+        report.passed('workspace.publication_descriptors', 'ok', 'Push publication needs %s descriptors; within the hard limit.'
+                      % number(fence.get('publication_required_descriptors')))
+    return fence
 
 
 def build_parser():
     parser = argparse.ArgumentParser(prog='relay preflight', description='Check this desktop and a guest before using Relay. Exit 0 = ready, 1 = blocking problem, 2 = warnings only.')
-    parser.add_argument('--vm', default='relay-v0', metavar='NAME', help='SSH alias (or Lima instance) of the guest; default relay-v0')
+    parser.add_argument('--vm', default=None, metavar='NAME',
+                        help='SSH alias (or Lima instance) of the guest; default: RELAY_VM, the saved `relay vm use` profile, or relay-v0')
+    parser.add_argument('--workspace', metavar='ID', help='also count what the writer fence would pin for this workspace (read-only)')
     parser.add_argument('--json', action='store_true', help='print one JSON object instead of text')
     return parser
 
 
-def run_preflight(vm):
+WORKSPACE_CHECKS = ('workspace.fence_descriptors', 'workspace.fence_watches', 'workspace.publication_descriptors')
+
+
+def run_preflight(vm, workspace=None):
     version = cli_version()
     report = Report()
     check_local(report)
     ssh_ready = shutil.which('ssh') is not None
     target, values = check_alias(report, vm, ssh_ready)
     check_pinned(report, values)
+    resources = None
     if check_connect(report, target):
-        check_remote(report, target, version)
+        helper_ok = check_remote(report, target, version, vm)
+        if workspace:
+            if helper_ok:
+                resources = check_resources(report, *target, workspace)
+            else:
+                for check_id in WORKSPACE_CHECKS:
+                    report.skipped(check_id, 'the guest helper must pass its version check first.')
     else:
         for check_id in ('remote.python3', 'remote.git', 'remote.helper', 'remote.helper_list', 'remote.helper_version', 'remote.disk_free', 'workspaces.registered'):
             report.skipped(check_id, 'the guest is not reachable over SSH.')
-    return {'schema_version': 1, 'vm': vm, 'cli_version': version, 'status': report.status(), 'checks': report.checks}
+        if workspace:
+            for check_id in WORKSPACE_CHECKS:
+                report.skipped(check_id, 'the guest is not reachable over SSH.')
+    result = {'schema_version': 1, 'vm': vm, 'cli_version': version, 'status': report.status(), 'checks': report.checks}
+    if workspace:
+        result['workspace'] = workspace
+        result['resources'] = resources
+    return result
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
-    result = run_preflight(args.vm)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.workspace is not None and not WORKSPACE_RE.match(args.workspace):
+        parser.error('--workspace must be 16 lowercase hexadecimal characters (see relay workspaces)')
+    try:
+        args.vm = vm_profile.resolve_vm(args.vm)
+    except vm_profile.VmProfileError as exc:
+        if args.json:
+            print(json.dumps({'schema_version': 1, 'error': exc.code, 'message': exc.message, 'candidates': exc.candidates}))
+        else:
+            print('relay: %s: %s' % (exc.code, exc.message), file=sys.stderr)
+        return 1
+    result = run_preflight(args.vm, args.workspace)
     if args.json:
         print(json.dumps(result))
     else:

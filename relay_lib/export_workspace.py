@@ -27,8 +27,110 @@ else:
     import artifacts
 
 
-def error(code, message):
-    raise RuntimeError(code + ': ' + message)
+class RelayError(RuntimeError):
+    """A typed helper error. str() stays 'code: message' for older callers.
+
+    reason is an optional stable subcode and details holds safe numbers only
+    (counts and limits, never paths' contents or secrets). Both are emitted as
+    extra JSON keys, which older CLIs ignore.
+    """
+
+    def __init__(self, code, message, reason=None, details=None):
+        super().__init__(code + ': ' + message)
+        self.code, self.message, self.reason, self.details = code, message, reason, dict(details or {})
+
+
+def error(code, message, reason=None, details=None):
+    raise RelayError(code, message, reason, details)
+
+
+class Progress:
+    """Opt-in progress lines on stderr: ``RELAY_PROGRESS {json}``.
+
+    Enabled only when the client passes ``--progress`` after the action (older
+    helpers ignore extra arguments). Lines carry a phase name, counts, bytes,
+    elapsed seconds and the transfer ID; never paths, contents or secrets. A
+    heartbeat repeats the current state when nothing else was printed for 5 s,
+    so a long Git, encryption or copy step does not look hung. stdout is not
+    touched, so the JSON result stays byte-compatible.
+    """
+
+    PREFIX = b'RELAY_PROGRESS '
+    HEARTBEAT = 5.0
+    MIN_INTERVAL = 1.0
+
+    def __init__(self):
+        import threading
+        self.enabled = False
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self.start = time.monotonic()
+        self.state = {'phase': 'start'}
+        self.transfer_id = None
+        self._last = 0.0
+
+    def enable(self):
+        import threading
+        if self.enabled:
+            return
+        self.enabled = True
+        self.start = time.monotonic()
+        self._thread = threading.Thread(target=self._beat, name='relay-progress', daemon=True)
+        # The writer fence blocks SIGIO in the main thread and collects lease-break
+        # signals with sigtimedwait. A helper thread must never accept SIGIO (its
+        # default action terminates the process), so it starts with every signal
+        # blocked and inherits that mask.
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+        try:
+            self._thread.start()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+    def stop(self):
+        self._stop.set()
+
+    def transfer(self, transfer_id):
+        if isinstance(transfer_id, str) and re.fullmatch(r'[0-9a-f]{32}', transfer_id):
+            self.transfer_id = transfer_id
+
+    def phase(self, name, total=None, total_bytes=None):
+        if not self.enabled:
+            return
+        with self._lock:
+            self.state = {'phase': name, 'done': 0, 'bytes': 0}
+            if total is not None: self.state['total'] = int(total)
+            if total_bytes is not None: self.state['total_bytes'] = int(total_bytes)
+        self._emit('phase')
+
+    def advance(self, count=1, size=0):
+        if not self.enabled:
+            return
+        with self._lock:
+            self.state['done'] = self.state.get('done', 0) + count
+            self.state['bytes'] = self.state.get('bytes', 0) + size
+        if time.monotonic() - self._last >= self.MIN_INTERVAL:
+            self._emit('progress')
+
+    def _emit(self, event):
+        with self._lock:
+            now = time.monotonic()
+            record = dict(self.state, v=1, event=event, elapsed=round(now - self.start, 1))
+            if self.transfer_id: record['transfer_id'] = self.transfer_id
+            line = self.PREFIX + json.dumps(record, sort_keys=True, separators=(',', ':')).encode('ascii') + b'\n'
+            self._last = now
+            try:
+                os.write(2, line)  # one short write per line; atomic below PIPE_BUF
+            except OSError:
+                self.enabled = False
+
+    def _beat(self):
+        while not self._stop.wait(1.0):
+            if self.enabled and time.monotonic() - self._last >= self.HEARTBEAT:
+                self._emit('heartbeat')
+
+
+PROGRESS = Progress()
 
 
 def hash_staged_blob(root, stream):
@@ -259,6 +361,7 @@ def inspect(root, allow_parent_git=False):
             st = p.lstat()
             if not stat.S_ISREG(st.st_mode): error('unsupported_file', 'Symlinks and special files are not supported by this importer.')
             entries.append({'path': rel, 'type': 'file', 'size': st.st_size, 'mode': stat.S_IMODE(st.st_mode) & 0o777, 'sha256': sha(p)})
+            PROGRESS.advance(1, st.st_size)
     entries.sort(key=lambda e: e['path'])
     if next((entry.get('sha256') for entry in entries if entry['path'] == '.relayignore'), None) != policy:
         error('source_changed', 'Transfer policy changed during inventory.')
@@ -378,14 +481,19 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
     except BlockingIOError:
         lock.close()
         error('source_busy', 'Another capture is already in progress for this workspace.')
+    PROGRESS.phase('scan')
     before = inspect(root)
     transfer = uuid.uuid4().hex
+    PROGRESS.transfer(transfer)
     metadata = export_root / transfer
     target = Path(tempfile.mkdtemp(prefix='.capture-', dir=export_root))
     try:
         previous = {item['path']: item for item in against['entries']} if against else {}
         known = {item['oid'] for item in against['git']['index']} if against else set()
         files = target / 'files'; files.mkdir()
+        changed = [entry for entry in before[1] if previous.get(entry['path']) != entry]
+        PROGRESS.phase('capture', total=sum(entry['type'] == 'file' for entry in changed),
+                       total_bytes=sum(entry.get('size', 0) for entry in changed))
         for entry in before[1]:
             if previous.get(entry['path']) == entry:
                 continue
@@ -397,8 +505,10 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
                 with os.fdopen(os.open(src, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)), 'rb') as source, open(dest, 'xb') as out: shutil.copyfileobj(source, out)
                 os.chmod(dest, entry['mode'])
                 if sha(dest) != entry['sha256']: error('source_changed', 'Workspace changed during capture; pause writers and retry.')
+                PROGRESS.advance(1, entry['size'])
         meta = before[0]
         if meta['mode'].startswith('git_'):
+            PROGRESS.phase('stage', total=len(meta['index']))
             blobs = target / 'blobs'; blobs.mkdir()
             for item in meta['index']:
                 if item['oid'] in known:
@@ -410,8 +520,10 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
                     with blob.open('rb') as saved:
                         if saved.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
                             error('unsupported_git_state', 'Git LFS content is not supported.')
+                PROGRESS.advance()
             if include_history and meta['head']:
                 make_history_bundle(root, meta, target)
+        PROGRESS.phase('verify', total=sum(entry['type'] == 'file' for entry in before[1]))
         if inspect(root) != before: error('source_changed', 'Workspace changed during capture; pause writers and retry.')
         payload = []
         for path in sorted(target.rglob('*')):
@@ -422,6 +534,7 @@ def _capture_fenced(root, workspace_id, include_history, against, fence, recipie
         fence.check()
         raw = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
         (target / 'manifest.json').write_text(raw)
+        PROGRESS.phase('stage', total_bytes=sum(item['size'] for item in payload))  # encrypting the snapshot
         artifacts.ArtifactStore().seal('export-' + transfer, target, workspace=workspace_id,
                                        recipient=recipient, witness=hashlib.sha256(raw.encode()).hexdigest())
         fence.check()
@@ -542,6 +655,276 @@ def export_manifest(root, workspace_id, request):
     return result
 
 
+# Descriptors the helper may need beside the fence itself while it is held:
+# Git and age pipes, SQLite, locks, temporary files and directory scans.
+FENCE_FD_HEADROOM = 512
+
+
+def fence_entries(top, on_error=None):
+    """The writer fence's traversal, shared with the read-only budget count.
+
+    Yields (kind, path, lstat) in pre-order: 'directory' before its children
+    are listed (the fence watches it first, so later namespace changes are
+    seen), 'leave' after them, then 'file', 'symlink' or 'special'. A top that
+    is not a directory yields 'not_directory'. Children are listed with
+    os.listdir, so no directory descriptor stays open while descending.
+    Excluded directories (node_modules, .git, ...) are deliberately included:
+    see docs/writer-fence.md for why pruning them is unsound.
+    With on_error, an OSError is reported and that entry skipped (counting);
+    without it the error propagates (fencing).
+    """
+    try:
+        found = top.lstat()
+    except OSError as exc:
+        if on_error is None:
+            raise
+        on_error(exc)
+        return
+    if not stat.S_ISDIR(found.st_mode):
+        yield 'not_directory', top, found
+        return
+    yield from _fence_directory(top, found, on_error)
+
+
+def _fence_directory(path, found, on_error):
+    yield 'directory', path, found
+    try:
+        names = os.listdir(path)
+    except OSError as exc:
+        if on_error is None:
+            raise
+        on_error(exc)
+        names = []
+    for name in names:
+        child = path / name
+        try:
+            info = child.lstat()
+        except OSError as exc:
+            if on_error is None:
+                raise
+            on_error(exc)
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            yield from _fence_directory(child, info, on_error)
+        elif stat.S_ISREG(info.st_mode):
+            yield 'file', child, info
+        elif stat.S_ISLNK(info.st_mode):
+            yield 'symlink', child, info
+        else:
+            yield 'special', child, info
+    yield 'leave', path, found
+
+
+def _read_int(path):
+    try:
+        return int(Path(path).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _open_descriptors():
+    try:
+        return max(len(os.listdir('/proc/self/fd')) - 1, 0)
+    except OSError:
+        return 16
+
+
+def _limit(value):
+    import resource
+    return None if value == resource.RLIM_INFINITY else int(value)
+
+
+def fence_budget(roots, limit=None, seconds=None):
+    """Count what the writer fence would pin, without leases, locks or writes.
+
+    Returns safe numbers only: distinct regular-file inodes (one descriptor
+    each), directories (one inotify watch each), this process's RLIMIT_NOFILE,
+    descriptors already open, the required budget with headroom, inotify
+    limits, and the top-level directories holding the most files. limit and
+    seconds bound the traversal for preflight; the result is then 'truncated'.
+    """
+    import resource
+    started = time.monotonic()
+    inodes, heavy = set(), {}
+    counts = {'directories': 0, 'symlinks': 0, 'special_files': 0, 'unreadable': 0, 'entries': 0}
+    truncated = False
+
+    def skip(_exc):
+        counts['unreadable'] += 1
+
+    for index, root in enumerate(roots):
+        root = Path(root)
+        for kind, path, found in fence_entries(root, skip):
+            if kind == 'leave':
+                continue
+            counts['entries'] += 1
+            if kind == 'directory':
+                counts['directories'] += 1
+            elif kind == 'file':
+                identity = found.st_dev, found.st_ino
+                if identity not in inodes:
+                    inodes.add(identity)
+                    parts = path.relative_to(root).parts
+                    bucket = ('(other fenced root)' if index else
+                              '(top-level files)' if len(parts) == 1 else parts[0])
+                    heavy[bucket] = heavy.get(bucket, 0) + 1
+            elif kind == 'symlink':
+                counts['symlinks'] += 1
+            elif kind == 'special':
+                counts['special_files'] += 1
+            if (limit and counts['entries'] >= limit) or (seconds and time.monotonic() - started > seconds):
+                truncated = True
+                break
+        if truncated:
+            break
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    soft, hard = _limit(soft), _limit(hard)
+    opened = _open_descriptors()
+    required = len(inodes) + opened + FENCE_FD_HEADROOM
+    watches = _read_int('/proc/sys/fs/inotify/max_user_watches')
+    if soft is None or required <= soft:
+        verdict = 'ok'
+    elif hard is None or required <= hard:
+        verdict = 'raise'
+    else:
+        verdict = 'insufficient'
+    return {
+        'files': len(inodes), **counts, 'truncated': truncated,
+        'soft_limit': soft, 'hard_limit': hard, 'open_descriptors': opened,
+        'headroom': FENCE_FD_HEADROOM, 'required_descriptors': required, 'verdict': verdict,
+        'max_user_watches': watches, 'max_user_instances': _read_int('/proc/sys/fs/inotify/max_user_instances'),
+        'watch_verdict': 'insufficient' if watches is not None and counts['directories'] > watches else 'ok',
+        'heaviest': [{'path': name, 'files': count} for name, count in
+                     sorted(heavy.items(), key=lambda item: (-item[1], item[0]))[:3]],
+        'elapsed': round(time.monotonic() - started, 2),
+    }
+
+
+def _n(value):
+    return 'unlimited' if value is None else '{:,}'.format(value)
+
+
+def _heaviest(budget):
+    items = [f"{item['path']} ({item['files']:,} file{'' if item['files'] == 1 else 's'})" for item in budget.get('heaviest', [])]
+    return (' Largest directories: ' + ', '.join(items) + '.') if items else ''
+
+
+def _budget_details(budget, **extra):
+    keys = ('files', 'directories', 'soft_limit', 'hard_limit', 'open_descriptors', 'headroom',
+            'required_descriptors', 'max_user_watches', 'max_user_instances', 'heaviest')
+    details = {key: budget[key] for key in keys if budget and key in budget}
+    details.update(extra)
+    return details
+
+
+def ensure_fence_budget(budget):
+    """Fail fast before any lease, or raise this process's own soft limit.
+
+    Raising the soft RLIMIT_NOFILE up to the hard limit is an ordinary,
+    process-scoped operation: it needs no privilege, changes no shell startup
+    file and ends with the helper process. The hard limit is never touched.
+    """
+    import resource
+    if budget['watch_verdict'] == 'insufficient':
+        error('writer_unverified', (
+            f"Cannot fence the workspace: it has {_n(budget['directories'])} directories and the fence needs one inotify watch "
+            f"for each, but fs.inotify.max_user_watches is {_n(budget['max_user_watches'])} for all of this account's processes. "
+            "Next step: ask the VM operator to raise it (for example `sudo sysctl fs.inotify.max_user_watches=524288`, "
+            "persisted in /etc/sysctl.d/), or stop other file watchers, then retry."), 'inotify_watch_limit', _budget_details(budget))
+    if budget['verdict'] == 'insufficient':
+        error('writer_unverified', (
+            f"Cannot fence the workspace: it has {_n(budget['files'])} files to pin (one descriptor each), but this VM allows "
+            f"the helper at most {_n(budget['hard_limit'])} open files (hard nofile limit; soft {_n(budget['soft_limit'])}). "
+            f"The fence needs about {_n(budget['required_descriptors'])} ({_n(budget['open_descriptors'])} already open plus "
+            f"{_n(budget['headroom'])} headroom). No lease was taken." + _heaviest(budget) +
+            f" Next step: ask the VM operator to raise the hard nofile limit for this account to at least "
+            f"{_n(budget['required_descriptors'])} (for example in /etc/security/limits.d/ or LimitNOFILE= for a service). "
+            "Shell startup files need no change: the helper raises its own soft limit up to the hard limit."),
+            'fd_limit', _budget_details(budget))
+    if budget['verdict'] == 'raise':
+        _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = budget['required_descriptors'] if budget['hard_limit'] is None else min(budget['hard_limit'], budget['required_descriptors'])
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError):
+            error('writer_unverified', (
+                f"Cannot raise the helper's soft open-file limit from {_n(budget['soft_limit'])} to {_n(target)} for "
+                f"{_n(budget['files'])} files (hard limit {_n(budget['hard_limit'])}). No lease was taken. Next step: ask the VM "
+                "operator to check the account's nofile limits and fs.nr_open."), 'fd_limit', _budget_details(budget))
+        budget['raised_soft_limit'] = target
+
+
+def fence_failure(exc, step, budget, held=0):
+    """Turn an OSError raised while fencing into a typed, actionable error.
+
+    The top-level code stays 'writer_unverified' (or 'source_busy') so older
+    CLIs keep classifying it; 'reason' tells the cause apart.
+    """
+    import resource
+    number = exc.errno
+    budget = budget or {}
+
+    def value(key):
+        return _n(budget[key]) if key in budget else 'unknown'
+
+    progress = f" Pinned {held:,} of {value('files')} files."
+    details = _budget_details(budget, step=step, errno=errno.errorcode.get(number, str(number)), pinned=held)
+    if number in (errno.EAGAIN, errno.EBUSY):
+        error('source_busy', 'An external writer still has a workspace file open. Stop it and retry.')
+    soft_now = _limit(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+    # inotify_init1 runs before any file is pinned, so EMFILE there with
+    # descriptors to spare means the per-user instance limit, not ours.
+    if number == errno.EMFILE and step == 'monitor' and (soft_now is None or _open_descriptors() + 1 < soft_now):
+        error('writer_unverified', (
+            f"The per-user inotify instance limit (fs.inotify.max_user_instances = {value('max_user_instances')}) "
+            "is used up by other processes such as editors, language servers and dev-server watchers. Next step: close some of "
+            "them, or ask the VM operator to raise fs.inotify.max_user_instances, then retry."), 'inotify_instance_limit', details)
+    if number == errno.EMFILE:
+        error('writer_unverified', (
+            f"Ran out of file descriptors while fencing the workspace (soft limit {_n(soft_now)}, hard "
+            f"{value('hard_limit')}, estimated need {value('required_descriptors')})." + progress + _heaviest(budget) +
+            " Next step: the workspace probably grew while fencing; pause installs and builds, run `relay preflight --workspace ID` "
+            "to see the counts, and retry."), 'fd_limit', details)
+    if number == errno.ENFILE:
+        error('writer_unverified', (
+            "The VM's system-wide open-file table is full (fs.file-max)." + progress +
+            " Next step: stop other workloads on the VM or ask the operator to raise fs.file-max, then retry."),
+            'system_fd_limit', details)
+    if number == errno.ENOSPC and step == 'watch':
+        error('writer_unverified', (
+            f"The fence needs one inotify watch per directory ({value('directories')} directories) but "
+            f"fs.inotify.max_user_watches ({value('max_user_watches')}) is used up, including by other processes "
+            "of this account. Next step: stop other file watchers or ask the VM operator to raise fs.inotify.max_user_watches, "
+            "then retry."), 'inotify_watch_limit', details)
+    if number in (errno.EACCES, errno.EPERM) and step == 'lease':
+        error('writer_unverified', (
+            "Linux only lets a file's owner take the read lease the fence needs, and a workspace file is owned by another user "
+            "(often root or a container user)." + progress +
+            " Next step: on the VM, list them with `find WORKSPACE ! -user \"$(id -un)\"` and give them to the Relay account "
+            "(chown), then retry."), 'lease_not_owner', details)
+    if number in (errno.EACCES, errno.EPERM):
+        error('writer_unverified', (
+            f"Permission denied while fencing the workspace ({step})." + progress +
+            " Next step: make every file and directory in the workspace readable by the Relay account on the VM, then retry."),
+            'permission_denied', details)
+    if step == 'lease' and number in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOLCK):
+        error('writer_unverified', (
+            "This filesystem does not support file leases (for example NFS, some FUSE or overlay mounts), or leases are "
+            "disabled (fs.leases-enable = 0). Next step: keep workspaces on a local ext4, xfs or btrfs filesystem, or ask "
+            "the operator to enable leases."), 'lease_unsupported', details)
+    if step == 'watch' and number in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+        error('writer_unverified', (
+            "This filesystem does not support inotify directory watches. Next step: keep workspaces on a local ext4, xfs or "
+            "btrfs filesystem."), 'filesystem_unsupported', details)
+    if number in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ESTALE):
+        error('writer_unverified', (
+            "A path disappeared or changed type while establishing the writer fence." + progress +
+            " Next step: pause writers (builds, package installs, dev servers) and retry."), 'changed', details)
+    error('writer_unverified', (
+        f"Could not fence the workspace ({errno.errorcode.get(number, number)} during {step})." + progress +
+        " Next step: run `relay preflight --workspace ID` and check filesystem support and permissions."), 'unknown', details)
+
+
 class WriterFence:
     """Linux inode leases plus namespace monitoring for a short verification window."""
 
@@ -562,9 +945,17 @@ class WriterFence:
         import ctypes
         self.notify = None
         self.mask = None
+        self.budget = None
         if not sys.platform.startswith('linux') or not hasattr(fcntl, 'F_SETLEASE'):
-            error('writer_unverified', 'This VM cannot verify writer quiescence; use a supported Linux filesystem.')
+            error('writer_unverified', 'This VM cannot verify writer quiescence; use a supported Linux filesystem.',
+                  'lease_unsupported')
         try:
+            # Count with the same traversal the fence uses, then size this
+            # process's own descriptor budget before taking any lease.
+            self.budget = fence_budget(self.roots)
+            ensure_fence_budget(self.budget)
+            resumed = PROGRESS.state.get('phase')
+            PROGRESS.phase('fence', total=self.budget['files'])
             self.mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
             libc = ctypes.CDLL(None, use_errno=True)
             self.watch = libc.inotify_add_watch
@@ -572,58 +963,64 @@ class WriterFence:
             self.notify = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
             if self.notify < 0:
                 self.notify = None
-                error('writer_unverified', 'Could not start the filesystem writer monitor.')
+                fence_failure(OSError(ctypes.get_errno(), 'inotify_init1'), 'monitor', self.budget)
             for root in self.roots:
                 self._pin(root, root=True)
             self.check()
+            if resumed not in (None, 'start', 'fence'):
+                PROGRESS.phase(resumed)
             return self
         except BaseException:
             self.__exit__()
             raise
 
-    def _pin(self, path, *, root=False):
+    def _pin(self, top, *, root=False):
         import ctypes
+        step = 'scan'
         try:
-            found = path.lstat()
-            if stat.S_ISDIR(found.st_mode):
-                # IN_ONLYDIR and IN_DONT_FOLLOW reject a replaced entry.
-                watch = self.watch(self.notify, os.fsencode(path), self._WATCH | 0x01000000 | 0x02000000)
-                if watch < 0:
-                    raise OSError(ctypes.get_errno(), 'inotify_add_watch')
-                if watch in self.watches:
-                    error('writer_unverified', 'A repeated directory identity cannot be fenced.')
-                identity = found.st_dev, found.st_ino
-                self.watches.add(watch)
-                if root:
-                    self.root_watches.add(watch)
-                    self.expected_roots[path] = tuple(map(str, identity))
-                for child in path.iterdir():
-                    self._pin(child)
-                if tuple(map(int, directory_identity(path))) != identity:
-                    error('writer_unverified', 'A directory changed while establishing the writer fence.')
-            elif root:
-                error('writer_unverified', 'A workspace root is no longer a directory.')
-            elif stat.S_ISREG(found.st_mode):
-                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-                try:
-                    opened = os.fstat(fd)
-                    identity = found.st_dev, found.st_ino
-                    if identity != (opened.st_dev, opened.st_ino) or not stat.S_ISREG(opened.st_mode):
-                        error('writer_unverified', 'A file changed while establishing the writer fence.')
-                    if identity not in self.fds:
-                        fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
-                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-                        self.fds[identity] = fd
-                        fd = None
-                finally:
-                    if fd is not None:
-                        os.close(fd)
-            elif not stat.S_ISLNK(found.st_mode):
-                error('writer_unverified', 'A special file cannot be fenced. Stop its service and take an application backup.')
+            for kind, path, found in fence_entries(top):
+                if kind == 'directory':
+                    step = 'watch'
+                    # IN_ONLYDIR and IN_DONT_FOLLOW reject a replaced entry.
+                    watch = self.watch(self.notify, os.fsencode(path), self._WATCH | 0x01000000 | 0x02000000)
+                    if watch < 0:
+                        raise OSError(ctypes.get_errno(), 'inotify_add_watch')
+                    if watch in self.watches:
+                        error('writer_unverified', 'A repeated directory identity cannot be fenced.', 'changed')
+                    self.watches.add(watch)
+                    if root and path == top:
+                        self.root_watches.add(watch)
+                        self.expected_roots[path] = tuple(map(str, (found.st_dev, found.st_ino)))
+                elif kind == 'leave':
+                    step = 'scan'
+                    if tuple(map(int, directory_identity(path))) != (found.st_dev, found.st_ino):
+                        error('writer_unverified', 'A directory changed while establishing the writer fence.', 'changed')
+                elif kind == 'not_directory':
+                    error('writer_unverified', 'A workspace root is no longer a directory.', 'changed')
+                elif kind == 'file':
+                    step = 'open'
+                    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        opened = os.fstat(fd)
+                        identity = found.st_dev, found.st_ino
+                        if identity != (opened.st_dev, opened.st_ino) or not stat.S_ISREG(opened.st_mode):
+                            error('writer_unverified', 'A file changed while establishing the writer fence.', 'changed')
+                        if identity not in self.fds:
+                            step = 'lease'
+                            fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
+                            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                            self.fds[identity] = fd
+                            fd = None
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                    PROGRESS.advance()
+                    step = 'scan'
+                elif kind == 'special':
+                    error('writer_unverified', 'A special file cannot be fenced. Stop its service and take an application backup.',
+                          'special_file')
         except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EBUSY):
-                error('source_busy', 'An external writer still has a workspace file open. Stop it and retry.')
-            error('writer_unverified', 'Could not fence the workspace. Check filesystem support, permissions, and descriptor limits.')
+            fence_failure(exc, step, self.budget, held=len(self.fds))
 
     def check(self, *, exchanged=False):
         moved = set()
@@ -1262,7 +1659,9 @@ def _publish_tree(root, directory, state_path, state, base, proposed, build, *, 
         error('recovery_required', 'This handoff is rolling back or was aborted. Inspect or finish rollback.')
     _assert_exchange_paths(root, directory)
     if 'exchange' not in state:
+        PROGRESS.phase('verify')
         _verify_tree(root, base)
+        PROGRESS.phase('stage')  # copying and building the candidate tree
         original = list(directory_identity(root))
         digest = _tree_fingerprint(root)
         # Before recording identities, only scratch data can exist at this path.
@@ -1284,6 +1683,7 @@ def _publish_tree(root, directory, state_path, state, base, proposed, build, *, 
     side = _exchange_side(root, candidate, record)
     if side == 'original' and transfer is not None:
         _push_assert_idle(root)
+    PROGRESS.phase('publish')
     with (WriterFence(root, candidate) if transfer is not None else nullcontext()) as fence:
         _check_exchange(root, candidate, record, side)
         _authorize_exchange(root, transfer, record)
@@ -1376,6 +1776,7 @@ def batch_apply(root, workspace_id, request):
         elif 'exchange' not in state and state['phase'] == 'building':
             verify_incoming(directory, state['operations'])
         def acknowledge(fence):
+            PROGRESS.phase('checkpoint')
             with checkpoint_fence(workspace_id, fence):
                 current = checkpoint(root, workspace_id, dict(endpoint, action='commit', transfer_id=transfer))
             if current != {'checkpoint': proposed, 'pending': None}:
@@ -2042,6 +2443,153 @@ def dispatch_handoff(root, workspace_id, action, request):
 
 # Keep in step with package.json; relay preflight compares it with the CLI.
 HELPER_VERSION = '0.1.0-alpha.0'
+# Bump when the CLI must refuse older helpers (a behaviour fix the CLI relies
+# on, or a request/response change). Protocol 2: typed fence diagnostics with a
+# process-scoped descriptor budget, the unbuffered staged-blob fix (#39),
+# progress lines, resources, selftest and release identity. Helpers before
+# this report no protocol and are treated as protocol 1.
+HELPER_PROTOCOL = 2
+# Oldest CLI protocol this helper still serves (the CLI sends its own).
+MIN_CLI_PROTOCOL = 1
+HELPER_CAPABILITIES = ('fence_diagnostics', 'fence_budget', 'hash_staged_blob_unbuffered', 'progress',
+                       'release_identity', 'resources', 'selftest')
+# VM-side state formats this helper reads and writes.
+STATE_SCHEMA = {'sessions_db': 3, 'publication_journal': 2, 'checkpoint': 1, 'export_manifest': 1}
+# Files that make up the helper; their digests identify the running build.
+HELPER_FILES = ('relay_lib/export_workspace.py', 'relay_lib/artifacts.py', 'deploy/relay-handoff')
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def helper_identity():
+    """What the CLI needs to refuse a stale or altered helper before any work."""
+    embedded = '__file__' not in globals()
+    data = {'schema_version': 1, 'helper_version': HELPER_VERSION, 'helper_protocol': HELPER_PROTOCOL,
+            'min_cli_protocol': MIN_CLI_PROTOCOL, 'capabilities': list(HELPER_CAPABILITIES),
+            'state_schema': STATE_SCHEMA, 'embedded': embedded}
+    if embedded:
+        data['release'] = {'integrity': 'embedded'}
+        return data
+    root = Path(__file__).resolve().parent.parent
+    files = {}
+    for name in HELPER_FILES:
+        try:
+            files[name] = _file_digest(root / name)
+        except OSError:
+            files[name] = None
+    data['files_sha256'] = files
+    release = {'root': str(root), 'integrity': 'unverified', 'git_sha': None, 'version': None, 'manifest_sha256': None}
+    manifest_path = root / 'release-manifest.json'
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError:
+        raw = None
+    if raw is not None:
+        release['manifest_sha256'] = hashlib.sha256(raw).hexdigest()
+        try:
+            manifest = json.loads(raw)
+            listed = manifest['files']
+            release.update(git_sha=manifest.get('git_sha'), version=manifest.get('version'),
+                           helper_protocol=manifest.get('helper_protocol'))
+            mismatched = []
+            for name, expected in sorted(listed.items()):
+                if '..' in name.split('/') or name.startswith('/'):
+                    raise ValueError('unsafe manifest path')
+                try:
+                    actual = files[name] if name in files else _file_digest(root / name)
+                except OSError:
+                    actual = None
+                if actual != expected:
+                    mismatched.append(name)
+            if manifest.get('helper_protocol') not in (None, HELPER_PROTOCOL) or manifest.get('version') not in (None, HELPER_VERSION):
+                mismatched.append('release-manifest.json')
+            release['integrity'] = 'mismatch' if mismatched else 'verified'
+            if mismatched:
+                release['mismatched'] = mismatched[:10]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            release['integrity'] = 'mismatch'
+            release['mismatched'] = ['release-manifest.json']
+    data['release'] = release
+    entry = os.environ.get('RELAY_HANDOFF_ENTRY')
+    if entry and os.path.isabs(entry):
+        data['entrypoint'] = entry
+    return data
+
+
+def selftest():
+    """Side-effect-free health check of this helper build (used before switching to it).
+
+    Runs the issue #39 regression through this build's hash_staged_blob in a
+    private temporary repository, and reports whether leases work there.
+    """
+    checks = {}
+    with tempfile.TemporaryDirectory(prefix='relay-selftest-') as scratch:
+        scratch = Path(scratch)
+        repo = scratch / 'repo'
+        repo.mkdir()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0')
+        initialized = subprocess.run(['git', 'init', '-q', '--object-format=sha1', str(repo)], env=clean,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if initialized.returncode:
+            error('selftest_failed', 'git init failed in a temporary directory.')
+        data = b'relay helper selftest: staged blob longer than the 43-byte LFS probe\n' * 64
+        blob = scratch / 'blob'
+        blob.write_bytes(data)
+        with os.fdopen(os.open(blob, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            stream.read(43)  # the same probe prepare_git_index performs before hashing
+            try:
+                oid = hash_staged_blob(repo, stream)
+            except RuntimeError as exc:
+                error('selftest_failed', 'hash_staged_blob failed (issue #39 regression): ' + str(exc)[:200])
+        expected = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+        if oid != expected:
+            error('selftest_failed', 'hash_staged_blob returned the wrong object ID (issue #39 regression).')
+        checks['hash_staged_blob'] = 'ok'
+        fenced = scratch / 'fenced'
+        fenced.mkdir()
+        (fenced / 'file').write_bytes(b'x')
+        try:
+            with WriterFence(fenced) as fence:
+                fence.check()
+            checks['writer_fence'] = 'ok'
+        except RelayError as exc:
+            checks['writer_fence'] = exc.reason or exc.code  # informational: /tmp may differ from workspaces
+    return {'schema_version': 1, 'status': 'ok', 'helper_protocol': HELPER_PROTOCOL, 'checks': checks}
+
+
+def resources(root, workspace_id):
+    """Read-only count of what a capture or publication fence would pin."""
+    PROGRESS.phase('scan')
+    budget = fence_budget(_capture_roots(root), limit=2_000_000, seconds=60)
+    # Publication fences the live tree and its full candidate copy together.
+    publication = 2 * budget['files'] + budget['open_descriptors'] + FENCE_FD_HEADROOM
+    hard = budget['hard_limit']
+    budget['publication_required_descriptors'] = publication
+    budget['publication_verdict'] = ('ok' if budget['soft_limit'] is None or publication <= budget['soft_limit'] else
+                                     'raise' if hard is None or publication <= hard else 'insufficient')
+    return {'schema_version': 1, 'workspace_id': workspace_id, 'fence': budget}
+
+
+def _request_transfer(request):
+    if not isinstance(request, dict):
+        return None
+    proposed = request.get('proposed')
+    checkpoint_request = request.get('checkpoint')
+    return (request.get('transfer_id') or (proposed.get('transfer_id') if isinstance(proposed, dict) else None)
+            or (checkpoint_request.get('transfer_id') if isinstance(checkpoint_request, dict) else None))
+
+
+def _load_request():
+    request = json.load(sys.stdin)
+    PROGRESS.transfer(_request_transfer(request))
+    return request
 
 
 def main():
@@ -2051,6 +2599,8 @@ def main():
             rules = read_policy(Path(action))[1]
             print(json.dumps([relayignore_disposition(path, rules) for path in sys.argv[3:]]))
             return
+        if '--progress' in sys.argv[3:]:
+            PROGRESS.enable()
         controller = controller_directory()
         if '__file__' not in globals() and ((controller / 'sessions-required').exists() or (controller / 'sessions/sessions.sqlite').exists()):
             # Do not let a desktop-supplied helper choose the policy on a managed VM.
@@ -2061,18 +2611,26 @@ def main():
             print(json.dumps({'schema_version': 1, 'workspaces': [{'id': hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16], 'name': root.name} for root in workspace_roots()]}, ensure_ascii=True))
             return
         if action == 'version':
-            print(json.dumps({'schema_version': 1, 'helper_version': HELPER_VERSION}, ensure_ascii=True))
+            print(json.dumps(helper_identity(), ensure_ascii=True))
+            return
+        if action == 'selftest':
+            print(json.dumps(selftest(), ensure_ascii=True))
             return
         root = resolve_workspace(workspace_id)
         if action in ('git_begin', 'git_apply', 'git_ack_push', 'git_prepare_pull', 'git_ack_pull', 'batch_begin', 'batch_apply', 'push_one', 'checkpoint', 'git_rollback', 'batch_rollback'):
-            request = json.load(sys.stdin)
+            request = _load_request()
+            PROGRESS.phase({'git_apply': 'publish', 'batch_apply': 'publish', 'push_one': 'publish', 'git_begin': 'stage',
+                            'batch_begin': 'stage', 'git_rollback': 'publish', 'batch_rollback': 'publish'}.get(action, 'checkpoint'))
             result = (checkpoint(root, workspace_id, request) if action == 'checkpoint' and request.get('action') == 'get'
                       else dispatch_handoff(root, workspace_id, action, request))
         elif action in ('batch_inspect', 'git_inspect'):
-            result = inspect_push(root, workspace_id, json.load(sys.stdin), git=action == 'git_inspect')
+            result = inspect_push(root, workspace_id, _load_request(), git=action == 'git_inspect')
         elif action == 'export_manifest':
-            result = export_manifest(root, workspace_id, json.load(sys.stdin))
+            result = export_manifest(root, workspace_id, _load_request())
+        elif action == 'resources':
+            result = resources(root, workspace_id)
         elif action in ('preview', 'git_preview'):
+            PROGRESS.phase('scan')
             if action == 'git_preview':
                 direct_git_directory(root)
             git, entries, exclusions = inspect(root)
@@ -2123,8 +2681,15 @@ def main():
         message = str(exc)
         code, sep, detail = message.partition(': ')
         if not sep: code, detail = 'capture_failed', 'Capture failed; check permissions, disk space and dependencies.'
-        print(json.dumps({'error': code, 'message': detail}, ensure_ascii=True))
+        reply = {'error': code, 'message': detail}
+        if isinstance(exc, RelayError) and exc.reason:
+            reply.update(reason=exc.reason, details=exc.details)
+        if PROGRESS.transfer_id:
+            reply['transfer_id'] = PROGRESS.transfer_id
+        print(json.dumps(reply, ensure_ascii=True))
         sys.exit(1)
+    finally:
+        PROGRESS.stop()
 
 
 if __name__ == '__main__': main()

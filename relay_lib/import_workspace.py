@@ -8,17 +8,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from relay_lib.publication import publish_noreplace
-from relay_lib import artifacts, export_workspace, update_workspace
+from relay_lib import artifacts, export_workspace, helper_release, progress, update_workspace, vm_profile
 
 def embedded_helper():
     def encoded(name):
@@ -32,15 +34,58 @@ def embedded_helper():
 
 
 HELPER = embedded_helper()
+# Actions allowed before the helper handshake: the handshake itself, and the
+# read-only workspace list (so `relay workspaces` still works on a stale VM).
+HANDSHAKE_EXEMPT = ('version', 'list')
+_verified_helpers = {}
+_last_vm = None
 
 
-def fail(args, code, message):
+class RemoteError(ValueError):
+    """A helper error reply. str() stays 'code: message' for existing callers."""
+
+    def __init__(self, code, message, reason=None, details=None, transfer_id=None, phase=None):
+        super().__init__(code + ': ' + message)
+        self.code, self.message, self.reason = code, message, reason
+        self.details = details if isinstance(details, dict) else {}
+        self.transfer_id, self.phase = transfer_id, phase
+
+
+def fail(args, code, message, **extra):
     data = {'schema_version': 1, 'error': code, 'message': message}
-    print(json.dumps(data) if args.json else 'relay: ' + code + ': ' + message, file=sys.stdout if args.json else sys.stderr)
+    data.update({key: value for key, value in extra.items() if value is not None})
+    if args.json:
+        print(json.dumps(data))
+    else:
+        print('relay: ' + code + ': ' + message, file=sys.stderr)
+        if extra.get('next'):
+            print('relay: ' + extra['next'], file=sys.stderr)
     return 1
 
 
+def error_extra(exc, transfer_id=None, resume=None):
+    """Typed fields for a failed command: reason, safe details, transfer ID, resume command."""
+    extra = {}
+    if isinstance(exc, RemoteError):
+        if exc.reason:
+            extra.update(reason=exc.reason, details=exc.details)
+        elif exc.details:
+            extra['details'] = exc.details
+        transfer_id = transfer_id or exc.transfer_id
+        phase = exc.phase
+    else:
+        phase = None
+    if transfer_id:
+        extra['transfer_id'] = transfer_id
+    if resume:
+        extra['resume'] = resume
+        extra['next'] = progress.failure_summary(transfer_id, resume, phase)
+    return extra
+
+
 def ssh_command(vm):
+    global _last_vm
+    _last_vm = vm
     config = Path.home() / '.lima' / vm / 'ssh.config'
     ssh = ['ssh']
     host = vm
@@ -53,8 +98,8 @@ def ssh_command(vm):
     return ssh, host
 
 
-def remote_command(workspace, action):
-    arguments = ' ' + shlex.quote(workspace) + ' ' + shlex.quote(action)
+def remote_command(workspace, action, extra=()):
+    arguments = ' ' + shlex.quote(workspace) + ' ' + shlex.quote(action) + ''.join(' ' + shlex.quote(item) for item in extra)
     command = 'python3 -c ' + shlex.quote(HELPER) + arguments
     # A non-default controller must use the same guard database and registry as
     # its PWA. Require the full configuration together to avoid partial routing.
@@ -85,15 +130,142 @@ def remote_command(workspace, action):
     return command
 
 
+def embedded_release_tool():
+    source = Path(__file__).resolve().with_name('helper_release.py').read_bytes()
+    return ('import base64, zlib; '
+            f'exec(zlib.decompress(base64.b64decode({base64.b64encode(zlib.compress(source)).decode("ascii")!r})))')
+
+
+def release_tool_command(*arguments):
+    """Run helper_release.py on the VM from this CLI's copy (works with a stale helper)."""
+    return 'python3 -c ' + shlex.quote(embedded_release_tool()) + ''.join(' ' + shlex.quote(item) for item in arguments)
+
+
+def helper_link_arguments():
+    installed = os.environ.get('RELAY_REMOTE_HELPER')
+    return ('--link', installed) if installed else ()
+
+
+def repair_command(release=None):
+    vm = _last_vm or 'VM'
+    return 'relay setup-host --vm %s --upgrade-helper %s --yes' % (shlex.quote(vm), shlex.quote(release) if release else 'RELEASE_DIR')
+
+
+def _stale_helper(ssh, host, identity):
+    protocol = identity.get('helper_protocol') if 'error' not in identity else None
+    version = identity.get('helper_version') if isinstance(identity.get('helper_version'), str) else 'unknown'
+    version = re.sub(r'[^0-9A-Za-z.+_-]', '?', version)[:40]  # reported by the VM; keep terminal-safe
+    found = []
+    try:
+        done = subprocess.run([*ssh, host, release_tool_command('status', '--json', *helper_link_arguments())],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        status = json.loads(done.stdout)
+        found = [item['release'] for item in status.get('candidates', [])
+                 if isinstance(item.get('helper_protocol'), int) and item['helper_protocol'] >= helper_release.MIN_HELPER_PROTOCOL
+                 and not item.get('current') and isinstance(item.get('release'), str)
+                 and re.fullmatch(r'/[0-9A-Za-z._/@+-]{1,255}', item['release'])][:3]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass
+    repair = repair_command(found[0] if found else None)
+    vm = shlex.quote(_last_vm or 'VM')
+    message = ('The VM helper is older than this CLI (helper protocol %s, version %s; this CLI needs protocol %d or newer). '
+               'It was refused before any capture, staging or publication. Repair: %s'
+               % (protocol if isinstance(protocol, int) else 'none', version, helper_release.MIN_HELPER_PROTOCOL, repair))
+    if not found:
+        message += (' where RELEASE_DIR is a Relay release on the VM that matches this CLI (list them with: '
+                    'relay setup-host --vm %s --helper-status).' % vm)
+    return RemoteError('helper_upgrade_required', message, 'stale_helper',
+                       {'helper_protocol': protocol if isinstance(protocol, int) else None,
+                        'required_protocol': helper_release.MIN_HELPER_PROTOCOL, 'repair': repair, 'candidates': found})
+
+
+def ensure_helper(ssh, host):
+    """Handshake once per helper: refuse a stale or altered helper before any work."""
+    command = remote_command('_', 'version')
+    key = (tuple(ssh), host, command)
+    if key in _verified_helpers:
+        return _verified_helpers[key]
+    done = subprocess.run([*ssh, host, command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        identity = json.loads(done.stdout)
+    except ValueError:
+        raise ValueError('Could not obtain a response over SSH; check connectivity and remote Python and Git.') from None
+    if not isinstance(identity, dict):
+        identity = {'error': 'invalid_reply'}
+    if identity.get('error') in ('helper_upgrade_required', 'source_busy'):
+        raise RemoteError(identity['error'], str(identity.get('message', 'Remote operation failed.')))
+    protocol = identity.get('helper_protocol')
+    if 'error' in identity or not isinstance(protocol, int) or protocol < helper_release.MIN_HELPER_PROTOCOL:
+        raise _stale_helper(ssh, host, identity)
+    needed = identity.get('min_cli_protocol')
+    if isinstance(needed, int) and needed > helper_release.CLI_PROTOCOL:
+        raise RemoteError('cli_upgrade_required', 'The VM helper needs a newer Relay CLI (CLI protocol %d or newer; this CLI '
+                          'speaks %d). Update the CLI before transferring.' % (needed, helper_release.CLI_PROTOCOL), 'cli_too_old')
+    release = identity.get('release') if isinstance(identity.get('release'), dict) else {}
+    if release.get('integrity') == 'mismatch':
+        mismatched = [name for name in release.get('mismatched', []) if isinstance(name, str)][:5]
+        raise RemoteError('helper_upgrade_required', 'The VM helper files differ from their release manifest (%s), so the '
+                          'running code is not the release it claims. Repair: %s'
+                          % (', '.join(mismatched) or 'unreadable manifest', repair_command()), 'release_integrity',
+                          {'mismatched': mismatched, 'repair': repair_command()})
+    _verified_helpers[key] = identity
+    return identity
+
+
+def _run_helper(ssh, host, command, request):
+    """Run one helper call; stream its stderr progress while collecting stdout."""
+    renderer = progress.Renderer()
+    read_fd, write_fd = os.pipe()
+    try:
+        process = subprocess.Popen([*ssh, host, command], stdout=subprocess.PIPE, stderr=write_fd,
+                                   stdin=subprocess.PIPE if request is not None else None)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+
+    def pump():
+        with os.fdopen(read_fd, 'rb') as stream:
+            for line in stream:
+                renderer.feed(line)
+
+    reader = threading.Thread(target=pump, name='relay-helper-stderr', daemon=True)
+    reader.start()
+    try:
+        output, _ = process.communicate(input=json.dumps(request).encode() if request is not None else None)
+    finally:
+        # An SSH ControlPersist master can inherit stderr and keep it open; do not wait on it.
+        reader.join(timeout=5)
+        renderer.finish()
+    return process.returncode, output, renderer
+
+
 def remote(ssh, host, workspace, action, request=None):
     if action in ('capture', 'git_capture'):
         request = dict(request or {}, recipient=artifacts.ArtifactStore().recipient())
-    command = remote_command(workspace, action)
-    result = subprocess.run([*ssh, host, command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, input=json.dumps(request).encode() if request is not None else None)
-    try: data = json.loads(result.stdout)
+    if action not in HANDSHAKE_EXEMPT:
+        ensure_helper(ssh, host)
+    command = remote_command(workspace, action, () if progress.mode() == 'off' else ('--progress',))
+    returncode, output, renderer = _run_helper(ssh, host, command, request)
+    try: data = json.loads(output)
     except ValueError: raise ValueError('Could not obtain a response over SSH; check connectivity and remote Python and Git.')
-    if result.returncode or 'error' in data: raise ValueError(data.get('error', 'remote_error') + ': ' + data.get('message', 'Remote operation failed.'))
+    if returncode or 'error' in data:
+        phase = renderer.last['phase'] if renderer.last else None
+        raise RemoteError(str(data.get('error', 'remote_error')), str(data.get('message', 'Remote operation failed.')),
+                          data.get('reason') if isinstance(data.get('reason'), str) else None, data.get('details'),
+                          data.get('transfer_id') or renderer.transfer_id, phase)
     return data
+
+
+def resource_report(ssh, host, workspace):
+    """Read-only fence budget for a workspace (no leases, locks or writes on the VM)."""
+    try:
+        return remote(ssh, host, workspace, 'resources')['fence']
+    except (KeyError, TypeError):
+        return {'available': False, 'error': 'invalid_reply'}
+    except RemoteError as exc:
+        return {'available': False, 'error': exc.code}
 
 
 def download_export(ssh, host, state, stage, message):
@@ -358,6 +530,8 @@ def abort_import(args, state_file):
     with import_lock(state_file):
         archived = state_file.with_name(args.abort_import + '.aborted.json')
         state = json.loads((state_file if state_file.exists() else archived).read_text())
+        if args.vm is None:
+            args.vm = state['vm']  # the VM recorded with the transfer
         if state['vm'] != args.vm or state['manifest']['transfer_id'] != args.abort_import:
             raise ValueError('Transfer identity or VM does not match.')
         if state_file.exists():
@@ -370,14 +544,32 @@ def abort_import(args, state_file):
         return 0
 
 
+# Helper error codes reported as themselves; anything else becomes import_failed.
+KNOWN_CODES = ('workspace_not_found', 'unsupported_git_state', 'unsupported_policy', 'invalid_policy', 'policy_mismatch',
+               'excluded_tracked_file', 'unsupported_file', 'source_changed', 'source_busy', 'writer_unverified',
+               'writer_conflict', 'permission_denied', 'secret_detected', 'scan_limit', 'helper_upgrade_required',
+               'cli_upgrade_required')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='relay pull')
     parser.add_argument('--workspace'); parser.add_argument('--into'); parser.add_argument('--name'); parser.add_argument('--resume'); parser.add_argument('--abort-import')
     parser.add_argument('--update', action='store_true'); parser.add_argument('--resume-update'); parser.add_argument('--inspect-update'); parser.add_argument('--abort-update')
-    parser.add_argument('--vm', default='relay-v0'); parser.add_argument('--dry-run', action='store_true'); parser.add_argument('--json', action='store_true'); parser.add_argument('--list', action='store_true')
+    parser.add_argument('--vm', default=None, help='SSH alias of the VM (default: RELAY_VM, the saved `relay vm use` profile, or a relay-v0 Host block)')
+    parser.add_argument('--dry-run', action='store_true'); parser.add_argument('--json', action='store_true'); parser.add_argument('--list', action='store_true')
     parser.add_argument('--commit')
     parser.add_argument('--expect', metavar='PLAN_ID', help='reject changes since a Git dry run')
+    parser.add_argument('--progress-json', action='store_true',
+                        help='write the VM helper progress records to stderr as JSON lines (same as RELAY_PROGRESS=json)')
     args = parser.parse_args(argv)
+    if args.progress_json:
+        os.environ['RELAY_PROGRESS'] = 'json'
+    # A resume or abort reuses the VM recorded with the transfer when --vm is omitted.
+    if args.vm is None and not (args.resume or args.abort_import):
+        try:
+            args.vm = vm_profile.resolve_vm(None)
+        except vm_profile.VmProfileError as exc:
+            return fail(args, exc.code, exc.message, candidates=exc.candidates)
     if (args.commit or args.expect) and not args.update:
         parser.error('--commit and --expect require --update')
     if args.abort_import is not None:
@@ -389,7 +581,7 @@ def main(argv=None):
         try:
             return abort_import(args, state_file)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            return fail(args, 'abort_failed', str(exc))
+            return fail(args, 'abort_failed', str(exc), **error_extra(exc, args.abort_import))
     if args.inspect_update or args.abort_update:
         if sum(bool(x) for x in (args.inspect_update, args.abort_update, args.resume_update, args.workspace, args.into, args.name, args.resume, args.update, args.dry_run, args.list)) != 1: parser.error('inspect/abort cannot be combined with other transfer options')
         try: return update_workspace.manage(args, sys.modules[__name__])
@@ -419,19 +611,25 @@ def main(argv=None):
         try:
             if receipt_file.is_file():
                 receipt = json.loads(receipt_file.read_text())
+                if args.vm is None: args.vm = receipt['vm']
                 if receipt['vm'] != args.vm: raise ValueError('VM does not match the recorded transfer.')
                 print(json.dumps(receipt, ensure_ascii=True, indent=None if args.json else 2)); return 0
             state = json.loads(state_file.read_text())
+            if args.vm is None: args.vm = state['vm']
             if state['vm'] != args.vm or state['manifest']['transfer_id'] != args.resume: raise ValueError('Transfer identity or VM does not match.')
             return finish_transfer(args, state, state_file)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            return fail(args, 'resume_failed', str(exc))
+            resume = 'relay pull --resume %s%s' % (args.resume, ' --vm ' + shlex.quote(args.vm) if args.vm else '')
+            return fail(args, 'resume_failed', str(exc), **error_extra(exc, args.resume, resume))
     if not args.workspace or not args.into: parser.error('--workspace and --into are required')
     if len(args.workspace) != 16 or any(c not in '0123456789abcdef' for c in args.workspace): parser.error('workspace ID must be 16 lowercase hexadecimal characters')
     parent = Path(args.into).expanduser()
     if not parent.is_dir(): return fail(args, 'invalid_destination', 'Destination parent must be an existing directory.')
     parent = parent.resolve()
     if args.name and (args.name in ('.', '..') or '/' in args.name or '\0' in args.name): parser.error('--name must be one safe filename component')
+    transfer = None
+    retry = 'relay pull --workspace %s --into %s%s --vm %s' % (args.workspace, shlex.quote(str(parent)),
+                                                             ' --name ' + shlex.quote(args.name) if args.name else '', shlex.quote(args.vm))
     try:
         ssh, host = ssh_command(args.vm)
         preview = remote(ssh, host, args.workspace, 'preview')
@@ -441,6 +639,10 @@ def main(argv=None):
         preview['destination'] = str(destination)
         if os.path.lexists(destination): preview['blockers'].append('destination_exists')
         if args.dry_run:
+            # Read-only: what the capture fence would pin against the VM's limits.
+            preview['resources'] = resource_report(ssh, host, args.workspace)
+            if preview['resources'].get('verdict') == 'insufficient' or preview['resources'].get('watch_verdict') == 'insufficient':
+                preview['blockers'].append('writer_fence_limits')
             print(json.dumps(preview, ensure_ascii=True, indent=None if args.json else 2)); return 0
         if preview['blockers']: return fail(args, 'destination_exists', 'Destination already exists; use --name to choose another.')
         print('relay: pause independent writers while capturing the workspace', file=sys.stderr)
@@ -451,8 +653,8 @@ def main(argv=None):
         if any(manifest[key] != preview[key] for key in ('git', 'entries')):
             raise ValueError('source_changed: Workspace changed between preview and capture.')
         staging = Path(tempfile.mkdtemp(prefix='.relay-import-', dir=parent))
+        if len(manifest['transfer_id']) != 32 or any(c not in '0123456789abcdef' for c in manifest['transfer_id']): raise ValueError('Invalid transfer ID from VM.')
         transfer = manifest['transfer_id']
-        if len(transfer) != 32 or any(c not in '0123456789abcdef' for c in transfer): raise ValueError('Invalid transfer ID from VM.')
         state_file = Path.home() / '.relay-v0' / 'imports' / (transfer + '.pending.json')
         state = {'vm': args.vm, 'destination': str(destination), 'staging': str(staging), 'export_path': captured['export_path'], 'manifest': manifest, 'phase': 'transferring'}
         write_json_atomic(state_file, state)
@@ -460,9 +662,13 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         text = str(exc)
         code, sep, detail = text.partition(': ')
-        if sep and code in ('workspace_not_found', 'unsupported_git_state', 'unsupported_policy', 'invalid_policy', 'policy_mismatch', 'excluded_tracked_file', 'unsupported_file', 'source_changed', 'source_busy', 'writer_unverified', 'writer_conflict', 'permission_denied', 'secret_detected', 'scan_limit', 'helper_upgrade_required'):
-            return fail(args, code, detail)
-        return fail(args, 'import_failed', text)
+        state_file = Path.home() / '.relay-v0' / 'imports' / ((transfer or '') + '.pending.json')
+        # Resume only once a pending import is recorded; before that, retry the same command.
+        resume = ('relay pull --resume %s --vm %s' % (transfer, shlex.quote(args.vm))) if transfer and state_file.exists() else retry
+        extra = error_extra(exc, transfer if transfer and state_file.exists() else None, resume)
+        if sep and code in KNOWN_CODES:
+            return fail(args, code, detail, **extra)
+        return fail(args, 'import_failed', text, **extra)
 
 
 if __name__ == '__main__': sys.exit(main())
