@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import { StringDecoder } from 'node:string_decoder';
 
 const clientInfo = { name: 'relay_pwa', title: 'Relay', version: '0.1.0' };
 const activeTurns = new Map();
@@ -25,13 +24,27 @@ class AppServer {
     this.pending = new Map();
     this.listeners = new Set();
     this.stderr = '';
-    let buffer = '';
-    const decoder = new StringDecoder('utf8');
+    const maxFrameBytes = 16 * 1024 * 1024;
+    let parts = [], bytes = 0, failed = false;
     this.child.stdout.on('data', (chunk) => {
-      buffer += decoder.write(chunk);
-      if (Buffer.byteLength(buffer) > 2 * 1024 * 1024) { this.failAll(new CodexAppServerError('Codex protocol output exceeded the buffer limit.')); this.child.stdout.destroy(); return; }
-      let end;
-      while ((end = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); this.onMessage(line); }
+      if (failed) return;
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf(10, start);
+        const end = newline === -1 ? chunk.length : newline;
+        const part = chunk.subarray(start, end);
+        if (bytes + part.length > maxFrameBytes) {
+          failed = true; parts = []; bytes = 0;
+          this.failAll(new CodexAppServerError('Codex protocol output exceeded the buffer limit.'));
+          this.child.stdout.destroy(); return;
+        }
+        if (part.length) { parts.push(part); bytes += part.length; }
+        if (newline === -1) break;
+        const line = Buffer.concat(parts, bytes).toString('utf8');
+        parts = []; bytes = 0;
+        this.onMessage(line);
+        start = newline + 1;
+      }
     });
     this.child.stdin.on('error', (error) => this.failAll(error));
     this.child.stderr.on('data', (chunk) => { this.stderr = `${this.stderr}${chunk}`.slice(-4096); });
