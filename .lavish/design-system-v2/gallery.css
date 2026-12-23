@@ -1,0 +1,51 @@
+/* Layout for index.html and showcase.html only. Product styles live in components.css. */
+.doc { padding-bottom: 64px; }
+.doc__wrap { max-width: 1200px; margin: 0 auto; padding: 0 var(--space-4); }
+.doc__head { padding: var(--space-6) 0; border-bottom: var(--hairline); }
+.doc__head .doc__wrap { display: grid; gap: var(--space-4); justify-items: start; }
+.doc h1 { font: 650 28px/34px var(--font-sans); letter-spacing: -.015em; }
+.doc__section > h2 { font: 650 20px/26px var(--font-sans); }
+.doc__lead { max-width: 68ch; text-wrap: pretty; font: var(--type-prose); }
+.doc__sub { max-width: 80ch; text-wrap: pretty; margin-top: 4px; font: 400 14px/21px var(--font-sans); color: var(--muted); }
+.doc__notes { display: grid; gap: var(--space-2); max-width: 76ch; font: 400 14px/21px var(--font-sans); color: var(--muted); }
+.doc__notes strong { color: var(--text); font-weight: 600; }
+.doc__section { padding-top: 40px; }
+.doc__section > :last-child:not(h2) { margin-top: var(--space-4); }
+.doc__back { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--tap); color: var(--accent); }
+
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(234px, 1fr)); gap: var(--space-8) var(--space-6); }
+.card { display: grid; align-content: start; gap: var(--space-1); min-width: 0; color: var(--muted); font: 400 13px/19px var(--font-sans); }
+.card__link { display: grid; gap: var(--space-3); width: fit-content; border-radius: var(--radius-sheet); }
+.card__title { font: var(--type-title); color: var(--text); padding: 4px 0; }
+.card__title .num { color: var(--muted); font-weight: 400; margin-right: 2px; }
+.phone { display: block; width: 236px; height: 508px; overflow: hidden; border: var(--hairline); border-radius: 20px; background: var(--bg); }
+.phone iframe { width: 390px; height: 844px; border: 0; transform: scale(.6); transform-origin: 0 0; pointer-events: none; }
+.card__link:hover .phone { border-color: var(--subtle); }
+.gated { display: flex; align-items: center; gap: 6px; color: var(--warning); font: 500 12px/16px var(--font-sans); }
+.gated r-icon { --icon: 14px; }
+.card__states { display: flex; flex-wrap: wrap; column-gap: var(--space-3); }
+.card__states a { display: inline-flex; align-items: center; min-width: var(--tap); min-height: var(--tap); color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+
+.specimens { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: var(--space-6); align-items: start; }
+.specimens--thirds { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+.specimen { min-width: 0; }
+.specimen > h3 { margin-bottom: var(--space-2); font: 500 13px/20px var(--font-sans); color: var(--muted); }
+.specimen.cap ul > li:nth-child(n+4):not(:nth-child(9)) { display: none; }
+.wrap { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-5); }
+.marks { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.marks div { display: grid; gap: var(--space-3); justify-items: center; color: var(--muted); --icon: 48px; }
+.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: var(--space-4); }
+.swatches li { display: grid; gap: 2px; }
+.swatches span { height: 48px; border: var(--hairline); border-radius: var(--radius-control); margin-bottom: 4px; }
+.swatches code { font: 400 12px/16px var(--font-mono); color: var(--code); }
+.swatches small { font: var(--type-secondary); color: var(--muted); }
+.type-row { justify-content: space-between; flex-wrap: wrap; }
+.bars { display: grid; gap: 6px; }
+.bars li { display: flex; align-items: center; gap: var(--space-3); }
+.bars span { height: 12px; border-radius: 2px; background: var(--accent); }
+.corners { display: flex; gap: var(--space-4); }
+.corners li { display: grid; place-items: center; width: 72px; height: 72px; border: 1px solid var(--subtle); }
+.icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: var(--space-5) var(--space-2); }
+.icon-grid li { display: grid; gap: 6px; justify-items: center; font: var(--type-secondary); color: var(--muted); }
+.icon-grid r-icon { color: var(--text) !important; }
+.doc .banner { border: var(--hairline); border-radius: var(--radius-card); }

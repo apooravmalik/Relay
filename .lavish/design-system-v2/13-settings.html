@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Settings · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="home"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="Settings" data-back="01-workspaces.html" data-back-label="Back to workspaces"></div>
+    <div class="page"><div class="page__inner stack stack--loose">
+      <section><h2 class="group-title">Providers</h2>
+        <div class="stack">
+          <div data-part="provider-settings" data-provider="claude" data-state="ready"></div>
+          <div data-codex-slot="provider-settings" data-default="ready"></div>
+          <button class="button" type="button" data-toast="Provider status is up to date"><r-icon name="refresh"></r-icon>Check providers again</button>
+        </div>
+      </section>
+      <section><h2 class="group-title">New chats</h2>
+        <div class="rows">
+          <button class="row" type="button" data-opens="defaults" aria-haspopup="dialog"><r-icon name="tune"></r-icon><span class="row__body">Default model &amp; effort<small data-model-label>Sonnet · High</small></span><r-icon name="forward"></r-icon></button>
+          <button class="row" type="button" data-opens="permission-default" aria-haspopup="dialog"><r-icon name="permission"></r-icon><span class="row__body">Permission mode<small>Ask first</small></span><r-icon name="forward"></r-icon></button>
+        </div>
+      </section>
+      <section><h2 class="group-title">Relay</h2>
+        <div class="rows">
+          <a class="row" href="12-connection-details.html"><r-icon name="secure"></r-icon><span class="row__body">Connection<small>Private, online</small></span><r-icon name="forward"></r-icon></a>
+          <a class="row" href="17-workspace-status.html"><r-icon name="status"></r-icon><span class="row__body">Workspace status<small>8 ready, 2 paused</small></span><r-icon name="forward"></r-icon></a>
+        </div>
+      </section>
+    </div></div>
+  </main>
+</div>
+<div data-part="setup-sheets"></div>
+<dialog class="modal" id="signout" aria-labelledby="signout-title" aria-describedby="signout-text"><form method="dialog">
+  <h2 id="signout-title" tabindex="-1">Sign out?</h2><p id="signout-text">The CLI signs out on this workspace. Saved chats stay readable, but you can’t continue them until you sign in again.</p>
+  <div class="button-row"><button class="button" type="button" data-close>Cancel</button><button class="button button--danger" type="button" data-close data-toast="Sign-out runs in the provider’s CLI">Sign out</button></div></form></dialog>
+<dialog class="sheet" id="defaults" aria-labelledby="defaults-title">
+  <div class="sheet__head"><h2 id="defaults-title" tabindex="-1">Default model &amp; effort</h2><button class="icon-button" type="button" data-close aria-label="Close defaults"><r-icon name="close"></r-icon></button></div>
+  <div class="sheet__body"><form class="stack" data-model-form><fieldset><legend class="sr-only">Model</legend><div class="options">
+    <label class="option"><input type="radio" name="model" value="Opus"><span class="option__body">Opus</span></label>
+    <label class="option"><input type="radio" name="model" value="Sonnet" checked><span class="option__body">Sonnet</span></label>
+    <label class="option"><input type="radio" name="model" value="Haiku"><span class="option__body">Haiku</span></label></div></fieldset><div data-part="effort"></div></form></div></dialog>
+<dialog class="sheet" id="permission-default" aria-labelledby="permission-default-title">
+  <div class="sheet__head"><h2 id="permission-default-title" tabindex="-1">Permission mode</h2><button class="icon-button" type="button" data-close aria-label="Close permission mode"><r-icon name="close"></r-icon></button></div>
+  <div class="sheet__body"><form class="stack"><fieldset><legend class="sr-only">Permission mode</legend><div class="options">
+    <label class="option"><input type="radio" name="mode" checked><span class="option__body">Ask first<small>You approve anything outside the workspace</small></span></label>
+    <label class="option"><input type="radio" name="mode"><span class="option__body">Read-only<small>The agent can look but not change files</small></span></label></div></fieldset>
+    <p class="note">Only modes the provider supports are listed.</p></form></div></dialog>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

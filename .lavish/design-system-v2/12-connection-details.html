@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Connection details · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body data-open="connection">
+<div class="app app--rail">
+  <div data-part="rail" data-view="home"></div>
+  <main class="main">
+    <header class="topbar rail-hides">
+      <div class="brand"><r-brand name="relay"></r-brand>Relay</div>
+      <button class="connection" type="button" data-opens="connection" aria-haspopup="dialog"><span class="dot"></span>Online</button>
+      <span class="vr"></span>
+      <a class="icon-button" href="13-settings.html" aria-label="Settings"><r-icon name="settings"></r-icon></a>
+    </header>
+    <div class="page"><div class="page__inner">
+      <div data-part="toolbar" data-title="Workspaces" data-list="#workspaces" data-placeholder="Name or branch" data-add-first data-add-opens="add-workspace" data-add-label="Add workspace"></div>
+      <div data-part="health"></div>
+      <div class="filters" role="group" aria-label="Filter workspaces" data-filters="#workspaces">
+        <button class="filter" type="button" data-filter="" aria-pressed="true"><span>All</span></button>
+        <button class="filter" type="button" data-filter="active" aria-pressed="false"><span>Active</span></button>
+        <button class="filter" type="button" data-filter="recent" aria-pressed="false"><span>Recent</span></button>
+      </div>
+      <ul class="workspaces" id="workspaces" data-fill="workspace-list"></ul>
+      <div class="empty" data-empty="#workspaces" hidden><strong>No workspaces found</strong>Try another name or branch.</div>
+      <p class="sr-only" role="status" data-count="#workspaces"></p>
+    </div></div>
+  </main>
+</div>
+<div data-part="connection-sheet"></div>
+<div data-part="add-workspace-sheet"></div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

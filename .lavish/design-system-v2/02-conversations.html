@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Chats · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chats"></div>
+  <main class="main">
+    <header class="topbar">
+      <a class="icon-button rail-hides" href="01-workspaces.html" aria-label="Back to workspaces"><r-icon name="back"></r-icon></a>
+      <div class="topbar__id"><r-brand name="relay"></r-brand>
+        <div class="topbar__text"><p class="topbar__title">Relay</p><p class="topbar__context"><span class="sr-only">Branch</span><span class="mono truncate">fix/worker-lease</span></p></div></div>
+      <div class="topbar__actions">
+        <button class="icon-button" type="button" data-toast="Preview would open in a new tab" aria-label="Open preview"><r-icon name="preview"></r-icon></button>
+        <a class="icon-button" href="15-changes.html" aria-label="Git changes, 4 files"><r-icon name="git"></r-icon><span class="badge" aria-hidden="true">4</span></a>
+        <button class="icon-button" type="button" data-opens="workspace-menu" aria-haspopup="dialog" aria-label="Workspace menu"><r-icon name="overflow"></r-icon></button>
+      </div>
+    </header>
+    <div class="page"><div class="page__inner page__inner--inset">
+      <div data-part="toolbar" data-title="Chats" data-list="#chats" data-placeholder="Title or message" data-add-href="11-new-chat.html" data-add-label="New chat"></div>
+      <div class="filters" role="group" aria-label="Filter chats" data-filters="#chats">
+        <button class="filter" type="button" data-filter="" aria-pressed="true"><span>All</span></button>
+        <button class="filter" type="button" data-filter="running" aria-pressed="false"><span>Running</span></button>
+        <button class="filter" type="button" data-filter="saved" aria-pressed="false"><span>Saved</span></button>
+      </div>
+      <ul class="chats" id="chats" data-fill="chat-list"></ul>
+      <div class="empty" data-empty="#chats" hidden><strong>No chats found</strong>Try another word, or clear the filter.</div>
+      <p class="sr-only" role="status" data-count="#chats"></p>
+    </div></div>
+  </main>
+</div>
+<dialog class="sheet sheet--menu" id="workspace-menu" aria-labelledby="workspace-menu-title">
+  <div class="sheet__head"><h2 id="workspace-menu-title" tabindex="-1">Workspace</h2><button class="icon-button" type="button" data-close aria-label="Close workspace menu"><r-icon name="close"></r-icon></button></div>
+  <div class="sheet__body"><ul class="menu">
+    <li><a class="menu__item" href="16-files.html"><r-icon name="files"></r-icon>Files</a></li>
+    <li><a class="menu__item" href="15-changes.html"><r-icon name="changes"></r-icon>Changes<span class="value">4 files</span></a></li>
+    <li><button class="menu__item" type="button" data-close data-toast="Preview would open in a new tab"><r-icon name="preview"></r-icon>Preview</button></li>
+    <li><a class="menu__item" href="15-changes.html#branch"><r-icon name="git"></r-icon>Git &amp; branch</a></li>
+    <li><a class="menu__item" href="17-workspace-status.html"><r-icon name="status"></r-icon>Workspace status<span class="value">Ready</span></a></li>
+  </ul></div>
+</dialog>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

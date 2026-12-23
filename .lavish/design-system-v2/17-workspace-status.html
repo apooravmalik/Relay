@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Workspace status · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="Workspace status" data-context="Relay" data-back="03-main-chat.html" data-back-label="Back to chat" data-action="data-toast=&quot;Status is up to date&quot;" data-action-icon="refresh" data-action-label="Refresh status"></div>
+    <div class="page"><div class="page__inner stack stack--loose">
+      <section><h2 class="group-title">Workspace</h2>
+        <div class="rows">
+          <div class="row"><r-icon name="machine"></r-icon><span class="row__body">Workspace machine<small>Checked just now</small></span><span class="state tone-success"><r-icon name="done"></r-icon>Ready</span></div>
+          <div class="row"><r-icon name="secure"></r-icon><span class="row__body">Connection</span><span class="state tone-success"><r-icon name="done"></r-icon>Private</span></div>
+          <a class="row" href="15-changes.html"><r-icon name="git"></r-icon><span class="row__body"><span style="overflow-wrap:anywhere">fix/worker-lease</span><small>4 changed files, 2 commits ahead of main</small></span><r-icon name="forward"></r-icon></a>
+          <div class="row"><r-icon name="history"></r-icon><span class="row__body">Last handoff<small>No local changes since</small></span><span class="tone-muted">Today 10:58</span></div>
+          <div class="row"><r-icon name="preview"></r-icon><span class="row__body">Preview</span><span class="tone-muted">Not running</span></div>
+        </div>
+      </section>
+      <section id="session"><h2 class="group-title">Session details</h2>
+        <dl class="facts rows" style="padding:4px 12px">
+          <div><dt>Chat</dt><dd>Fix worker lease</dd></div>
+          <div><dt>Provider</dt><dd>Claude Code<small>Fixed for this chat</small></dd></div>
+          <div><dt>Model</dt><dd>Sonnet, high effort</dd></div>
+          <div><dt>State</dt><dd>2 agents running</dd></div>
+          <div><dt>Permission</dt><dd>Ask first<small>You approve anything outside the workspace</small></dd></div>
+          <div><dt>Started</dt><dd class="num">Today 11:02</dd></div>
+        </dl>
+      </section>
+      <section><h2 class="group-title">Security</h2>
+        <div class="rows"><div class="row" style="align-items:flex-start"><r-icon class="tone-muted" name="info"></r-icon><p class="lead">Agents work with the files and network access of this workspace machine. Relay stores messages and action summaries, not command output. You’re warned before any change to permissions.</p></div></div>
+      </section>
+    </div></div>
+  </main>
+</div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

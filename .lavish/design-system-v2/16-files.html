@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Files · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="Files" data-context="Relay · fix/worker-lease" data-back="03-main-chat.html" data-back-label="Back to chat"></div>
+    <div class="page"><div class="page__inner">
+      <nav class="crumbs" aria-label="Folder path" data-crumbs></nav>
+        <ul class="rows" data-folder="">
+          <li><button class="row" type="button" data-folder-open="docs"><r-icon name="files"></r-icon><span class="row__body truncate">docs</span><span class="note">2 items</span><r-icon name="forward"></r-icon></button></li>
+          <li><button class="row" type="button" data-folder-open="src"><r-icon name="files"></r-icon><span class="row__body truncate">src</span><span class="note">3 items</span><r-icon name="forward"></r-icon></button></li>
+          <li><button class="row" type="button" data-folder-open="tests"><r-icon name="files"></r-icon><span class="row__body truncate">tests</span><span class="note">1 item</span><r-icon name="forward"></r-icon></button></li>
+          <li><button class="row" type="button" data-file-open=".gitignore" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">.gitignore</span><span class="note">1 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="package.json" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">package.json</span><span class="note">2 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="README.md" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">README.md</span><span class="note">1 KB</span></button></li>
+        </ul>
+        <ul class="rows" data-folder="docs" hidden>
+          <li><button class="row" type="button" data-file-open="docs/architecture.md" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">architecture.md</span><span class="note">6 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="docs/worker.md" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">worker.md</span><span class="note tone-warning">Modified</span></button></li>
+        </ul>
+        <ul class="rows" data-folder="src" hidden>
+          <li><button class="row" type="button" data-folder-open="src/worker"><r-icon name="files"></r-icon><span class="row__body truncate">worker</span><span class="note">4 items</span><r-icon name="forward"></r-icon></button></li>
+          <li><button class="row" type="button" data-file-open="src/config.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">config.ts</span><span class="note">1 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="src/index.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">index.ts</span><span class="note">2 KB</span></button></li>
+        </ul>
+        <ul class="rows" data-folder="src/worker" hidden>
+          <li><button class="row" type="button" data-file-open="src/worker/heartbeat.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">heartbeat.ts</span><span class="note tone-warning">Modified</span></button></li>
+          <li><button class="row" type="button" data-file-open="src/worker/lease.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">lease.ts</span><span class="note tone-warning">Modified</span></button></li>
+          <li><button class="row" type="button" data-file-open="src/worker/queue.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">queue.ts</span><span class="note">4 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="src/worker/store.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">store.ts</span><span class="note">3 KB</span></button></li>
+        </ul>
+        <ul class="rows" data-folder="tests" hidden>
+          <li><button class="row" type="button" data-folder-open="tests/worker"><r-icon name="files"></r-icon><span class="row__body truncate">worker</span><span class="note">2 items</span><r-icon name="forward"></r-icon></button></li>
+        </ul>
+        <ul class="rows" data-folder="tests/worker" hidden>
+          <li><button class="row" type="button" data-file-open="tests/worker/fixtures.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">fixtures.ts</span><span class="note">1 KB</span></button></li>
+          <li><button class="row" type="button" data-file-open="tests/worker/lease.test.ts" aria-haspopup="dialog"><r-icon class="tone-muted" name="file"></r-icon><span class="row__body truncate">lease.test.ts</span><span class="note tone-warning">Added</span></button></li>
+        </ul>
+      <p class="note" style="padding:8px 4px">Text files open read-only.</p>
+    </div></div>
+  </main>
+</div>
+<dialog class="sheet" id="file" aria-labelledby="file-title" style="--measure:900px">
+  <div class="sheet__head"><r-icon name="file"></r-icon><h2 class="truncate" id="file-title" tabindex="-1">File</h2><button class="icon-button" type="button" data-close aria-label="Close file"><r-icon name="close"></r-icon></button></div>
+  <div class="sheet__body"><p class="mono tone-muted" style="padding:0 4px 8px;overflow-wrap:anywhere" data-file-path></p><div data-file-body></div></div>
+</dialog>
+<template data-file="src/worker/lease.ts">
+import { store } from './store';
+
+export const LEASE_MS = 30_000;
+
+export async function renewLease(job, owner, now = Date.now()) {
+  return store.transaction(async (tx) => {
+    const lease = await tx.read(job.id);
+    if (!lease || lease.owner !== owner) {
+      return { renewed: false, reason: 'not-owner' };
+    }
+    if (lease.lease_expires_at &lt;= now) {
+      return { renewed: false, reason: 'expired' };
+    }
+    lease.lease_expires_at = now + LEASE_MS;
+    await tx.write(job.id, lease);
+    return { renewed: true };
+  });
+}
+</template>
+<template data-file="README.md">
+# Sample project
+
+Illustrative contents for the Relay design screens.
+
+- src/worker  job worker and leases
+- tests       regression tests
+- docs        notes
+</template>
+<template data-file="tests/worker/lease.test.ts">
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { claimLease, renewLease } from '../../src/worker/lease';
+
+const job = { id: 'job-1' };
+
+test('an expired lease cannot be renewed', async () => {
+  const lease = await claimLease(job, 'worker-a');
+  const late = lease.lease_expires_at + 1;
+  const result = await renewLease(job, 'worker-a', late);
+  assert.deepEqual(result, { renewed: false, reason: 'expired' });
+});
+
+test('only the owner can renew', async () => {
+  await claimLease(job, 'worker-a');
+  const result = await renewLease(job, 'worker-b');
+  assert.equal(result.reason, 'not-owner');
+});
+
+// Clock is injected, so neither test sleeps.
+</template>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
