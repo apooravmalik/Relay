@@ -33,7 +33,7 @@ try {
   const response = await accepted; assert.equal(response.status(), 202); session = (await response.json()).session;
   const listening = async () => (await remote('python3', '-c', "import socket,sys; s=socket.socket(); s.settimeout(.5); r=s.connect_ex(('127.0.0.1',int(sys.argv[1]))); s.close(); print('yes' if r==0 else 'no')", port)) === 'yes';
   await until(listening, 'task-owned loopback server');
-  await page.locator('#open-preview').click(); await page.locator('#preview-port').fill(String(port));
+  await page.locator('#chat-menu-button').click(); await page.locator('#menu-preview').click(); await page.locator('#preview-port').fill(String(port));
   await page.locator('#preview-form button[type=submit]').click();
   const link = page.locator('#preview-link'); await link.waitFor({ timeout: 60000 });
   const previewUrl = await link.getAttribute('href'); assert.ok(previewUrl);

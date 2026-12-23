@@ -37,6 +37,7 @@ async function goHome() {
   const visible = (id) => ctx.page.locator(id).isVisible().catch(() => false);
   for (let attempt = 0; attempt < 8; attempt++) {
     await ctx.page.waitForTimeout(300);
+    if (await visible('#panel-back')) { await ctx.page.locator('#panel-back').click(); continue; }
     if (await visible('#back-to-chats')) { await ctx.page.locator('#back-to-chats').click(); continue; }
     if (await visible('#back-home')) { await ctx.page.locator('#back-home').click(); continue; }
     if (await visible('#workspace-list')) return;
@@ -186,7 +187,7 @@ const ops = {
     await shot('folder-picker');
     await ctx.page.getByRole('treeitem', { name }).click();
     await ctx.page.locator('#open-folder').click();
-    await ctx.page.locator('#workspace-name').filter({ hasText: display }).waitFor();
+    await ctx.page.locator('#chat-workspace').filter({ hasText: display }).waitFor(); // it opens on its first chat
     await shot('workspace-opened');
     return { opened: display };
   },
@@ -202,13 +203,15 @@ const ops = {
 
   async newChat({ provider, model, effort, text }) {
     await ctx.page.locator('#new-chat').click();
-    await ctx.page.locator('#agent-chip').click();
-    if (provider) await ctx.page.locator('#chat-provider').selectOption(provider);
-    if (model) await ctx.page.locator('#chat-model').selectOption(model);
-    if (effort !== undefined) await ctx.page.locator('#chat-effort').selectOption(effort ?? '');
+    // A new chat shows its agent, model and effort as radios (a native select for long model lists).
+    const intro = ctx.page.locator('#intro-options');
+    const pick = (name, value) => intro.locator(`input[name="intro-${name}"][value="${value}"]`).check();
+    await intro.locator('input').first().waitFor();
+    if (provider) await pick('provider', provider);
+    if (model) { const list = intro.locator('select'); if (await list.count()) await list.selectOption(model); else await pick('model', model); }
+    if (effort !== undefined) await pick('effort', effort ?? '');
     const options = { models: await ctx.page.locator('#chat-model option').allTextContents(), efforts: await ctx.page.locator('#chat-effort option').allTextContents() };
     await shot(`agent-${provider || 'default'}`);
-    await ctx.page.locator('#close-model-settings').click();
     const chip = await ctx.page.locator('#agent-chip-text').textContent();
     await ctx.page.locator('#prompt').fill(text);
     const clickedAt = Date.now();

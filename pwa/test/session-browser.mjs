@@ -94,7 +94,7 @@ try {
   const popup = await opening;
   await popup.waitForURL('https://preview.example.invalid:3001/preview/?frame=5#stage');
   await popup.close();
-  await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).click();
+  await page.locator('#chat-menu-button').click(); await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).click();
   assert.ok((await page.locator('#file-content').innerText()).includes('fixture file readback')); await page.locator('#close-file').click();
   await page.close();
   output += 'missed output\n'; emit({ type: 'delta', text: 'missed output\n', itemId: 'item-1' });
@@ -136,7 +136,7 @@ try {
   const savedTab = await openingSaved;
   await savedTab.waitForURL('http://127.0.0.1:3301/preview/?frame=8#stage');
   await savedTab.close();
-  await page.locator('#open-preview').click();
+  await page.locator('#chat-menu-button').click(); await page.locator('#menu-preview').click();
   await page.locator('#preview-link').waitFor();
   assert.equal(await page.locator('#preview-link').getAttribute('href'), 'http://127.0.0.1:3301/preview/?frame=8#stage');
   await page.locator('#preview-port').fill('3200');
@@ -161,7 +161,7 @@ try {
   assert.equal(await page.locator('.message.user').filter({ hasText: 'recovery fixture' }).count(), 1, 'Retry does not duplicate the failed message');
   scopes.failStop = true; complete.resolve({ status: 'completed' });
   await page.locator('#session-recovery').waitFor(); assert.equal(await page.locator('#prompt').isDisabled(), true);
-  scopes.failStop = false; await page.locator('#recover-terminate').click(); await waitForState(page, 'Stopped');
+  scopes.failStop = false; await page.locator('#recover-terminate').click(); await page.locator('#confirm-accept').click(); await waitForState(page, 'Stopped');
   assert.deepEqual(errors, []);
   await page.screenshot({ path: '/tmp/relay-v14-browser-session.png', fullPage: true });
   console.log('PASS: mobile preview conflicts, saved workspace previews, preserved paths, expired links, file view, session replay, Stop, and recovery.');

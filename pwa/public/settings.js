@@ -1,35 +1,20 @@
-// Settings screen: keeps PWA connectivity, agent execution, auth, transfer and recovery state
-// in separate cards and builds a share-safe diagnostics block (no paths, names, keys or tokens).
+// Settings screen: keeps providers, PWA connectivity, access, handoff and recovery state
+// in separate groups and builds a share-safe diagnostics block (no paths, names, keys or tokens).
 import { ago, cacheSummary, clock, net, probe, serviceWorkerInfo } from './shell.js';
+import { button, copyText, element as el, facts, group, icon, providerMark, row, srOnly, stateLabel } from './ui.js';
 
-function el(name, className, text) {
-  const node = document.createElement(name);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-function row(label, value, tone) {
-  const wrapper = el('div');
-  const dd = el('dd', '', value);
-  if (tone) dd.dataset.tone = tone;
-  wrapper.append(el('dt', '', label), dd);
-  return wrapper;
-}
-function chip(text, tone) { const node = el('span', 'status-chip', text); node.dataset.tone = tone; return node; }
-function card(title, badge) {
-  const section = el('section', 'setting-card');
-  const heading = el('h2', '', title);
-  if (badge) heading.append(badge);
-  section.append(heading);
+function card(title, ...content) {
+  const section = group(title, ...content);
+  section.classList.add('setting-card');
   return section;
 }
-function list(rows) { const dl = el('dl', 'kv'); dl.append(...rows); return dl; }
+function rows(...content) { const node = el('div', 'rows'); node.append(...content); return node; }
 
 // Interprets one GET /api/providers entry (docs/sprint/PROVIDER_API.md). `usable` means Relay should
 // let the owner start a run with it; the controller still re-checks and refuses on its own.
 export function providerStatus(provider) {
   if (!provider) return { usable: false, tone: 'idle', text: 'Unknown', note: '' };
-  if (provider.installed === false) return { usable: false, tone: 'bad', text: 'Not installed', note: `${provider.label || provider.id} is not installed on the VM.` };
+  if (provider.installed === false) return { usable: false, tone: 'idle', text: 'Not installed', note: `${provider.label || provider.id} is not installed on the VM.` };
   if (provider.compatible === false) return { usable: false, tone: 'warn', text: 'Update needed', note: provider.auth?.detail || `${provider.label || provider.id} on the VM is too old for Relay.` };
   switch (provider.auth?.state) {
     case 'signed_in': return { usable: true, tone: 'ok', text: 'Ready', note: '' };
@@ -47,18 +32,22 @@ export function providerModels(provider) {
   return rawModels.filter((model) => model?.id).map((model) => ({ id: model.id, name: model.label || model.name || model.id, efforts: effortIds(model.efforts), defaultEffort: model.defaultEffort || null }));
 }
 
-function capabilityChips(provider) {
-  const c = provider.capabilities || {};
-  const models = providerModels(provider);
-  const chips = [];
-  chips.push(chip(models.length ? `${models.length} model${models.length === 1 ? '' : 's'}` : 'No model list', models.length ? 'ok' : 'idle'));
-  const efforts = effortIds(c.efforts);
-  chips.push(chip(efforts.length ? `Effort: ${efforts.join(', ')}` : 'No effort levels', efforts.length ? 'ok' : 'idle'));
-  chips.push(chip(c.resume ? 'Resume' : 'No resume', c.resume ? 'ok' : 'idle'));
-  chips.push(chip(c.interrupt === false ? 'No stop' : 'Stop', c.interrupt === false ? 'warn' : 'ok'));
-  chips.push(chip(c.approvals === 'supported' ? 'Approvals supported' : c.approvals === 'blocked' ? 'Approvals blocked' : 'No approvals', c.approvals === 'blocked' ? 'warn' : c.approvals === 'supported' ? 'ok' : 'idle'));
-  if (c.history) chips.push(chip(c.history === 'relay' ? 'History: Relay record' : 'History: native', 'idle'));
-  return chips;
+// What the provider reports it can do. Unsupported things are named, so nothing looks merely missing.
+function capabilityFacts(provider) {
+  const c = provider.capabilities || {}, models = providerModels(provider), efforts = effortIds(c.efforts);
+  const details = el('details', 'capabilities'), summary = el('summary', 'row');
+  summary.append(icon('info'), el('span', 'row__body', 'Capabilities'), icon('expand'));
+  const list = facts([
+    ['Models', models.length ? models.map((model) => model.name).join(', ') : 'No model list'],
+    ['Effort', efforts.length ? efforts.join(', ') : models.some((model) => model.efforts.length) ? 'Set per model' : 'No effort levels'],
+    ['Resume', c.resume ? 'Yes' : 'No'],
+    ['Stop', c.interrupt === false ? 'No' : 'Yes'],
+    ['Approvals', c.approvals === 'supported' ? 'Supported' : c.approvals === 'blocked' ? 'Blocked, not asked' : 'None', c.approvalsDetail || ''],
+    ...(c.history ? [['History', c.history === 'relay' ? 'Relay’s own record' : 'Kept by the provider']] : []),
+  ]);
+  list.classList.remove('rows');
+  details.append(summary, list);
+  return details;
 }
 
 export function diagnosticsText(context, extra) {
@@ -78,108 +67,71 @@ export function diagnosticsText(context, extra) {
   for (const provider of context.providers || [{ id: 'codex', installed: true, auth: { state: context.codexLogin?.status || 'unknown' }, version: undefined }]) {
     lines.push(`Agent ${provider.id}: installed=${provider.installed}${provider.version ? ` v${provider.version}` : ''}, auth=${provider.auth?.state ?? 'unknown'}`);
   }
-  lines.push(`Workspaces: ${context.workspaces.length} (${context.workspaces.filter((w) => w.status === 'ready').length} ready)`);
+  lines.push(context.workspacesKnown ? `Workspaces: ${context.workspaces.length} (${context.workspaces.filter((w) => w.status === 'ready').length} ready)` : 'Workspaces: unknown (list not read)');
   lines.push(`Active tasks: ${extra.active}, needing recovery: ${extra.recovery}`);
   return lines.join('\n');
 }
 
-export function createSettings({ root, api, getContext, openTask, goHome, signOut }) {
+export function createSettings({ root, api, getContext, openTask, openConnection, openProviderSetup, recheck, signOut }) {
   let token = 0;
+  function providerBlock(provider) {
+    const view = providerStatus(provider), name = provider.label || provider.id, installed = provider.installed !== false;
+    const detail = [installed && provider.version ? `v${provider.version}` : '', view.note || (view.tone === 'ok' ? 'Signed in' : '')].filter(Boolean).join(' · ');
+    const block = rows(row({ lead: providerMark(provider.id), title: name, detail, trail: stateLabel(view.text, view.tone, installed ? undefined : 'install') }));
+    block.dataset.provider = provider.id;
+    if (installed) block.append(capabilityFacts(provider));
+    if (provider.id === 'codex' && installed) block.append(row({ lead: icon('key'), title: 'Manage Codex sign-in', onClick: () => openConnection('codex-card') }));
+    else if (view.tone !== 'ok') {
+      const setup = row({ title: !installed ? 'Set up' : provider.compatible === false ? 'How to update' : provider.auth?.state === 'signed_out' ? 'Sign in' : 'Details', className: 'tone-accent', onClick: () => openProviderSetup(provider.id) });
+      setup.querySelector('.row__body').append(srOnly(`for ${name}`));
+      block.append(setup);
+    }
+    return block;
+  }
   async function render() {
     const mine = ++token;
-    const context = getContext();
-    root.replaceChildren(el('p', 'loading', 'Checking…'));
-    const [health, cache, tasks] = await Promise.all([probe(), cacheSummary(), activeTasks(context.workspaces)]);
+    if (!root.childElementCount) root.replaceChildren(el('p', 'loading', 'Checking…'));
+    const [health, cache, tasks] = await Promise.all([probe(), cacheSummary(), activeTasks(getContext().workspaces)]);
     if (mine !== token) return;
-    const sw = serviceWorkerInfo();
-    const cards = [];
+    const context = getContext(), sw = serviceWorkerInfo(), cards = [];
 
-    const connectivity = card('Connectivity', chip(net.online && health.reachable ? 'Reachable' : net.online ? 'No controller' : 'Offline', net.online && health.reachable ? 'ok' : 'warn'));
-    connectivity.append(list([
-      row('Network', net.online ? 'Online' : 'Offline'),
-      row('Controller', health.reachable ? `Reachable${net.latencyMs !== null ? ` · ${net.latencyMs} ms` : ''}` : 'Unreachable'),
-      row('Last workspace sync', net.syncedAt ? `${clock(net.syncedAt)} (${ago(net.syncedAt)})` : 'Not synced'),
-      row('Installed app', context.displayMode === 'browser' ? 'Running in a browser tab' : 'Installed (standalone)'),
-      row('Service worker', !sw.supported ? 'Unsupported' : sw.registered ? `${sw.waiting ? 'Update waiting' : 'Active'}${sw.controlled ? '' : ' · not controlling yet'}` : 'Not registered'),
-      row('Offline shell', cache.supported ? `${cache.entries} static files cached` : 'Unsupported'),
-      row('UI version', context.assetVersion),
-    ]));
-    connectivity.append(el('p', 'card-note', 'The offline shell holds only the app itself. Workspace data, chats and keys are never cached.'));
-    cards.push(connectivity);
-
-    const providers = context.providers;
-    const agents = card('Agent execution');
-    if (providers) {
-      for (const provider of providers) {
-        const view = providerStatus(provider);
-        const block = el('div', 'provider-card');
-        block.dataset.provider = provider.id;
-        const header = el('header');
-        header.append(el('strong', '', provider.label || provider.id), chip(view.text, view.tone));
-        block.append(header);
-        block.append(list([
-          row('Install', provider.installed === false ? 'Not installed on the VM' : `Installed${provider.version ? ` · v${provider.version}` : ''}`),
-          row('Sign-in', provider.auth?.state ?? 'unknown'),
-        ]));
-        if (view.note) block.append(el('p', 'card-note', view.note));
-        if (provider.installed !== false) { const chips = el('div', 'chips'); chips.append(...capabilityChips(provider)); block.append(chips); }
-        if (provider.capabilities?.approvalsDetail && provider.installed !== false) block.append(el('p', 'card-note', provider.capabilities.approvalsDetail));
-        const actions = el('div', 'card-actions');
-        if (provider.id === 'codex' && provider.installed !== false) {
-          const manage = el('button', 'secondary-action', 'Manage Codex sign-in'); manage.type = 'button'; manage.addEventListener('click', () => goHome('codex-card')); actions.append(manage);
-        } else if (provider.installed !== false && provider.capabilities?.login === 'terminal_instructions' && provider.auth?.state !== 'signed_in') {
-          block.append(el('p', 'card-note', provider.login?.instructions || 'Sign in from a terminal on the VM. Relay cannot do this for you.'));
-          if (provider.login?.command) {
-            const command = el('code', 'login-command', provider.login.command);
-            const copy = el('button', 'secondary-action', 'Copy command'); copy.type = 'button';
-            copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(provider.login.command); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select the command'; } setTimeout(() => { copy.textContent = 'Copy command'; }, 2000); });
-            block.append(command); actions.append(copy);
-          }
-        }
-        if (actions.childElementCount) block.append(actions);
-        agents.append(block);
-      }
-    } else {
+    const check = button('button', icon('refresh'), 'Check providers again');
+    check.id = 'settings-refresh';
+    check.addEventListener('click', async () => { check.disabled = true; await recheck(); await render(); document.querySelector('#settings-refresh')?.focus({ preventScroll: true }); });
+    if (context.providers) cards.push(card('Providers', ...context.providers.map(providerBlock), check));
+    else {
       const login = context.codexLogin?.status;
-      agents.append(list([row('Agent', 'Codex'), row('Sign-in', login === 'signed_in' ? 'Signed in' : login === 'signed_out' ? 'Not signed in' : login ? login : 'Unknown')]));
-      agents.append(el('p', 'card-note', 'This controller offers Codex only. Other agents appear here when the controller supports them.'));
-      const manage = el('button', 'secondary-action', 'Manage Codex sign-in'); manage.type = 'button'; manage.addEventListener('click', () => goHome('codex-card'));
-      const actions = el('div', 'card-actions'); actions.append(manage); agents.append(actions);
+      const block = rows(row({ lead: providerMark('codex'), title: 'Codex', trail: stateLabel(login === 'signed_in' ? 'Signed in' : login === 'signed_out' ? 'Not signed in' : login || 'Unknown', login === 'signed_in' ? 'ok' : login === 'signed_out' ? 'warn' : 'idle') }),
+        row({ lead: icon('key'), title: 'Manage Codex sign-in', onClick: () => openConnection('codex-card') }));
+      cards.push(card('Providers', block, el('p', 'note', 'This controller offers Codex only. Other agents appear here when the controller supports them.'), check));
     }
-    cards.push(agents);
 
-    const auth = card('Access');
-    const owner = health.body?.owner;
-    auth.append(list([row('Signed in as', owner ? (owner === 'access-key-test' ? 'Test access key' : owner) : (health.reachable ? 'Private network owner' : 'Unknown')), row('Boundary', owner === 'access-key-test' ? 'Cookie, expires after 2 h' : 'Private Tailnet identity')]));
-    if (owner === 'access-key-test') {
-      const out = el('button', 'secondary-action', 'Sign out'); out.type = 'button'; out.addEventListener('click', signOut);
-      const actions = el('div', 'card-actions'); actions.append(out); auth.append(actions);
-    }
-    cards.push(auth);
+    const reachable = net.online && health.reachable;
+    cards.push(card('Connection', rows(row({ lead: icon('secure'), title: 'Private connection', detail: reachable && net.latencyMs !== null ? `Controller answered in ${net.latencyMs} ms` : '', trail: stateLabel(reachable ? 'Online' : net.online ? 'No controller' : 'Offline', reachable ? 'ok' : 'warn'), onClick: () => openConnection() })), facts([
+      ['Last sync', net.syncedAt ? `${clock(net.syncedAt)} (${ago(net.syncedAt)})` : 'Not synced'],
+      ['App', context.displayMode === 'browser' ? 'Running in a browser tab' : 'Installed (standalone)'],
+      ['Service worker', !sw.supported ? 'Unsupported' : sw.registered ? `${sw.waiting ? 'Update waiting' : 'Active'}${sw.controlled ? '' : ' · not controlling yet'}` : 'Not registered'],
+      ['Offline shell', cache.supported ? `${cache.entries} static files cached` : 'Unsupported', 'Only the app itself. Workspace data, chats and keys are never cached.'],
+      ['UI version', context.assetVersion],
+    ])));
 
-    const transfer = card('Transfer');
-    if (!context.workspaces.length) transfer.append(el('p', 'card-note', 'No workspaces yet.'));
-    else transfer.append(list(context.workspaces.map((w) => row(w.name, w.status !== 'ready' ? 'Unavailable' : !w.gitAvailable ? 'No Git repository' : `${w.handoffReady ? 'Handoff done' : 'No handoff yet'} · ${w.changedFileCount} changed`, w.status !== 'ready' ? 'warn' : undefined))));
-    transfer.append(el('p', 'card-note', 'From the last workspace sync. Transfers run from your own machine with the Relay CLI.'));
-    cards.push(transfer);
+    const owner = health.body?.owner, keyed = owner === 'access-key-test';
+    const access = card('Access', facts([['Signed in as', owner ? (keyed ? 'Test access key' : owner) : health.reachable ? 'Private network owner' : 'Unknown'], ['Boundary', keyed ? 'Cookie, expires after 2 h' : 'Private Tailnet identity']]));
+    if (keyed) access.append(rows(row({ lead: icon('signout'), title: 'Sign out', onClick: signOut })));
+    cards.push(access);
 
-    const recovery = card('Recovery', chip(tasks.recovery.length ? `${tasks.recovery.length} need attention` : tasks.running.length ? `${tasks.running.length} running` : 'Clear', tasks.recovery.length ? 'warn' : tasks.running.length ? 'run' : 'ok'));
-    if (!tasks.running.length && !tasks.recovery.length) recovery.append(el('p', 'card-note', 'No running tasks and nothing waiting for recovery.'));
-    for (const item of [...tasks.recovery, ...tasks.running]) {
-      const open = el('button', 'secondary-action', `${item.session.state === 'UNCERTAIN' ? 'Recover' : 'Return to'} task in ${item.workspace.name}`);
-      open.type = 'button'; open.addEventListener('click', () => openTask(item.workspace, item.session));
-      const actions = el('div', 'card-actions'); actions.append(open); recovery.append(actions);
-    }
-    cards.push(recovery);
+    const handoffs = context.workspaces.map((w) => [w.name, w.status !== 'ready' ? 'Unavailable' : !w.gitAvailable ? 'No Git repository' : `${w.handoffReady ? 'Handoff done' : 'No handoff yet'} · ${w.changedFileCount} changed`]);
+    const source = handoffs.length ? 'From the last workspace sync.' : context.workspacesKnown ? 'No workspaces yet.' : 'The workspace list could not be read.';
+    cards.push(card('Handoffs', ...(handoffs.length ? [facts(handoffs)] : []), el('p', 'note', `${source} Handoffs run from your own machine with the Relay CLI.`)));
 
-    const diagnostics = card('Diagnostics');
+    const open = [...tasks.recovery, ...tasks.running];
+    cards.push(card('Running and recovery', rows(...(open.length ? open.map((item) => row({ lead: providerMark(item.session.provider || 'codex'), title: `${item.session.state === 'UNCERTAIN' ? 'Recover' : 'Return to'} task in ${item.workspace.name}`, detail: `Started ${ago(item.session.createdAt)}`, onClick: () => openTask(item.workspace, item.session) })) : [row({ lead: icon('status'), title: 'No running tasks', detail: 'Nothing is waiting for recovery', trail: stateLabel('Clear', 'ok') })]))));
+
     const text = diagnosticsText(context, { cache, active: tasks.running.length, recovery: tasks.recovery.length });
     const pre = el('pre', 'diag', text); pre.id = 'diag-text'; pre.tabIndex = 0;
-    const copy = el('button', 'secondary-action', 'Copy diagnostics'); copy.type = 'button';
-    copy.addEventListener('click', async () => { try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select the text to copy'; } setTimeout(() => { copy.textContent = 'Copy diagnostics'; }, 2000); });
-    const actions = el('div', 'card-actions'); actions.append(copy);
-    diagnostics.append(pre, actions);
-    cards.push(diagnostics);
+    const copy = button('button', 'Copy diagnostics');
+    copy.addEventListener('click', () => copyText(copy, 'Copy diagnostics', text, 'Select the text to copy'));
+    cards.push(card('Diagnostics', pre, copy));
     root.replaceChildren(...cards);
   }
   async function activeTasks(workspaces) {

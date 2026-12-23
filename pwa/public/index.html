@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#0b0e12">
+    <meta name="theme-color" content="#0d1118">
     <meta name="color-scheme" content="dark">
     <meta name="description" content="Relay private workspace controller">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -13,219 +13,308 @@
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-    <link rel="stylesheet" href="/styles.css?v=sessions-v14-1">
+    <link rel="stylesheet" href="/tokens.css?v=ds-v2-1">
+    <link rel="stylesheet" href="/styles.css?v=ds-v2-1">
     <title>Relay</title>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
-    <div id="net-banner" class="net-banner" role="status" aria-live="polite" hidden>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20zM12 10v5M12 18v.5"/></svg>
-      <span id="net-banner-text"></span>
+    <div id="net-banner" class="banner banner--top" hidden>
+      <r-icon name="offline" class="tone-warning"></r-icon>
+      <p id="net-banner-text" role="status" aria-live="polite"></p>
+      <button id="net-retry" class="button button--link" type="button">Retry</button>
     </div>
-    <div id="update-banner" class="update-banner" role="status" hidden>
-      <span>A new version of Relay is ready.</span>
-      <button id="apply-update" class="text-button" type="button">Reload to update</button>
+    <div id="update-banner" class="banner banner--top" hidden>
+      <r-icon name="update" class="tone-accent"></r-icon>
+      <p role="status">A new version of Relay is ready.</p>
+      <button id="apply-update" class="button button--link" type="button">Reload</button>
     </div>
 
-    <main id="main" class="app-shell">
-      <section id="home-screen" aria-labelledby="page-title">
-        <header class="topbar">
-          <a class="brand" href="/" aria-label="Relay workspaces">Relay<span>_</span></a>
-          <button id="conn-pill" class="conn-pill" type="button" data-state="unknown" aria-label="Connection status. Open settings.">
-            <span class="conn-icon" aria-hidden="true"></span><span id="conn-pill-text">Checking</span>
-          </button>
-        </header>
-        <section class="intro">
-          <div class="intro-text">
-            <h1 id="page-title">Workspaces</h1>
-            <p id="sync-line" class="sync-line" aria-live="polite">Not synced yet</p>
+    <div id="app" class="app" data-screen="home">
+      <header id="brand-bar" class="topbar brand-bar">
+        <a class="brand" href="/" aria-label="Relay workspaces"><r-brand name="relay"></r-brand><span>Relay</span></a>
+        <button id="conn-pill" class="connection" type="button" data-state="unknown" aria-haspopup="dialog">
+          <span class="dot" aria-hidden="true"></span><span id="conn-pill-text">Checking</span><span class="sr-only">. Connection details</span>
+        </button>
+        <span class="vr" aria-hidden="true"></span>
+        <button id="nav-settings" class="icon-button" type="button" aria-label="Settings"><r-icon name="settings"></r-icon></button>
+      </header>
+
+      <nav id="rail" class="rail" aria-label="Workspaces and chats">
+        <div id="rail-body" class="rail__body"></div>
+        <div class="rail__foot"><button id="rail-home" class="menu__item" type="button"><r-icon name="workspace"></r-icon><span>All workspaces</span></button></div>
+      </nav>
+
+      <main id="main" class="main" tabindex="-1">
+        <section id="home-screen" class="screen" aria-labelledby="page-title">
+          <div class="page">
+            <div class="page__inner">
+              <div id="home-toolbar" class="toolbar">
+                <h1 id="page-title">Workspaces</h1>
+                <button id="add-workspace" class="icon-button icon-button--solid" type="button" aria-label="Add workspace" aria-haspopup="dialog"><r-icon name="add"></r-icon></button>
+                <button id="search-workspaces" class="icon-button" type="button" aria-label="Search workspaces"><r-icon name="search"></r-icon></button>
+              </div>
+              <div id="workspace-search-bar" class="toolbar" role="search" hidden>
+                <label class="search"><r-icon name="search"></r-icon><span class="sr-only">Search workspaces</span><input id="workspace-search" type="search" placeholder="Search workspaces" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label>
+                <button id="close-workspace-search" class="icon-button" type="button" aria-label="Close search"><r-icon name="close"></r-icon></button>
+              </div>
+              <button id="health-strip" class="health" type="button" aria-haspopup="dialog"></button>
+              <section id="resume-card" class="resume" aria-label="Running task" hidden>
+                <span class="dot dot--running" aria-hidden="true"></span>
+                <span class="row__body"><strong id="resume-title">Task running</strong><small id="resume-meta" class="truncate"></small></span>
+                <button id="resume-task" class="button button--primary" type="button">Return to task</button>
+              </section>
+              <div id="workspace-filters" class="filters" role="group" aria-label="Filter workspaces">
+                <button class="filter" type="button" data-filter="all" aria-pressed="true"><span>All</span></button>
+                <button class="filter" type="button" data-filter="active" aria-pressed="false"><span>Active</span></button>
+                <button class="filter" type="button" data-filter="recent" aria-pressed="false"><span>Recent</span></button>
+              </div>
+              <div id="workspace-list" class="workspace-list" aria-live="off"><p class="loading">Loading workspaces…</p></div>
+              <div id="workspace-none" class="empty" role="status" hidden></div>
+            </div>
           </div>
-          <div class="intro-actions">
-            <button id="refresh-home" class="icon-button" type="button" aria-label="Refresh workspaces">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg>
-            </button>
-            <button id="add-workspace" class="primary" type="button">Add workspace</button>
+        </section>
+
+        <section id="settings-screen" class="screen" hidden aria-labelledby="settings-title">
+          <header class="topbar">
+            <button id="nav-home" class="icon-button" type="button" aria-label="Back"><r-icon name="back"></r-icon></button>
+            <div class="topbar__id"><h1 id="settings-title" class="topbar__title" tabindex="-1">Settings</h1></div>
+          </header>
+          <div class="page"><div class="page__inner stack stack--loose">
+            <div id="settings-body" class="settings-body stack stack--loose"></div>
+          </div></div>
+        </section>
+
+        <section id="workspace-screen" class="screen" hidden aria-label="Workspace">
+          <header id="workspace-header" class="topbar">
+            <button id="back-home" class="icon-button rail-hides" type="button" aria-label="Back to workspaces"><r-icon name="back"></r-icon></button>
+            <h1 class="topbar__heading"><button id="workspace-switch" class="topbar__id" type="button" aria-haspopup="dialog">
+              <r-brand name="relay"></r-brand>
+              <span class="topbar__text"><span id="workspace-name" class="topbar__title"></span><span id="workspace-meta" class="topbar__context mono truncate"></span></span>
+              <span class="sr-only">. Switch workspace or chat</span>
+            </button></h1>
+            <div class="topbar__actions">
+              <button id="open-preview" class="icon-button" type="button" aria-label="Preview" aria-haspopup="dialog"><r-icon name="preview"></r-icon></button>
+              <button id="git-status" class="icon-button" type="button" aria-label="Git status"><r-icon name="git"></r-icon><span id="change-count" class="badge" aria-hidden="true" hidden></span></button>
+              <button id="workspace-menu-button" class="icon-button" type="button" data-opens-menu aria-label="More workspace actions" aria-haspopup="dialog"><r-icon name="overflow"></r-icon></button>
+            </div>
+          </header>
+          <header id="panel-header" class="topbar" hidden>
+            <button id="panel-back" class="icon-button" type="button" aria-label="Back"><r-icon name="back"></r-icon></button>
+            <div class="topbar__id"><div class="topbar__text"><h1 id="panel-title" class="topbar__title" tabindex="-1"></h1><span id="panel-context" class="topbar__context truncate"></span></div></div>
+            <div class="topbar__actions">
+              <button id="status-refresh" class="icon-button" type="button" aria-label="Refresh workspace status" hidden><r-icon name="refresh"></r-icon></button>
+              <button id="panel-menu-button" class="icon-button" type="button" data-opens-menu aria-label="More workspace actions" aria-haspopup="dialog"><r-icon name="overflow"></r-icon></button>
+            </div>
+          </header>
+          <div id="active-task" class="banner" role="status" aria-live="polite" hidden>
+            <span id="active-task-mark" class="state-mark" aria-hidden="true"></span>
+            <p id="active-task-text">Task running</p>
+            <button id="return-task" class="button button--link" type="button">Return to task</button>
           </div>
+          <section id="conversation-list-panel" class="view page" aria-label="Chats">
+            <div class="page__inner">
+              <div id="chats-toolbar" class="toolbar">
+                <h2 id="chats-title" tabindex="-1">Chats</h2>
+                <button id="search-chats" class="icon-button" type="button" aria-label="Search chats"><r-icon name="search"></r-icon></button>
+                <button id="new-chat" class="icon-button icon-button--solid" type="button" aria-label="New chat"><r-icon name="add"></r-icon></button>
+              </div>
+              <div id="chat-search-bar" class="toolbar" role="search" hidden>
+                <label class="search"><r-icon name="search"></r-icon><span class="sr-only">Search chats</span><input id="chat-search" type="search" placeholder="Search chats" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label>
+                <button id="close-chat-search" class="icon-button" type="button" aria-label="Close search"><r-icon name="close"></r-icon></button>
+              </div>
+              <div id="chat-filters" class="filters" role="group" aria-label="Filter chats">
+                <button class="filter" type="button" data-filter="all" aria-pressed="true"><span>All</span></button>
+                <button class="filter" type="button" data-filter="running" aria-pressed="false"><span>Running</span></button>
+                <button class="filter" type="button" data-filter="saved" aria-pressed="false"><span>Saved</span></button>
+              </div>
+              <div id="conversation-list" class="conversation-list"></div>
+              <div id="conversation-none" class="empty" role="status" hidden></div>
+            </div>
+          </section>
+
+          <section id="chat-panel" class="view chat-panel" aria-label="Chat" hidden>
+            <header class="topbar">
+              <button id="back-to-chats" class="icon-button rail-hides" type="button" aria-label="Back to chats"><r-icon name="back"></r-icon></button>
+              <h1 class="topbar__heading"><button id="chat-switch" class="topbar__id" type="button" aria-haspopup="dialog">
+                <r-brand id="chat-mark" name="codex"></r-brand><span id="chat-provider-name" class="sr-only"></span>
+                <span class="topbar__text"><span id="chat-title" class="topbar__title"></span>
+                  <span class="topbar__context"><span id="chat-state-mark" class="state-mark" aria-hidden="true"></span><span id="chat-workspace" class="truncate"></span><span aria-hidden="true">·</span><span id="chat-status" class="truncate" role="status" aria-live="polite" data-state="ready">Ready</span></span></span>
+                <span class="sr-only">. Switch workspace or chat</span>
+              </button></h1>
+              <div class="topbar__actions">
+                <button id="chat-menu-button" class="icon-button" type="button" data-opens-menu aria-label="More chat actions" aria-haspopup="dialog"><r-icon name="overflow"></r-icon></button>
+              </div>
+            </header>
+            <div class="stage">
+              <div id="message-list" class="message-list" tabindex="0" role="region" aria-label="Chat messages"></div>
+              <div id="chat-intro" class="chat-intro" hidden>
+                <div class="stack stack--loose">
+                  <div id="intro-options" class="stack stack--loose"></div>
+                  <p id="intro-status" class="tone-warning" role="alert"></p>
+                </div>
+              </div>
+              <button id="jump-latest" class="jump-latest" type="button" hidden><r-icon name="latest"></r-icon><span>Latest</span></button>
+            </div>
+            <button id="review-changes" class="activity activity__row" type="button" hidden><span class="glyph"><r-icon name="changes"></r-icon></span><span id="review-count" class="truncate">Changes</span><r-icon name="forward"></r-icon></button>
+            <div class="dock-area">
+              <div id="access-disclosure" class="disclosure" hidden><r-icon name="secure"></r-icon><p id="codex-access-note">Codex has full access as the VM user and can read files such as <code>.env</code>.</p></div>
+              <section id="session-recovery" class="dock dock--recovery" aria-labelledby="recovery-title" hidden>
+                <div class="dock__head"><r-icon name="uncertain" class="tone-warning"></r-icon><h2 id="recovery-title">This run may still be active</h2></div>
+                <p id="recovery-message" class="lead" role="status"></p>
+                <div class="button-row"><button id="recover-recheck" class="button button--primary" type="button">Recheck</button><button id="recover-terminate" class="button button--danger" type="button">Terminate run</button></div>
+              </section>
+              <form id="composer" class="composer">
+                <div id="upload-list" aria-live="polite"></div>
+                <div id="voice-status" class="attachment" role="status" hidden><r-icon name="dictate" class="tone-accent"></r-icon><span>Listening…</span><button id="stop-voice" class="button button--link" type="button">Stop</button></div>
+                <div class="composer-input">
+                  <button id="add-menu" class="icon-button add-button" type="button" aria-label="Add to message" aria-haspopup="dialog" aria-expanded="false"><r-icon name="add"></r-icon></button>
+                  <span class="vr" aria-hidden="true"></span>
+                  <input id="file-upload" type="file" tabindex="-1" aria-hidden="true" accept=".pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.zip,application/zip,application/x-zip-compressed">
+                  <label class="sr-only" for="prompt">Message Codex</label><textarea id="prompt" rows="1" maxlength="8000" placeholder="Message Codex…" enterkeyhint="enter"></textarea>
+                  <button id="send-message" class="icon-button icon-button--solid" type="submit" aria-label="Send message"><r-icon name="send"></r-icon></button>
+                  <button id="stop-turn" class="icon-button icon-button--stop" type="button" aria-label="Stop this run" hidden><r-icon name="stop"></r-icon></button>
+                </div>
+                <button id="agent-chip" class="composer__model" type="button" aria-haspopup="dialog" hidden><r-brand id="agent-chip-mark" name="codex"></r-brand><span id="agent-chip-text" class="truncate"></span><r-icon name="expand"></r-icon></button>
+              </form>
+            </div>
+          </section>
+
+          <section id="changes-panel" class="view page" aria-label="Changes" hidden>
+            <div class="page__inner"><p class="note page-note">Uncommitted changes on the VM. Protected files are listed but never opened.</p><div id="changes-list" class="changes-list"></div></div>
+          </section>
+          <section id="files-panel" class="view page" aria-label="Files" hidden>
+            <div class="page__inner"><p id="file-location" class="crumbs"></p><div id="workspace-files" class="workspace-files" role="tree" aria-label="Workspace files"></div><p class="note page-note">Text files open read-only.</p></div>
+          </section>
+          <section id="status-panel" class="view page" aria-label="Workspace status" hidden>
+            <div class="page__inner"><div id="status-body" class="status-body stack stack--loose"></div></div>
+          </section>
         </section>
-        <section id="resume-card" class="resume-card" aria-live="polite" hidden>
-          <div><strong id="resume-title">Task running</strong><span id="resume-meta"></span></div>
-          <button id="resume-task" class="primary compact" type="button">Return to task</button>
-        </section>
-        <section id="setup-status" class="setup-status" aria-label="Setup status">
-          <ul id="setup-list"></ul>
-        </section>
-        <section id="codex-card" class="codex-card" aria-labelledby="codex-title" aria-live="polite" hidden>
-          <div class="codex-heading"><h2 id="codex-title">Codex</h2><span id="codex-state" class="codex-state"></span></div>
-          <p id="codex-message" class="codex-message"></p>
-          <div id="codex-device" class="codex-device" hidden>
+      </main>
+    </div>
+
+    <dialog id="workspace-menu" class="sheet sheet--menu" aria-labelledby="workspace-menu-title">
+      <div class="sheet__head"><h2 id="workspace-menu-title" tabindex="-1" autofocus>More</h2><button id="close-workspace-menu" class="icon-button" type="button" data-close aria-label="Close menu"><r-icon name="close"></r-icon></button></div>
+      <div class="sheet__body">
+        <div id="menu-chat-group">
+          <h3 class="group-title">This chat</h3>
+          <button id="menu-model" class="menu__item" type="button"><r-icon name="tune"></r-icon><span>Model &amp; effort</span></button>
+          <button id="menu-session" class="menu__item" type="button"><r-icon name="info"></r-icon><span>Session details</span></button>
+          <button id="hide-chat" class="menu__item" type="button"><r-icon name="hide"></r-icon><span>Hide chat</span></button>
+        </div>
+        <h3 class="group-title">Workspace</h3>
+        <button id="chats-tab" class="menu__item" type="button"><r-icon name="history"></r-icon><span>Chats</span></button>
+        <button id="menu-preview" class="menu__item" type="button"><r-icon name="preview"></r-icon><span>Preview</span></button>
+        <button id="changes-tab" class="menu__item" type="button"><r-icon name="changes"></r-icon><span>Changes</span><span id="menu-change-count" class="value"></span></button>
+        <button id="files-tab" class="menu__item" type="button"><r-icon name="files"></r-icon><span>Files</span></button>
+        <button id="status-tab" class="menu__item" type="button"><r-icon name="status"></r-icon><span>Workspace status</span></button>
+        <h3 class="group-title">Relay</h3>
+        <button id="menu-switch" class="menu__item" type="button"><r-icon name="workspace"></r-icon><span>Switch workspace or chat</span></button>
+        <button id="menu-settings" class="menu__item" type="button"><r-icon name="settings"></r-icon><span>Settings</span></button>
+      </div>
+    </dialog>
+
+    <dialog id="switcher" class="sheet" aria-labelledby="switcher-title">
+      <div class="sheet__head"><h2 id="switcher-title" tabindex="-1" autofocus>Switch chat</h2><button id="close-switcher" class="icon-button" type="button" data-close aria-label="Close switcher"><r-icon name="close"></r-icon></button></div>
+      <div class="sheet__body"><label class="search"><r-icon name="search"></r-icon><span class="sr-only">Search workspaces and chats</span><input id="switcher-search" type="search" placeholder="Workspaces and chats" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label>
+        <div id="switcher-body"></div><p id="switcher-none" class="empty" role="status" hidden>No matches.</p></div>
+      <div class="sheet__foot button-row"><button id="switcher-home" class="button" type="button">All workspaces</button><button id="switcher-new-chat" class="button button--primary" type="button"><r-icon name="add"></r-icon>New chat</button></div>
+    </dialog>
+
+    <dialog id="connection-sheet" class="sheet" aria-labelledby="connection-title">
+      <div class="sheet__head"><h2 id="connection-title" tabindex="-1" autofocus>Connection details</h2><button id="close-connection" class="icon-button" type="button" data-close aria-label="Close connection details"><r-icon name="close"></r-icon></button></div>
+      <div class="sheet__body stack">
+        <section id="setup-status" aria-label="Setup status"><ul id="setup-list" class="rows"></ul></section>
+        <section id="codex-card" class="rows codex-card" aria-labelledby="codex-title" aria-live="polite" hidden>
+          <div class="row"><r-brand name="codex"></r-brand><span class="row__body"><strong id="codex-title">Codex sign-in</strong><small id="codex-message"></small></span><span id="codex-state" class="state"></span></div>
+          <div id="codex-device" class="codex-device stack" hidden>
+            <p class="lead">Open this page, sign in, then enter the code.</p>
             <a id="codex-link" class="codex-link" target="_blank" rel="noopener noreferrer"></a>
-            <div class="codex-code-row"><code id="codex-code" aria-label="One-time code"></code><button id="codex-copy" class="text-button" type="button">Copy code</button></div>
-            <p id="codex-expiry" class="codex-expiry"></p>
+            <div class="codex-code-row"><code id="codex-code" aria-label="One-time code"></code><button id="codex-copy" class="button" type="button">Copy code</button></div>
+            <p id="codex-expiry" class="note"></p>
           </div>
-          <div class="codex-actions">
-            <button id="codex-connect" class="primary compact" type="button" hidden>Connect Codex</button>
-            <button id="codex-cancel" class="text-button" type="button" hidden>Cancel</button>
-            <button id="codex-signout" class="text-button" type="button" hidden>Sign out</button>
-          </div>
+          <button id="codex-connect" class="row tone-accent" type="button" hidden><r-icon name="key"></r-icon><span class="row__body">Connect Codex</span><r-icon name="forward"></r-icon></button>
+          <button id="codex-cancel" class="row" type="button" hidden><r-icon name="close"></r-icon><span class="row__body">Cancel sign-in</span></button>
+          <button id="codex-signout" class="row" type="button" hidden><r-icon name="signout"></r-icon><span class="row__body">Sign out of Codex</span></button>
         </section>
-        <div id="workspace-list" class="workspace-list" aria-live="polite">
-          <p class="loading">Loading workspaces…</p>
-        </div>
-      </section>
-
-      <section id="settings-screen" hidden aria-labelledby="settings-title">
-        <header class="workspace-topbar">
-          <button id="settings-back" class="icon-button" type="button" aria-label="Back to workspaces">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
-          </button>
-          <div class="workspace-title"><strong id="settings-title">Settings</strong><span id="settings-meta">Connection, agents and diagnostics</span></div>
-          <button id="settings-refresh" class="text-button" type="button">Re-check</button>
-        </header>
-        <div id="settings-body" class="settings-body"></div>
-      </section>
-
-      <section id="workspace-screen" hidden>
-        <header class="workspace-topbar">
-          <button id="back-home" class="icon-button" type="button" aria-label="Back to workspaces">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
-          </button>
-          <div class="workspace-title"><strong id="workspace-name"></strong><span id="workspace-meta"></span></div>
-          <button id="open-preview" class="text-button preview-button" type="button">Preview</button>
-          <button id="git-status" class="git-status" type="button" aria-label="Git status"></button>
-        </header>
-
-        <div id="active-task" class="active-task" role="status" aria-live="polite" hidden>
-          <span class="status-chip" data-tone="run"><span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="active-task-text">Task running</span></span>
-          <button id="return-task" class="text-button strong" type="button">Return to task</button>
-        </div>
-
-        <section id="conversation-list-panel" class="panel" role="tabpanel" aria-labelledby="chats-tab" aria-live="polite">
-          <div class="panel-heading">
-            <div><h1>Conversations</h1><p>Saved on this VM. Hiding one does not delete it.</p></div>
-            <button id="new-chat" class="primary compact" type="button">New chat</button>
-          </div>
-          <div id="conversation-list" class="conversation-list"></div>
-        </section>
-
-        <section id="chat-panel" class="chat-panel" hidden>
-          <div class="chat-heading">
-            <button id="back-to-chats" class="icon-button small" type="button" aria-label="Back to conversations">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
-            </button>
-            <div>
-              <strong id="chat-title"></strong>
-              <span id="chat-status" role="status" aria-live="polite" data-state="ready">Ready</span>
-              <span id="chat-updated" class="chat-updated"></span>
-            </div>
-            <button id="hide-chat" class="text-button" type="button">Hide</button>
-          </div>
-          <p id="codex-access-note" class="access-note">Codex has full access as the VM user and can read files such as <code>.env</code>.</p>
-          <div id="session-recovery" class="session-recovery" role="status" hidden><p id="recovery-message"></p><div class="recovery-actions"><button id="recover-recheck" type="button">Recheck execution</button><button id="recover-terminate" type="button">Terminate owned task and recover</button></div></div>
-          <div id="message-list" class="message-list" aria-label="Conversation messages"></div>
-          <button id="jump-latest" class="jump-latest" type="button" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg><span>Latest</span>
-          </button>
-          <button id="review-changes" class="change-summary" type="button">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6zM14 2v5h5M9 13h6M9 17h6"/></svg>
-            <span id="review-count">Changes</span>
-            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
-          </button>
-          <div id="upload-list" class="upload-list" aria-live="polite"></div>
-          <button id="agent-chip" class="agent-chip" type="button" aria-haspopup="dialog" hidden><span id="agent-chip-text"></span></button>
-          <button id="stop-turn" class="stop-turn" type="button" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Stop
-          </button>
-          <form id="composer" class="composer">
-            <button id="voice-button" class="voice-button" type="button" aria-label="Dictate a message" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>
-            </button>
-            <div class="composer-input">
-              <button id="add-menu" class="add-button" type="button" aria-label="Add to message" aria-haspopup="dialog" aria-expanded="false">+</button>
-              <input id="file-upload" type="file" accept=".pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.zip,application/zip,application/x-zip-compressed">
-              <label class="sr-only" for="prompt">Message Codex</label><textarea id="prompt" rows="1" maxlength="8000" placeholder="Ask Codex or use /commands" enterkeyhint="enter"></textarea>
-            </div>
-            <button class="send-button" type="submit" aria-label="Send message">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 16 8-16 8 3-8z"/></svg>
-            </button>
-          </form>
-        </section>
-
-        <section id="changes-panel" class="panel" role="tabpanel" aria-labelledby="changes-tab" hidden aria-live="polite">
-          <div class="panel-heading"><div><h1>Changed files</h1><p>Only changes made on the VM since the last handoff.</p></div></div>
-          <div id="changes-list" class="changes-list"></div>
-        </section>
-
-        <section id="files-panel" class="panel" role="tabpanel" aria-labelledby="files-tab" hidden aria-live="polite">
-          <div class="panel-heading"><div><h1>Files</h1><p>Browse this workspace. Select a text file to read it.</p></div></div>
-          <p id="file-location" class="project-location"></p>
-          <div id="workspace-files" class="workspace-files" role="tree" aria-label="Workspace files"></div>
-        </section>
-
-        <section id="status-panel" class="panel" role="tabpanel" aria-labelledby="status-tab" hidden aria-live="polite">
-          <div class="panel-heading"><div><h1>Workspace status</h1><p>What Relay knows about this workspace right now.</p></div></div>
-          <div id="status-body" class="status-body"></div>
-        </section>
-      </section>
-    </main>
-
-    <nav id="app-nav" class="app-nav" aria-label="Primary">
-      <div id="home-nav" class="nav-group">
-        <button id="nav-home" class="nav-item" type="button" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Workspaces</span></button>
-        <button id="nav-settings" class="nav-item" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Settings</span></button>
+        <p id="sync-line" class="note" aria-live="polite">Not synced yet</p>
       </div>
-      <div id="workspace-tabs" class="nav-group workspace-tabs" role="tablist" aria-label="Workspace view" hidden>
-        <button id="chats-tab" class="tab nav-item selected" type="button" role="tab" aria-controls="conversation-list-panel" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Chats</span></button>
-        <button id="changes-tab" class="tab nav-item" type="button" role="tab" aria-controls="changes-panel" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6zM14 2v5h5M9 13h6M9 17h6"/></svg><span>Changes <span id="change-count"></span></span></button>
-        <button id="files-tab" class="tab nav-item" type="button" role="tab" aria-controls="files-panel" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5h6l2 2h10v9.5A2 2 0 0 1 19 20H5a2 2 0 0 1-2-2z"/></svg><span>Files</span></button>
-        <button id="status-tab" class="tab nav-item" type="button" role="tab" aria-controls="status-panel" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>Status</span></button>
-      </div>
-    </nav>
+      <div class="sheet__foot button-row"><button id="connection-settings" class="button" type="button">Settings</button><button id="refresh-home" class="button button--primary" type="button">Check again</button></div>
+    </dialog>
 
     <dialog id="file-viewer" class="file-viewer" aria-labelledby="file-title">
-      <header><strong id="file-title"></strong><button id="close-file" class="icon-button small" type="button" aria-label="Close file preview">×</button></header>
-      <div id="file-actions" class="file-actions"><button id="show-diff" class="text-button selected" type="button">Diff</button><button id="show-file" class="text-button" type="button">File</button></div>
-      <pre id="file-content" tabindex="0"></pre>
+      <header class="topbar"><button id="close-file" class="icon-button" type="button" aria-label="Close file"><r-icon name="back"></r-icon></button><div class="topbar__id"><div class="topbar__text"><strong id="file-title" class="topbar__title"></strong><span id="file-context" class="topbar__context"></span></div></div></header>
+      <div id="file-actions" class="segments file-actions" role="group" aria-label="View"><button id="show-diff" type="button" aria-pressed="true">Diff</button><button id="show-file" type="button" aria-pressed="false">File</button></div>
+      <div id="file-content" class="file-content" tabindex="0" role="region" aria-label="File content"></div>
     </dialog>
-    <dialog id="preview-dialog" class="preview-dialog">
-      <header><strong>Open VM preview</strong><button id="close-preview" class="icon-button small" type="button" aria-label="Close preview">×</button></header>
-      <form id="preview-form">
-        <p>Relay will share only a VM service listening on <code>127.0.0.1</code> with your private Tailnet.</p>
-        <label class="field-label">VM development port <input id="preview-port" type="number" min="1024" max="65535" inputmode="numeric" value="3000" required></label>
-        <p id="preview-status" class="creator-status" role="status"></p>
-        <a id="preview-link" class="primary preview-link" target="_blank" rel="noopener" hidden>Open preview</a>
-        <div class="folder-actions"><button id="stop-preview" class="secondary-action" type="button" disabled>Stop preview</button><button class="primary" type="submit">Create link</button></div>
+
+    <dialog id="preview-dialog" class="sheet preview-dialog" aria-labelledby="preview-title">
+      <div class="sheet__head"><h2 id="preview-title" tabindex="-1" autofocus>Open VM preview</h2><button id="close-preview" class="icon-button" type="button" data-close aria-label="Close preview"><r-icon name="close"></r-icon></button></div>
+      <form id="preview-form" class="sheet__body stack">
+        <p class="lead">Relay shares only a VM service listening on <code>127.0.0.1</code> with your private Tailnet.</p>
+        <label class="field">VM development port <input id="preview-port" type="number" min="1024" max="65535" inputmode="numeric" value="3000" required></label>
+        <p id="preview-status" class="note" role="status"></p>
+        <a id="preview-link" class="button button--primary" target="_blank" rel="noopener" hidden>Open preview</a>
+        <div class="button-row"><button id="stop-preview" class="button" type="button" disabled>Stop preview</button><button class="button button--primary" type="submit">Create link</button></div>
       </form>
     </dialog>
-    <dialog id="composer-menu" class="composer-menu">
-      <header><strong>Add to message</strong><button id="close-composer-menu" class="icon-button small" type="button" aria-label="Close add menu">×</button></header>
-      <div class="composer-menu-actions"><button id="choose-file" type="button"><span aria-hidden="true">↑</span>Add file</button><button id="open-model-settings" type="button" hidden><span aria-hidden="true">⌁</span>Model &amp; effort</button></div>
+
+    <dialog id="composer-menu" class="sheet" aria-labelledby="composer-menu-title">
+      <div class="sheet__head"><h2 id="composer-menu-title" tabindex="-1" autofocus>Add to message</h2><button id="close-composer-menu" class="icon-button" type="button" data-close aria-label="Close add menu"><r-icon name="close"></r-icon></button></div>
+      <div class="sheet__body">
+        <button id="choose-file" class="menu__item" type="button"><r-icon name="attach"></r-icon><span>Add photo or file</span><span class="value">Up to 10 MB</span></button>
+        <button id="voice-button" class="menu__item" type="button" aria-pressed="false" hidden><r-icon name="dictate"></r-icon><span>Dictate a message</span></button>
+        <button id="open-model-settings" class="menu__item" type="button" hidden><r-icon name="tune"></r-icon><span>Model &amp; effort</span></button>
+      </div>
     </dialog>
-    <dialog id="model-settings-dialog" class="model-settings-dialog">
-      <header><strong>Next turn</strong><button id="close-model-settings" class="icon-button small" type="button" aria-label="Close model settings">×</button></header>
-      <section id="new-chat-settings" class="new-chat-settings" hidden aria-label="Next turn settings">
-        <label id="provider-field" hidden>Agent <select id="chat-provider"></select></label>
-        <label>Model <select id="chat-model"></select></label>
-        <label>Effort <select id="chat-effort"></select></label>
-      </section>
-      <p id="provider-note" class="provider-note" hidden></p>
-      <p>These settings apply to your next message.</p>
+
+    <dialog id="model-settings-dialog" class="sheet" aria-labelledby="model-settings-title">
+      <div class="sheet__head"><h2 id="model-settings-title" tabindex="-1" autofocus>Model &amp; effort</h2><button id="close-model-settings" class="icon-button" type="button" data-close aria-label="Close model settings"><r-icon name="close"></r-icon></button></div>
+      <div class="sheet__body stack">
+        <div id="sheet-options" class="stack"></div>
+        <p class="note">These settings apply to your next message.</p>
+      </div>
+      <!-- The selects hold the choice that is sent. The options above and on a new chat are drawn from them. -->
+      <div id="new-chat-settings" hidden>
+        <div id="provider-field" hidden><select id="chat-provider" aria-label="Agent"></select></div>
+        <select id="chat-model" aria-label="Model"></select>
+        <select id="chat-effort" aria-label="Effort"></select>
+      </div>
     </dialog>
-    <dialog id="workspace-creator" class="workspace-creator">
-      <header><button id="up-folder" class="icon-button small" type="button" aria-label="Up one folder">‹</button><strong id="folder-picker-title">Choose project folder</strong><button id="close-workspace-creator" class="icon-button small" type="button" aria-label="Close folder picker">×</button></header>
-      <section id="folder-browser" class="folder-browser" aria-live="polite">
-        <p id="project-location" class="project-location"></p>
-        <div id="project-directories" class="project-directories" role="tree" aria-label="VM folders"></div>
-        <p class="folder-helper">Choose a folder for Codex.</p>
-        <div class="folder-actions"><button id="show-folder-creator" class="secondary-action" type="button">New folder</button><button id="open-folder" class="primary" type="button">Use this folder</button></div>
+
+    <dialog id="provider-setup" class="sheet" aria-labelledby="provider-setup-title">
+      <div class="sheet__head"><h2 id="provider-setup-title" tabindex="-1" autofocus></h2><button id="close-provider-setup" class="icon-button" type="button" data-close aria-label="Close setup"><r-icon name="close"></r-icon></button></div>
+      <div id="provider-setup-body" class="sheet__body stack"></div>
+      <div class="sheet__foot button-row"><button id="provider-recheck" class="button button--primary" type="button">Check again</button></div>
+    </dialog>
+
+    <dialog id="workspace-creator" class="sheet workspace-creator" aria-labelledby="folder-picker-title">
+      <div class="sheet__head"><button id="up-folder" class="icon-button" type="button" aria-label="Up one folder"><r-icon name="back"></r-icon></button><h2 id="folder-picker-title" tabindex="-1" autofocus>Choose project folder</h2><button id="close-workspace-creator" class="icon-button" type="button" data-close aria-label="Close folder picker"><r-icon name="close"></r-icon></button></div>
+      <section id="folder-browser" class="folder-browser">
+        <div class="sheet__body">
+          <p id="project-location" class="crumbs"></p>
+          <div id="project-directories" class="project-directories" role="tree" aria-label="VM folders"></div>
+        </div>
+        <div class="sheet__foot button-row"><button id="show-folder-creator" class="button" type="button">New folder</button><button id="open-folder" class="button button--primary" type="button">Use this folder</button></div>
       </section>
-      <form id="folder-creator" class="folder-creator" hidden>
-        <p id="folder-create-location" class="project-location"></p>
-        <p class="folder-helper">This creates a plain folder on your VM.</p>
-        <label class="field-label">Folder name <input id="project-name" maxlength="100" autocomplete="off" required placeholder="personal-portfolio"></label>
-        <div class="folder-actions"><button id="cancel-folder-creator" class="secondary-action" type="button">Cancel</button><button id="create-project" class="primary" type="submit">Create folder</button></div>
+      <form id="folder-creator" class="folder-browser" hidden>
+        <div class="sheet__body stack">
+          <p id="folder-create-location" class="note"></p>
+          <label class="field">Folder name <input id="project-name" maxlength="100" autocomplete="off" autocapitalize="off" spellcheck="false" required placeholder="personal-portfolio"></label>
+          <p class="note">This creates a plain folder on your VM.</p>
+        </div>
+        <div class="sheet__foot button-row"><button id="cancel-folder-creator" class="button" type="button">Cancel</button><button id="create-project" class="button button--primary" type="submit">Create folder</button></div>
       </form>
-      <p id="project-creator-status" class="creator-status" role="status"></p>
+      <p id="project-creator-status" class="note creator-status" role="status"></p>
     </dialog>
-    <script type="module" src="/app.js?v=sessions-v14-1"></script>
+
+    <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-text"></p>
+        <div class="button-row"><button id="confirm-cancel" class="button" value="cancel">Cancel</button><button id="confirm-accept" class="button" value="accept"></button></div>
+      </form>
+    </dialog>
+    <script type="module" src="/app.js?v=ds-v2-1"></script>
   </body>
 </html>

@@ -11,7 +11,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ACCESS_KEY, startFixture } from './fixture-server.mjs';
-import { VIEWPORTS, launch, overflow } from './lib.mjs';
+import { VIEWPORTS, launch, menu, overflow, toChats, toHome } from './lib.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
@@ -34,7 +34,7 @@ async function runCase(id, title, body, { viewport = PHONE, env = 'browser-emula
   const context = await browser.newContext({ viewport, deviceScaleFactor: phone ? 2 : 1, isMobile: phone, hasTouch: phone, recordVideo: { dir, size: { width: viewport.width, height: viewport.height } } });
   context.setDefaultTimeout(10000);
   await context.tracing.start({ screenshots: true, snapshots: true });
-  const consoleErrors = [], notes = [], shots = [];
+  const consoleErrors = [], notes = [], shots = [], extraFixtures = [];
   context.on('page', (page) => {
     page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
     page.on('pageerror', (error) => consoleErrors.push(`pageerror: ${error.message}`));
@@ -45,7 +45,8 @@ async function runCase(id, title, body, { viewport = PHONE, env = 'browser-emula
   let video;
   try {
     video = page.video();
-    await body({ page, context, fixture, shot, note: (text) => notes.push(text), base: fixture?.base, dir });
+    const extraFixture = async (options) => { const extra = await startFixture(options); extraFixtures.push(extra); return extra; };
+    await body({ extraFixture, page, context, fixture, shot, note: (text) => notes.push(text), base: fixture?.base, dir });
     const unexpected = consoleErrors.filter((text) => !allowConsole.some((pattern) => pattern.test(text)) && !(offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch|NetworkError|ERR_NETWORK_IO_SUSPENDED/.test(text)));
     assert.deepEqual(unexpected, [], `console errors: ${unexpected.join(' | ')}`);
   } catch (error) {
@@ -62,7 +63,8 @@ async function runCase(id, title, body, { viewport = PHONE, env = 'browser-emula
       if (!size) { record.status = 'FAIL'; record.error = `${record.error || ''}\nempty ${kind} artifact`.trim(); }
     }
     for (const file of shots) if (!(await stat(file).catch(() => ({ size: 0 }))).size) { record.status = 'FAIL'; record.error = `${record.error || ''}\nempty screenshot ${file}`.trim(); }
-    await fixture?.close().catch(() => {});
+    // Closed after the browser context: an open page keeps polling and can hold a spare connection.
+    for (const item of [fixture, ...extraFixtures]) await item?.close().catch(() => {});
     Object.assign(record, { durationMs: Date.now() - started, consoleErrors, notes, artifactDir: dir, artifacts: { trace: path.relative(root, artifacts.trace), video: videoPath ? path.relative(root, videoPath) : null, screenshots: shots.map((file) => path.relative(root, file)) } });
     results.push(record);
     console.log(`${record.status}  ${id}  ${title}${record.status === 'FAIL' ? `\n      ${record.error}` : ''}`);
@@ -80,6 +82,8 @@ async function startChat(page, text) {
   await page.locator('#prompt').fill(text);
   await page.getByRole('button', { name: 'Send message' }).click();
 }
+const intro = (page) => page.locator('#intro-options');
+const radio = (page, name) => intro(page).getByRole('radio', { name });
 const status = (page, text) => page.locator('#chat-status').filter({ hasText: text }).waitFor({ timeout: 15000 });
 async function postBodies(page, pattern = '**/api/workspaces/*/sessions') {
   const bodies = [];
@@ -94,9 +98,9 @@ async function focusStyle(page) {
     const node = document.activeElement; if (!node) return null;
     const style = getComputedStyle(node);
     const own = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 2;
-    const wrapper = node.closest('.composer-input');
+    const wrapper = node.matches('textarea') ? node.closest('.composer') : node.closest('.search');
     const ring = wrapper ? getComputedStyle(wrapper) : null;
-    return { tag: node.tagName.toLowerCase(), id: node.id, label: (node.getAttribute('aria-label') || node.innerText || node.textContent || '').trim().slice(0, 40), own, ring: Boolean(ring && ring.borderTopColor === 'rgb(98, 230, 176)') };
+    return { tag: node.tagName.toLowerCase(), id: node.id, label: (node.getAttribute('aria-label') || node.innerText || node.textContent || '').trim().slice(0, 40), own, ring: Boolean(ring && [ring.borderTopColor, ring.outlineColor].includes('rgb(105, 228, 208)')) };
   });
 }
 
@@ -142,9 +146,10 @@ await runCase('M3-WS-CREATE', 'workspace list, add workspace via folder picker, 
   await page.locator('#cancel-folder-creator').click();
   await page.getByRole('treeitem', { name: 'alpha-site' }).click();
   await page.locator('#open-folder').click();
-  await page.locator('#workspace-name').filter({ hasText: 'alpha-site' }).waitFor();
+  // A new workspace opens on its first chat; the header names the workspace.
+  await page.locator('#chat-workspace').filter({ hasText: 'alpha-site' }).waitFor();
   await shot('opened-new-workspace');
-  await page.locator('#back-home').click();
+  await toHome(page);
   await cardFor(page, 'alpha-site').waitFor();
   assert.equal(await page.locator('article.workspace h2').first().textContent(), 'alpha-site', 'most recently opened workspace is listed first');
   await cardFor(page, 'alpha-site').getByText(/Opened/).waitFor();
@@ -158,19 +163,30 @@ await runCase('M3-PROVIDER-MISSING', 'real not-installed Claude: disabled in pic
   const claude = page.locator('[data-provider="claude"]');
   await claude.waitFor();
   assert.match(await claude.innerText(), /Not installed/);
-  assert.equal(await claude.locator('.chips .status-chip').count(), 0, 'no capability chips are shown for an uninstalled provider');
+  assert.equal(await claude.locator('.capabilities').count(), 0, 'no capabilities are shown for an uninstalled provider');
+  assert.equal(await page.locator('[data-provider="codex"] .capabilities').count(), 1, 'an installed provider lists its capabilities');
   assert.match(await page.locator('[data-provider="codex"]').innerText(), /Ready/);
   await shot('settings-agents');
   await page.locator('#nav-home').click();
   await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
   await page.locator('#new-chat').click();
-  await page.locator('#agent-chip').click();
+  const unavailable = intro(page).locator('[data-provider-option="claude"]');
+  await unavailable.waitFor();
+  assert.equal(await radio(page, /Claude/).count(), 0, 'uninstalled provider cannot be selected');
+  assert.match(await unavailable.innerText(), /Not installed/);
   const option = page.locator('#chat-provider option[value="claude"]');
   assert.equal(await option.evaluate((node) => node.disabled), true, 'uninstalled provider option is disabled');
   assert.match(await option.textContent(), /not installed/i);
+  await radio(page, /Codex/).waitFor();
+  assert.equal(await radio(page, /Codex/).isChecked(), true);
   assert.equal(await page.locator('#chat-provider').inputValue(), 'codex');
   await shot('picker-disabled-claude');
-  await page.locator('#close-model-settings').click();
+  await unavailable.getByRole('button', { name: /Set up/ }).click();
+  assert.match(await page.locator('#provider-setup').innerText(), /Relay does not install it for you/);
+  await page.locator('#provider-recheck').click();
+  await page.locator('#provider-setup-status').filter({ hasText: 'not installed' }).waitFor();
+  await shot('provider-setup');
+  await page.locator('#close-provider-setup').click();
   assert.equal(bodies.length, 0, 'nothing was started');
 });
 
@@ -179,15 +195,16 @@ await runCase('M3-PROVIDER-ABSENT', 'controller without /api/providers (404) beh
   const bodies = await postBodies(page);
   await openDemo(page, base);
   await page.locator('#new-chat').click();
-  await page.locator('#agent-chip').waitFor();
-  assert.equal(await page.locator('#provider-field').isVisible(), false, 'no provider selector without the API');
+  await radio(page, 'GPT Test').waitFor();
+  assert.equal(await intro(page).getByRole('radiogroup', { name: 'Provider' }).count(), 0, 'no provider selector without the API');
   assert.match(await page.locator('#agent-chip-text').textContent(), /Codex · GPT Test · low/);
   await page.locator('#prompt').fill('hello without providers');
   await page.getByRole('button', { name: 'Send message' }).click();
   await status(page, 'Completed');
   assert.equal(bodies.length, 1);
   assert.equal('provider' in bodies[0], false, 'legacy body has no provider key');
-  await page.locator('#back-home').click();
+  assert.match(await page.locator('#agent-chip').innerText(), /GPT Test · low/i);
+  await toHome(page);
   await page.locator('#nav-settings').click();
   await page.getByText('This controller offers Codex only').waitFor();
   await shot('settings-codex-only');
@@ -198,14 +215,14 @@ await runCase('M3-PROVIDER-READY', 'provider selection UI against a contract stu
   const bodies = await postBodies(page);
   await openDemo(page, base);
   await page.locator('#new-chat').click();
-  await page.locator('#agent-chip').click();
-  await page.locator('#chat-provider').selectOption('claude');
-  assert.deepEqual(await page.locator('#chat-model option').allTextContents(), ['Account default', 'Sonnet']);
-  await page.locator('#chat-model').selectOption('sonnet');
-  assert.deepEqual(await page.locator('#chat-effort option').allTextContents(), ['Default', 'low', 'medium', 'high']);
-  await page.locator('#chat-effort').selectOption('low');
+  const choices = (name) => intro(page).getByRole('radiogroup', { name }).locator('label').allInnerTexts();
+  await radio(page, /Claude/).check();
+  assert.deepEqual(await choices('Model'), ['Account default', 'Sonnet']);
+  await radio(page, 'Sonnet').check();
+  assert.deepEqual(await choices('Effort'), ['Default', 'Low', 'Medium', 'High']);
+  await radio(page, 'Low').check();
+  assert.equal(await radio(page, 'Low').evaluate((node) => node === document.activeElement), true, 'redrawing the options keeps keyboard focus');
   await shot('picker-claude');
-  await page.locator('#close-model-settings').click();
   assert.match(await page.locator('#agent-chip-text').textContent(), /Claude Code · Sonnet · low/);
   assert.match(await page.locator('#codex-access-note').innerText(), /Claude Code runs on the VM as your user/);
   assert.match(await page.locator('#codex-access-note').innerText(), /anything that needs approval is denied/);
@@ -214,9 +231,14 @@ await runCase('M3-PROVIDER-READY', 'provider selection UI against a contract stu
   await status(page, 'Completed');
   assert.equal(bodies[0].provider, 'claude'); assert.equal(bodies[0].model, 'sonnet'); assert.equal(bodies[0].effort, 'low');
   const group = page.locator('.tool-group');
-  await group.locator('summary').filter({ hasText: 'Tool activity · 2 steps · 1 blocked' }).waitFor();
-  assert.equal(await group.locator('li').first().innerText().then((text) => /done/.test(text) && /Edit/.test(text)), true);
-  assert.match(await group.locator('li').nth(1).innerText(), /blocked[\s\S]*Bash[\s\S]*rm -rf build/);
+  await group.locator('summary').filter({ hasText: '2 actions · 1 blocked' }).waitFor();
+  const denied = group.locator('.tool-denied');
+  assert.ok(await denied.isVisible(), 'a blocked action is visible while the group is closed');
+  assert.match(await denied.innerText(), /Bash blocked[\s\S]*rm -rf build[\s\S]*Denied/);
+  assert.equal(await page.getByRole('button', { name: /^(allow|deny|approve)/i }).count(), 0, 'no approval buttons: the controller cannot accept an answer');
+  await group.locator('summary').click();
+  assert.equal(await group.locator('.tool-steps li').first().innerText().then((text) => /done/.test(text) && /Edit/.test(text)), true);
+  assert.match(await group.locator('.tool-steps li').nth(1).innerText(), /Bash blocked[\s\S]*rm -rf build/);
   assert.equal(await page.locator('.message.assistant .message-author').first().innerText().then((text) => /CLAUDE CODE/i.test(text)), true);
   await shot('claude-run');
   await page.locator('#back-to-chats').click();
@@ -225,6 +247,8 @@ await runCase('M3-PROVIDER-READY', 'provider selection UI against a contract stu
   await page.locator('.conversation-row').first().click();
   await page.locator('#agent-chip').click();
   assert.equal(await page.locator('#chat-provider').evaluate((node) => node.disabled), true, 'an existing conversation keeps its provider');
+  assert.equal(await page.locator('#sheet-options').getByRole('radiogroup', { name: 'Provider' }).count(), 0, 'and is not offered another one');
+  assert.match(await page.locator('#sheet-options').innerText(), /This chat stays with Claude Code/);
   await page.locator('#close-model-settings').click();
 }, { fixture: { claude: 'ready-stub' } });
 
@@ -232,12 +256,14 @@ await runCase('M3-CODEX-RUN', 'run lifecycle: working status with timestamps, re
   await openDemo(page, base);
   await startChat(page, 'please hold for a moment');
   await status(page, 'Working on VM');
-  assert.match(await page.locator('#chat-updated').innerText(), /Last event \d/);
   await page.locator('.message.user .message-time').waitFor();
   assert.equal(await page.locator('.message.user .message-content').first().innerText(), 'please hold for a moment', 'timestamp is outside the message text');
   assert.equal(await page.getByText('Codex is working', { exact: true }).count(), 1);
   await shot('running');
-  await page.locator('#files-tab').click();
+  await menu(page, 'menu-session');
+  assert.match(await page.locator('#session-details').innerText(), /Last event\s+\d/);
+  assert.match(await page.locator('#chat-updated').innerText(), /^\d/);
+  await menu(page, 'files-tab');
   await page.locator('#active-task').waitFor();
   assert.match(await page.locator('#active-task').innerText(), /Task running/);
   await shot('running-elsewhere');
@@ -306,8 +332,22 @@ await runCase('M3-RECOVERY-STATE', 'uncertain session shows recovery controls an
   for (const id of ['#recover-recheck', '#recover-terminate']) assert.ok((await page.locator(id).boundingBox()).height >= 44, `${id} is a full-size touch target`);
   assert.equal(await page.locator('#stop-turn').isVisible(), false, 'no Stop for an uncertain task');
   assert.equal(await page.locator('#prompt').isDisabled(), true, 'composer blocked while uncertain');
+  assert.equal(await page.locator('#composer').isVisible(), false, 'recovery takes the place of the composer');
   await status(page, 'uncertain');
   await shot('recovery');
+  const actions = [];
+  await context.route('**/recovery', (route) => { actions.push(route.request().postDataJSON().action); return route.fulfill({ json: { session } }); });
+  await page.locator('#recover-terminate').click();
+  await page.locator('#confirm-cancel').click();
+  assert.deepEqual(actions, [], 'terminating needs a confirmation');
+  await page.locator('#recover-recheck').click();
+  await page.waitForRequest(/\/events/);
+  assert.deepEqual(actions, ['recheck'], 'recheck does not');
+  await page.locator('#session-recovery').waitFor();
+  await page.locator('#recover-terminate').click();
+  await page.locator('#confirm-accept').click();
+  await page.waitForRequest(/\/events/);
+  assert.deepEqual(actions, ['recheck', 'terminate']);
 });
 
 await runCase('M3-RELOAD', 'reload keeps the running task, the chosen tab and the recent-workspace order', async ({ page, base, shot }) => {
@@ -318,8 +358,7 @@ await runCase('M3-RELOAD', 'reload keeps the running task, the chosen tab and th
   await status(page, 'Working on VM');
   assert.equal(await page.locator('.message.user .message-content').filter({ hasText: 'hold while I reload' }).count(), 1);
   await shot('after-reload-running');
-  await page.locator('#back-to-chats').click();
-  await page.locator('#back-home').click();
+  await toHome(page);
   await page.locator('#nav-settings').click();
   await page.locator('#settings-body .setting-card').first().waitFor();
   await page.reload();
@@ -327,11 +366,15 @@ await runCase('M3-RELOAD', 'reload keeps the running task, the chosen tab and th
   await page.locator('#settings-body .setting-card').first().waitFor();
   await page.locator('#nav-home').click();
   await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
-  await page.locator('#files-tab').click();
+  await menu(page, 'files-tab');
   await page.getByRole('treeitem', { name: 'README.md' }).waitFor();
   await page.reload();
   await page.getByRole('treeitem', { name: 'README.md' }).waitFor();
-  assert.equal(await page.locator('#files-tab').getAttribute('aria-selected'), 'true', 'tab restored');
+  assert.equal(await page.locator('#panel-title').innerText(), 'Files');
+  assert.equal(await page.locator('#files-tab').getAttribute('aria-current'), null, 'the menu marks the view when it opens');
+  await page.locator('#panel-menu-button').click();
+  assert.equal(await page.locator('#files-tab').getAttribute('aria-current'), 'page', 'view restored');
+  await page.locator('#close-workspace-menu').click();
   await shot('after-reload-files');
 });
 
@@ -343,10 +386,13 @@ await runCase('M3-OFFLINE', 'offline banner, pill, stale list, chat reconnect an
   await page.locator('#net-banner').waitFor({ state: 'visible' });
   assert.match(await page.locator('#net-banner').innerText(), /Offline\. Showing data from/);
   assert.equal(await page.locator('#conn-pill').getAttribute('data-state'), 'offline');
+  await page.locator('#health-strip').click();
   await page.locator('#refresh-home').click();
+  await page.locator('#sync-line').filter({ hasText: 'Offline data from' }).waitFor({ state: 'visible' });
+  await page.locator('#setup-list').filter({ hasText: 'Offline' }).waitFor();
+  await page.locator('#close-connection').click();
   await page.locator('.stale-note').waitFor();
   assert.ok(await cardFor(page, 'demo-portfolio').isVisible(), 'last known workspaces stay visible');
-  assert.match(await page.locator('#sync-line').innerText(), /Offline data from/);
   await shot('home-offline');
   await context.setOffline(false);
   await page.locator('#net-banner').waitFor({ state: 'hidden' });
@@ -367,13 +413,16 @@ await runCase('M3-OFFLINE', 'offline banner, pill, stale list, chat reconnect an
 
 await runCase('M3-FILES-DIFF', 'changes list, diff and file views, protected file, file tree and large-line containment', async ({ page, base, shot }) => {
   await openDemo(page, base);
-  await page.locator('#changes-tab').click();
+  assert.equal(await page.locator('#change-count').innerText(), '3', 'the Git button carries the real count');
+  await page.locator('#git-status').click();
   await page.locator('.change-row').first().waitFor();
   assert.equal(await page.locator('.change-row').count(), 3);
   assert.ok(await page.locator('.change-row').nth(2).isDisabled(), 'protected file cannot be opened');
   assert.match(await page.locator('.change-row').nth(2).innerText(), /Protected/);
   await page.locator('.change-row').first().click();
   await page.locator('#file-content').filter({ hasText: '+export const title = "Hello"' }).waitFor();
+  assert.match(await page.locator('#file-context').innerText(), /\+1[\s\S]*−1/, 'counted from the diff on screen');
+  assert.equal(await page.locator('.code-line--add').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), '+ export const title = "Hello";');
   await shot('diff');
   await page.locator('#show-file').click();
   await page.locator('#file-content').filter({ hasText: 'subtitle' }).waitFor();
@@ -381,45 +430,61 @@ await runCase('M3-FILES-DIFF', 'changes list, diff and file views, protected fil
   assert.ok(dims.scroll > dims.client, 'long lines scroll inside the viewer');
   assert.ok((await overflow(page)).scrollWidth <= (await overflow(page)).clientWidth, 'viewer does not widen the page');
   await page.locator('#close-file').click();
-  await page.locator('#files-tab').click();
+  await menu(page, 'files-tab');
   await page.getByRole('treeitem', { name: 'src' }).click();
+  assert.equal(await page.getByRole('treeitem', { name: 'src' }).evaluate((node) => node === document.activeElement), true, 'opening a folder keeps focus on it');
   await page.getByRole('treeitem', { name: 'app.js' }).waitFor();
   await page.getByRole('treeitem', { name: 'app.js' }).click();
   await page.locator('#file-content').filter({ hasText: 'subtitle' }).waitFor();
   await shot('file-tree-viewer');
   await page.keyboard.press('Escape');
-  await page.locator('#status-tab').click();
+  await menu(page, 'status-tab');
   await page.locator('#status-body').getByText('Git and changes').waitFor();
   assert.match(await page.locator('#status-body').innerText(), /Changed files\s*3/);
   await shot('status');
 });
 
-await runCase('M3-EMPTY-ERROR', 'welcome/empty state, controller error with retry, no-changes state', async ({ page, base, fixture, shot }) => {
-  const empty = await startFixture({ empty: true });
-  const broken = await startFixture({ failWorkspaces: true });
-  try {
-    await page.goto(empty.base);
-    await page.getByRole('heading', { name: 'Welcome to Relay' }).waitFor();
-    assert.match(await page.locator('#workspace-list').innerText(), /No workspaces are registered on this VM yet/);
-    assert.match(await page.locator('#workspace-list').innerText(), /without connecting an agent first/);
-    await page.getByRole('button', { name: 'Choose a folder' }).waitFor();
-    await shot('welcome');
-    await page.goto(broken.base);
-    await page.locator('.error-state').waitFor();
-    assert.match(await page.locator('.error-state').innerText(), /unavailable/i);
-    await shot('error');
-    broken.state.failWorkspaces = false;
-    await page.getByRole('button', { name: 'Try again' }).click();
-    await cardFor(page, 'demo-portfolio').waitFor();
-  } finally { await empty.close(); await broken.close(); }
+await runCase('M3-EMPTY-ERROR', 'welcome/empty state, controller error with retry, no-changes state', async ({ page, base, fixture, extraFixture, shot }) => {
+  const empty = await extraFixture({ empty: true });
+  const broken = await extraFixture({ failWorkspaces: true });
+  await page.goto(empty.base);
+  await page.getByRole('heading', { name: 'Welcome to Relay' }).waitFor();
+  assert.match(await page.locator('#workspace-list').innerText(), /No workspaces are registered on this VM yet/);
+  assert.match(await page.locator('#workspace-list').innerText(), /without connecting an agent first/);
+  await page.getByRole('button', { name: 'Choose a folder' }).waitFor();
+  await shot('welcome');
+  const strip = page.locator('#health-strip');
+  assert.match(await strip.getAttribute('aria-label'), /0 workspaces ready/, 'a genuinely empty list is zero');
+  // Held open, so the state before the first answer can be read.
+  let release;
+  const held = new Promise((done) => { release = done; });
+  await page.route('**/api/workspaces', async (route) => { await held; await route.continue(); }, { times: 1 });
+  await page.goto(broken.base);
+  await strip.getByText('Checking').waitFor();
+  assert.doesNotMatch(await strip.getAttribute('aria-label'), /\d+ workspaces? ready/, 'no count before the list is read');
+  release();
+  await page.locator('.error-state').waitFor();
+  assert.match(await page.locator('.error-state').innerText(), /unavailable/i);
+  await strip.getByText('Unknown').waitFor();
+  assert.match(await strip.getAttribute('aria-label'), /Workspace count unavailable/);
+  assert.doesNotMatch(await strip.innerText(), /ready/, 'a failed read is not zero');
+  await strip.click();
+  assert.match(await page.locator('#setup-list').innerText(), /Workspaces\s+Unknown/);
+  assert.doesNotMatch(await page.locator('#setup-list').innerText(), /0 ready|None yet/);
+  await page.locator('#close-connection').click();
+  await shot('error');
+  broken.state.failWorkspaces = false;
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await cardFor(page, 'demo-portfolio').waitFor();
+  assert.match(await strip.getAttribute('aria-label'), /3 workspaces ready/);
   fixture.state.noChanges = true;
   await page.goto(base);
   await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
-  await page.locator('#changes-tab').click();
+  await menu(page, 'changes-tab');
   await page.getByRole('heading', { name: 'No changed files' }).waitFor();
-  await page.locator('#back-home').click();
+  await toHome(page);
   await cardFor(page, 'scratch-notes').getByRole('button', { name: 'Open workspace' }).click();
-  await page.locator('#changes-tab').click();
+  await menu(page, 'changes-tab');
   await page.getByRole('heading', { name: 'Git is not set up' }).waitFor();
   await shot('no-git');
 }, { allowConsole: [/400/] }); // the broken-controller fixture answers 400 on purpose
@@ -432,6 +497,7 @@ for (const viewport of VIEWPORTS) {
     await cardFor(page, 'demo-portfolio').waitFor();
     await check('home');
     await shot('home');
+    await page.locator('#health-strip').click(); await check('connection details'); await page.locator('#close-connection').click();
     await page.locator('#nav-settings').click();
     await page.locator('#settings-body .setting-card').nth(4).waitFor();
     await check('settings');
@@ -445,10 +511,13 @@ for (const viewport of VIEWPORTS) {
     await page.locator('#workspace-name').filter({ hasText: 'an-extraordinarily' }).waitFor();
     await check('workspace chats (long name)');
     await shot('workspace-long-name');
-    await page.locator('#changes-tab').click(); await page.locator('.change-row').first().waitFor(); await check('changes');
-    await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await check('files');
-    await page.locator('#status-tab').click(); await page.locator('#status-body .status-card').first().waitFor(); await check('status');
-    await page.locator('#chats-tab').click();
+    await menu(page, 'changes-tab'); await page.locator('.change-row').first().waitFor(); await check('changes');
+    await menu(page, 'files-tab'); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await check('files');
+    await menu(page, 'status-tab'); await page.locator('#status-body .status-card').first().waitFor(); await check('status');
+    await page.locator('#panel-menu-button').click(); await check('overflow menu'); await page.locator('#chats-tab').click();
+    await page.locator('#workspace-switch').click(); await check('switcher'); await page.locator('#close-switcher').click();
+    await page.locator('#new-chat').click(); await radio(page, 'GPT Test').waitFor(); await check('new chat');
+    await toChats(page);
     await startChat(page, 'show me the long output');
     await status(page, 'Completed');
     await check('chat with long unbroken output');
@@ -462,7 +531,7 @@ for (const viewport of VIEWPORTS) {
     await check('diff dialog');
     await shot('diff-dialog');
     assert.deepEqual(bad, [], `horizontal overflow at ${viewport.width}px`);
-    note(`checked 11 screens at ${viewport.width}x${viewport.height}`);
+    note(`checked 15 screens at ${viewport.width}x${viewport.height}`);
   }, { viewport: { width: viewport.width, height: viewport.height } });
 }
 
@@ -485,9 +554,9 @@ await runCase('M3-FOCUS-ORDER', 'keyboard focus order and visible focus indicato
   }
   const names = stops.map((stop) => stop.id || stop.label);
   assert.equal(stops[0].label, 'Skip to content');
-  const order = ['conn-pill', 'refresh-home', 'add-workspace'].map((id) => names.indexOf(id));
-  assert.ok(order.every((value) => value > 0) && order[0] < order[1] && order[1] < order[2], `home order ${names.join(' > ')}`);
-  assert.ok(names.includes('nav-home') || stops.some((stop) => stop.label === 'Workspaces') || stops.length > 8, 'reaches the primary navigation');
+  const order = ['conn-pill', 'nav-settings', 'add-workspace', 'search-workspaces', 'health-strip'].map((id) => names.indexOf(id));
+  assert.ok(order.every((value, index) => value > 0 && (!index || order[index - 1] < value)), `home order ${names.join(' > ')}`);
+  assert.ok(stops.some((stop) => /^Open workspace /.test(stop.label)), 'reaches the workspace rows');
   const hidden = stops.filter((stop) => stop.tag !== 'body' && !stop.own && !stop.ring);
   assert.deepEqual(hidden.map((stop) => stop.label), [], 'every focused control shows a visible focus indicator');
   await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
@@ -496,11 +565,20 @@ await runCase('M3-FOCUS-ORDER', 'keyboard focus order and visible focus indicato
   const composer = await focusStyle(page);
   assert.ok(composer.ring, 'composer focus ring is visible');
   await shot('composer-focus');
-  await page.locator('#chats-tab').focus();
-  await page.keyboard.press('ArrowRight');
-  assert.equal(await page.locator('#changes-tab').getAttribute('aria-selected'), 'true', 'tabs support arrow-key navigation');
-  await page.keyboard.press('End');
-  assert.equal(await page.locator('#status-tab').getAttribute('aria-selected'), 'true');
+  await page.locator('#chat-menu-button').focus();
+  await page.keyboard.press('Enter');
+  await page.locator('#workspace-menu').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.closest('dialog')?.id), 'workspace-menu', 'focus moves into the menu');
+  for (let index = 0; index < 20; index += 1) {
+    await page.keyboard.press('Tab');
+    assert.notEqual(await page.evaluate(() => document.activeElement === document.body ? 'browser' : document.activeElement.closest('dialog')?.id || 'page'), 'page', 'focus never reaches the page behind the menu');
+  }
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'chat-menu-button', 'Escape returns focus to the button that opened it');
+  await page.keyboard.press('Enter');
+  await page.locator('#files-tab').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'panel-title', 'a new view receives focus on its heading');
 });
 
 await runCase('M3-TOUCH-TARGETS', 'controls are at least 44px and have accessible names on every screen', async ({ page, base, shot }) => {
@@ -511,6 +589,9 @@ await runCase('M3-TOUCH-TARGETS', 'controls are at least 44px and have accessibl
       for (const node of document.querySelectorAll('button, a[href], select, input:not([type=file]):not([type=hidden]), summary, [role=treeitem], textarea')) {
         const box = node.getBoundingClientRect(); const style = getComputedStyle(node);
         if (!box.width || !box.height || style.visibility === 'hidden' || node.closest('[hidden], dialog:not([open])') || node.closest('.sr-only') || node.classList.contains('skip-link')) continue;
+        // A radio is the whole labelled row; its visible circle is not the target.
+        if (node.type === 'radio') { const label = node.closest('label').getBoundingClientRect(); if (label.height < 43.5 || label.width < 43.5) out.push(`radio ${node.name} ${Math.round(label.width)}x${Math.round(label.height)}`); continue; }
+        if (node.closest('.search')) { if (node.closest('.search').getBoundingClientRect().height < 43.5) out.push('search field'); continue; }
         if (node.closest('.message-content') || node.classList.contains('codex-link') || node.closest('.reasoning-summary')) continue;
         const name = (node.getAttribute('aria-label') || node.innerText || node.textContent || node.getAttribute('title') || node.labels?.[0]?.textContent || '').trim();
         if (box.height < 43.5 || box.width < 43.5) out.push(`${node.tagName.toLowerCase()}#${node.id || node.className} "${name.slice(0, 24)}" ${Math.round(box.width)}x${Math.round(box.height)}`);
@@ -521,14 +602,17 @@ await runCase('M3-TOUCH-TARGETS', 'controls are at least 44px and have accessibl
     for (const item of found) offenders.push(`${label}: ${item}`);
   };
   await page.goto(base); await cardFor(page, 'demo-portfolio').waitFor(); await audit('home');
+  await page.locator('#health-strip').click(); await audit('connection details'); await page.locator('#close-connection').click();
   await page.locator('#nav-settings').click(); await page.locator('#settings-body .setting-card').nth(4).waitFor(); await audit('settings');
   await page.locator('#nav-home').click();
   await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
   await page.locator('#new-chat').waitFor(); await audit('workspace');
-  await page.locator('#changes-tab').click(); await page.locator('.change-row').first().waitFor(); await audit('changes');
-  await page.locator('#files-tab').click(); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await audit('files');
-  await page.locator('#status-tab').click(); await page.locator('#status-body .status-card').first().waitFor(); await audit('status');
-  await page.locator('#chats-tab').click();
+  await menu(page, 'changes-tab'); await page.locator('.change-row').first().waitFor(); await audit('changes');
+  await menu(page, 'files-tab'); await page.getByRole('treeitem', { name: 'README.md' }).waitFor(); await audit('files');
+  await menu(page, 'status-tab'); await page.locator('#status-body .status-card').first().waitFor(); await audit('status');
+  await page.locator('#panel-menu-button').click(); await audit('overflow menu'); await page.locator('#chats-tab').click();
+  await page.locator('#workspace-switch').click(); await audit('switcher'); await page.locator('#close-switcher').click();
+  await page.locator('#new-chat').click(); await radio(page, 'GPT Test').waitFor(); await audit('new chat'); await toChats(page);
   await startChat(page, 'hold for the audit');
   await status(page, 'Working on VM'); await audit('chat running');
   await page.locator('#stop-turn').click(); await status(page, 'Stopped'); await audit('chat stopped');
@@ -546,7 +630,7 @@ await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the pu
     const forward = httpRequest({ host: upstream.hostname, port: upstream.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
       if (req.url === '/service-worker.js' && version === 'b') {
         const chunks = []; answer.on('data', (chunk) => chunks.push(chunk));
-        answer.on('end', () => { const body = Buffer.concat(chunks).toString().replace("'relay-shell-m3-2'", "'relay-shell-m3-3'"); const headers = { ...answer.headers }; delete headers['content-length']; res.writeHead(200, headers); res.end(body); });
+        answer.on('end', () => { const body = Buffer.concat(chunks).toString().replace("'relay-shell-v2-1'", "'relay-shell-v2-2'"); const headers = { ...answer.headers }; delete headers['content-length']; res.writeHead(200, headers); res.end(body); });
         return;
       }
       res.writeHead(answer.statusCode, answer.headers); answer.pipe(res);
@@ -568,7 +652,7 @@ await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the pu
     await page.evaluate(() => fetch('/api/workspaces').then((r) => r.json()));
     await page.evaluate(() => fetch('/api/providers').then((r) => r.json()));
     const cached = await page.evaluate(async () => { const out = []; for (const name of await caches.keys()) for (const request of await (await caches.open(name)).keys()) out.push(new URL(request.url).pathname); return out; });
-    assert.ok(cached.includes('/app.js') && cached.includes('/styles.css'), `shell cached: ${cached.join(',')}`);
+    assert.ok(['/app.js', '/ui.js', '/icons.js', '/tokens.css', '/styles.css'].every((file) => cached.includes(file)), `shell cached: ${cached.join(',')}`);
     assert.deepEqual(cached.filter((item) => item.startsWith('/api') || item.includes('login')), [], 'no private/API responses are cached');
     note(`cached shell entries: ${cached.length}`);
     await context.setOffline(true);
@@ -593,9 +677,9 @@ await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the pu
     const reloaded = page.waitForEvent('load');
     await page.locator('#apply-update').click();
     await reloaded;
-    await page.waitForFunction(async () => (await caches.keys()).includes('relay-shell-m3-3'), null, { timeout: 15000 });
+    await page.waitForFunction(async () => (await caches.keys()).includes('relay-shell-v2-2'), null, { timeout: 15000 });
     const names = await page.evaluate(() => caches.keys());
-    assert.ok(!names.includes('relay-shell-m3-2'), `old cache removed: ${names.join(',')}`);
+    assert.ok(!names.includes('relay-shell-v2-1'), `old cache removed: ${names.join(',')}`);
   } finally { proxy.close(); }
 }, { offline: true, allowConsole: [/ERR_INTERNET_DISCONNECTED/] });
 
@@ -613,6 +697,231 @@ await runCase('M3-SMALL-VIEWPORT', 'composer and status stay reachable on a shor
   await shot('short-viewport');
   await page.locator('#stop-turn').click(); await status(page, 'Stopped');
 });
+
+await runCase('M3-PROVIDER-STATES', 'signed out, incompatible, no entitlement and unreadable status each say what is wrong and what to do (stubbed provider answers)', async ({ page, base, shot }) => {
+  let claude = {};
+  const provider = (over) => ({ id: 'claude', label: 'Claude Code', installed: true, compatible: true, version: '2.1.0', auth: { state: 'signed_in' }, login: { command: 'claude auth login', instructions: 'Open a terminal on the VM and sign in there.' },
+    capabilities: { models: [{ id: 'default', label: 'Account default', efforts: ['low'] }], efforts: ['low'], login: 'terminal_instructions', approvals: 'blocked' }, ...over });
+  await page.route('**/api/providers*', async (route) => {
+    const response = await route.fetch(), body = await response.json();
+    return route.fulfill({ json: { ...body, providers: [body.providers.find((item) => item.id === 'codex'), provider(claude)] } });
+  });
+  const cases = [
+    ['signed-out', { auth: { state: 'signed_out' } }, /Sign-in needed/, 'Sign in', /Sign in to Claude[\s\S]*claude auth login/],
+    ['incompatible', { compatible: false, version: '1.0.0', auth: { state: 'unknown', detail: 'Relay needs a newer version.' } }, /Update needed/, 'How to update', /Relay needs a newer version\.[\s\S]*v1\.0\.0/],
+    ['no-entitlement', { auth: { state: 'no_entitlement', detail: 'This account has no active plan.' } }, /No active plan/, 'Details', /This account has no active plan\./],
+  ];
+  for (const [index, [name, answer, label, action, explanation]] of cases.entries()) {
+    claude = answer;
+    if (index) await toHome(page); // a reload returns to the last place, so leave from Home
+    await openDemo(page, base);
+    await page.locator('#new-chat').click();
+    const card = intro(page).locator('[data-provider-option="claude"]');
+    await card.waitFor();
+    assert.match(await card.innerText(), label);
+    assert.equal(await radio(page, /Claude/).count(), 0, `${name}: cannot be selected`);
+    await card.getByRole('button', { name: new RegExp(`^${action}`) }).click();
+    assert.match(await page.locator('#provider-setup').innerText(), explanation);
+    await shot(name);
+    await page.keyboard.press('Escape');
+    assert.equal(await card.getByRole('button').evaluate((node) => node === document.activeElement), true, `${name}: focus returns to the setup button`);
+  }
+  // Signing in elsewhere and checking again makes the agent selectable without a reload.
+  await intro(page).locator('[data-provider-option="claude"]').getByRole('button').click();
+  claude = {};
+  await page.locator('#provider-recheck').click();
+  await radio(page, /Claude/).waitFor();
+  assert.equal(await page.locator('#provider-setup').isVisible(), false);
+  // A failed status check is not proof of a problem: the agent stays selectable and is not called ready.
+  claude = { auth: { state: 'error', detail: 'The sign-in check timed out.' } };
+  await toHome(page);
+  await openDemo(page, base);
+  await page.locator('#new-chat').click();
+  await radio(page, /Claude/).waitFor();
+  const option = intro(page).locator('label').filter({ hasText: 'Claude Code' });
+  assert.match(await option.innerText(), /The sign-in check timed out\.[\s\S]*Status unchecked/);
+  assert.doesNotMatch(await option.innerText(), /Ready/);
+  await shot('status-error');
+});
+
+await runCase('M3-MENU-REACH', 'every action that left the screen is reachable from the overflow menu; no bottom navigation anywhere', async ({ page, base, shot }) => {
+  const bottomNav = async (label) => assert.equal(await page.locator('.app-nav, [role=tablist], nav:visible').count(), 0, `${label}: no bottom navigation`);
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor(); await bottomNav('home');
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await page.locator('#new-chat').waitFor(); await bottomNav('workspace');
+  await startChat(page, 'make something'); await status(page, 'Completed'); await bottomNav('chat');
+  await page.locator('#chat-menu-button').click();
+  for (const id of ['menu-model', 'menu-session', 'hide-chat', 'chats-tab', 'menu-preview', 'changes-tab', 'files-tab', 'status-tab', 'menu-switch', 'menu-settings']) assert.ok(await page.locator(`#${id}`).isVisible(), `${id} is in the menu`);
+  await shot('chat-menu');
+  await page.locator('#menu-model').click(); await page.locator('#model-settings-dialog').waitFor(); await page.locator('#close-model-settings').click();
+  await menu(page, 'menu-preview'); await page.locator('#preview-port').waitFor(); await page.locator('#close-preview').click();
+  for (const [id, title] of [['changes-tab', 'Changes'], ['files-tab', 'Files'], ['status-tab', 'Workspace status']]) {
+    await menu(page, id);
+    assert.equal(await page.locator('#panel-title').innerText(), title); await bottomNav(title);
+    await page.locator('#panel-back').click();
+    assert.ok(await page.locator('#message-list').isVisible(), `Back from ${title} returns to the chat`);
+  }
+  await menu(page, 'menu-session');
+  assert.match(await page.locator('#session-details').innerText(), /Provider\s+Codex[\s\S]*State\s+Completed/);
+  assert.match(await page.locator('#status-body').innerText(), /Codex has full access as the VM user and can read files such as \.env/, 'disclosure stays in the details');
+  await page.locator('#panel-back').click();
+  await menu(page, 'menu-settings'); await page.locator('#settings-body .setting-card').first().waitFor();
+  await page.locator('#nav-home').click();
+  assert.ok(await page.locator('#message-list').isVisible(), 'Back from Settings returns to the chat');
+  let hidden = 0;
+  await page.route('**/conversations/thread-1', (route) => { if (route.request().method() !== 'DELETE') return route.continue(); hidden += 1; return route.fulfill({ status: 204 }); });
+  await menu(page, 'hide-chat'); await page.locator('#confirm-cancel').click(); assert.equal(hidden, 0, 'hiding needs a confirmation');
+  await menu(page, 'hide-chat'); await page.locator('#confirm-accept').click();
+  await page.locator('#new-chat').waitFor(); assert.equal(hidden, 1);
+});
+
+await runCase('M3-HOME-LISTS', 'health strip, connection details, workspace search and filters show only real data', async ({ page, base, shot }) => {
+  await page.goto(base);
+  await cardFor(page, 'demo-portfolio').waitFor();
+  await page.locator('#health-strip r-brand[name="claude"]').waitFor();
+  assert.match(await page.locator('#health-strip').getAttribute('aria-label'), /Private connection: Online\. Codex: Ready\. Claude Code: Not installed\. 3 workspaces ready/);
+  await page.locator('#health-strip').click();
+  assert.match(await page.locator('#connection-sheet').innerText(), /Codex\s+Ready[\s\S]*Not installed[\s\S]*3 ready[\s\S]*Synced/);
+  await shot('connection');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'health-strip', 'focus returns to the strip');
+  const names = () => page.locator('article.workspace:visible h2').allInnerTexts();
+  const filter = (name) => page.locator('#workspace-filters').getByRole('button', { name }).click();
+  await filter('Active'); assert.deepEqual(await names(), []); await page.getByText('No task is running.').waitFor();
+  await filter('Recent'); assert.deepEqual(await names(), [], 'nothing was opened on this device yet');
+  await filter('All'); assert.equal((await names()).length, 4);
+  await page.locator('#search-workspaces').click();
+  await page.keyboard.type('NOTES'); assert.deepEqual(await names(), ['scratch-notes']);
+  await shot('search');
+  await page.locator('#workspace-search').fill('zzz'); await page.getByText('No workspace matches').waitFor();
+  await page.keyboard.press('Escape'); assert.equal((await names()).length, 4, 'closing the search clears it');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'search-workspaces');
+  await cardFor(page, 'demo-portfolio').getByRole('button', { name: 'Open workspace' }).click();
+  await startChat(page, 'hold for the active filter'); await status(page, 'Working on VM');
+  await toHome(page);
+  await page.locator('#resume-card').waitFor();
+  await filter('Active'); assert.deepEqual(await names(), ['demo-portfolio']);
+  assert.match(await cardFor(page, 'demo-portfolio').innerText(), /1 running/);
+  await filter('Recent'); assert.deepEqual(await names(), ['demo-portfolio']);
+  await shot('running-home');
+  await page.locator('#resume-task').click(); await status(page, 'Working on VM');
+});
+
+await runCase('M3-CHATS-SWITCHER', 'chat search and filters, session state on the row, workspace and chat switcher', async ({ page, fixture, base, shot }) => {
+  await openDemo(page, base);
+  await startChat(page, 'hold for the switcher'); await status(page, 'Working on VM');
+  await page.locator('#back-to-chats').click();
+  const row = page.locator('.conversation-row');
+  await row.first().waitFor();
+  assert.equal(await row.count(), 1, 'a running task and its chat are one row');
+  assert.match(await row.innerText(), /Running/);
+  const filter = (name) => page.locator('#chat-filters').getByRole('button', { name }).click();
+  await filter('Saved'); assert.equal(await row.count(), 0); await page.getByText('No saved chats.').waitFor();
+  await filter('Running'); assert.equal(await row.count(), 1);
+  await filter('All');
+  await page.locator('#search-chats').click(); await page.locator('#chat-search').fill('nothing like this'); await page.getByText('No chat matches').waitFor();
+  await page.locator('#close-chat-search').click(); assert.equal(await row.count(), 1);
+  await row.click(); await status(page, 'Working on VM');
+  fixture.finish(); await status(page, 'Completed');
+  await page.locator('#chat-switch').click();
+  const sheet = page.locator('#switcher');
+  await sheet.locator('.switch-chat[aria-current="page"]').filter({ hasText: 'Landing page tweaks' }).waitFor();
+  assert.equal(await sheet.locator('.switch-ws').count(), 3, 'only workspaces that can be opened');
+  await shot('switcher');
+  await page.locator('#switcher-search').fill('scratch');
+  assert.equal(await sheet.locator('.switch-ws').count(), 1);
+  await sheet.locator('.switch-ws').click();
+  await page.locator('#workspace-name').filter({ hasText: 'scratch-notes' }).waitFor();
+  await page.locator('#workspace-switch').click();
+  await page.locator('#switcher-new-chat').click();
+  await radio(page, 'GPT Test').waitFor();
+  assert.match(await page.locator('#chat-workspace').innerText(), /scratch-notes/);
+});
+
+await runCase('M3-DRAFTS', 'a draft belongs to its chat and survives navigation and reload; it is cleared once sent', async ({ page, base }) => {
+  await openDemo(page, base);
+  await startChat(page, 'first message'); await status(page, 'Completed');
+  await page.locator('#prompt').fill('half a thought');
+  await menu(page, 'files-tab'); await page.locator('#panel-back').click();
+  assert.equal(await page.locator('#prompt').inputValue(), 'half a thought', 'kept across Files');
+  await page.locator('#back-to-chats').click(); await page.locator('#new-chat').click();
+  assert.equal(await page.locator('#prompt').inputValue(), '', 'not carried into another chat');
+  await page.locator('#prompt').fill('a new idea');
+  await page.locator('#back-to-chats').click(); await page.locator('.conversation-row').first().click();
+  await page.waitForFunction(() => document.querySelector('#prompt').value === 'half a thought');
+  await page.reload(); await status(page, 'Completed');
+  assert.equal(await page.locator('#prompt').inputValue(), 'half a thought', 'kept across a reload');
+  await page.getByRole('button', { name: 'Send message' }).click(); await status(page, 'Completed');
+  await page.waitForFunction(() => document.querySelector('#prompt').value === '' && !document.querySelector('#prompt').disabled);
+  await page.locator('#back-to-chats').click(); await page.locator('#new-chat').click();
+  assert.equal(await page.locator('#prompt').inputValue(), 'a new idea');
+  const before = (await page.locator('#prompt').boundingBox()).height;
+  await page.locator('#prompt').fill('1\n2\n3\n4'); const four = (await page.locator('#prompt').boundingBox()).height;
+  await page.locator('#prompt').fill('1\n2\n3\n4\n5\n6\n7'); const seven = (await page.locator('#prompt').boundingBox()).height;
+  assert.deepEqual([before, four, seven], [44, 116, 116], 'the field grows to four lines and then scrolls');
+});
+
+await runCase('M3-CHAT-LAYOUT', 'one 56px header, idle timeline at least 80% of 390x844, disclosure visible before the first message', async ({ page, base, shot }) => {
+  await openDemo(page, base);
+  await page.locator('#new-chat').click(); await radio(page, 'GPT Test').waitFor();
+  for (const size of [PHONE, { width: 320, height: 568 }]) {
+    await page.setViewportSize(size);
+    const note = await page.locator('#codex-access-note').boundingBox(), field = await page.locator('#composer').boundingBox();
+    assert.match(await page.locator('#codex-access-note').innerText(), /Codex has full access as the VM user and can read files such as \.env/);
+    assert.ok(note.y > 56 && note.y + note.height <= field.y && field.y + field.height <= size.height, `disclosure is on screen at ${size.width}x${size.height}`);
+  }
+  await shot('disclosure-320');
+  await page.setViewportSize(PHONE);
+  await page.locator('#prompt').fill('make something'); await page.locator('#send-message').click(); await status(page, 'Completed');
+  assert.equal(await page.locator('.topbar:visible').count(), 1, 'one header');
+  assert.equal((await page.locator('.topbar:visible').boundingBox()).height, 56);
+  const list = await page.locator('#message-list').boundingBox();
+  assert.ok(list.height / 844 >= 0.8, `idle timeline is ${(list.height / 8.44).toFixed(1)}% of the screen`);
+  assert.deepEqual(await page.locator('.message-content p').first().evaluate((node) => { const style = getComputedStyle(node.closest('.message')); return [style.fontSize, style.lineHeight]; }), ['16px', '25px'], 'prose is 16/25');
+  await shot('idle-chat');
+});
+
+await runCase('M3-TOOL-GROUPS', 'consecutive actions share one card, failures are counted on it, unfinished actions are not called done', async ({ page, fixture, base, shot }) => {
+  await openDemo(page, base);
+  await startChat(page, 'hold for tools'); await status(page, 'Working on VM');
+  const tool = (id, phase, name, summary) => fixture.emit({ type: 'tool', phase, toolUseId: id, name, summary });
+  tool('a', 'started', 'Read', 'src/app.js'); tool('a', 'completed');
+  tool('b', 'started', 'Bash', 'npm test'); tool('b', 'failed');
+  tool('c', 'started', 'Edit', 'src/app.js');
+  const groups = page.locator('.tool-group');
+  await groups.locator('summary').filter({ hasText: '3 actions · 1 running · 1 failed' }).waitFor();
+  assert.equal(await groups.count(), 1);
+  assert.equal(await groups.locator('.tool-steps').isVisible(), false, 'details stay closed until asked for');
+  fixture.emit({ type: 'delta', itemId: 'text-2', text: 'Something in between.' });
+  tool('d', 'started', 'Grep', '<img src=x onerror=alert(1)>'); tool('d', 'completed');
+  await groups.nth(1).locator('summary').filter({ hasText: '1 action' }).waitFor();
+  await groups.nth(1).locator('summary').click();
+  assert.match(await groups.nth(1).innerText(), /Grep[\s\S]*<img src=x onerror=alert\(1\)>/, 'provider text is shown as text');
+  fixture.finish(); await status(page, 'Completed');
+  await groups.first().locator('summary').click();
+  assert.match(await groups.first().locator('li').nth(1).innerText(), /Bash failed\s+npm test/);
+  assert.match(await groups.first().locator('li').nth(2).innerText(), /Edit no result recorded/);
+  await shot('tool-groups');
+});
+
+await runCase('M3-DESKTOP-RAIL', 'desktop rail reaches workspaces, chats, new chat, Settings and home', async ({ page, base, shot }) => {
+  await openDemo(page, base);
+  const rail = page.locator('#rail');
+  assert.equal(await rail.locator('.switch-ws[aria-current="true"]').innerText().then((text) => /demo-portfolio/.test(text)), true);
+  await startChat(page, 'from the desktop'); await status(page, 'Completed');
+  await rail.locator('.switch-chat[aria-current="page"]').filter({ hasText: 'Landing page tweaks' }).waitFor();
+  assert.equal((await page.locator('#rail').boundingBox()).width, 288);
+  await shot('rail-chat');
+  await page.locator('#rail-new-chat').click(); await radio(page, 'GPT Test').waitFor();
+  await rail.locator('.switch-chat').first().click(); await status(page, 'Completed');
+  await page.locator('#rail-chats').click(); await page.locator('#new-chat').waitFor();
+  await rail.locator('.switch-ws').filter({ hasText: 'scratch-notes' }).click();
+  await page.locator('#workspace-name').filter({ hasText: 'scratch-notes' }).waitFor();
+  await page.locator('#nav-settings').click(); await page.locator('#settings-body .setting-card').first().waitFor();
+  await page.locator('#rail-home').click(); await cardFor(page, 'demo-portfolio').waitFor();
+  await shot('rail-home');
+}, { viewport: { width: 1280, height: 800 }, env: 'desktop browser' });
 
 // ---------------------------------------------------------------------------------------------------------------
 await browser.close();

@@ -10,6 +10,8 @@ import { promisify } from 'node:util';
 import { createRelayServer } from '../server.mjs';
 import { FixtureScopes } from './fixtures/session-fixtures.mjs';
 
+// Files and Chats are items of the overflow menu in the open header.
+const openView = async (page, view) => { await page.locator('[data-opens-menu]:visible').click(); await page.locator(`#${view}-tab`).click(); };
 const playwright = process.env.RELAY_PLAYWRIGHT_MODULE;
 if (!playwright) throw new Error('Set RELAY_PLAYWRIGHT_MODULE to an installed Playwright index.mjs.');
 const { chromium } = await import(pathToFileURL(playwright));
@@ -208,7 +210,7 @@ try {
     assert.match(await page.title(), /Relay/);
     await page.locator('article.workspace').filter({ has: page.getByRole('heading', { name: workspace.name, exact: true }) })
       .getByRole('button', { name: 'Open workspace' }).click();
-    await page.locator('#files-tab').click();
+    await openView(page, 'files');
     async function readInBrowser(file, expected, screenshot) {
       await page.getByRole('treeitem', { name: file }).click();
       await page.locator('#file-content').getByText(expected, { exact: true }).waitFor({ timeout: 8000 });
@@ -224,7 +226,7 @@ try {
     });
     assert.equal(blocked.status(), 409);
     if (writer) {
-      await page.locator('#chats-tab').click();
+      await openView(page, 'chats');
       await page.locator('#new-chat').click();
       await page.locator('#prompt').fill('Try to start while the writer conflict is pending');
       const conflict = page.waitForResponse((response) => response.request().method() === 'POST' && /\/sessions$/.test(response.url()));
@@ -234,7 +236,7 @@ try {
       if (process.env.RELAY_ATOMIC_SCREENSHOTS) {
         await page.screenshot({ path: path.join(process.env.RELAY_ATOMIC_SCREENSHOTS, 'writer-recovery.png') });
       }
-      await page.locator('#files-tab').click();
+      await openView(page, 'files');
     }
 
     if (workspace.name === 'rollback') {
@@ -275,7 +277,7 @@ try {
       assert.deepEqual(await signature(restored), original);
     }
 
-    await page.locator('#chats-tab').click();
+    await openView(page, 'chats');
     await page.locator('#new-chat').click();
     await page.locator('#prompt').fill('Confirm the workspace can start a task');
     const accepted = page.waitForResponse((response) => response.request().method() === 'POST' && /\/sessions$/.test(response.url()));
