@@ -421,3 +421,7 @@ code, pre, kbd { font-family: var(--mono); }
   .nav-item, .tab { flex-direction: row; gap: 6px; }
   .nav-item svg, .tab svg { height: 18px; width: 18px; }
 }
+
+.approval-input { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto; width: 100%; user-select: text; }
+.tool-group li:has(.approval-input) { flex-wrap: wrap; }
+#autonomous-field { display: block; }

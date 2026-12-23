@@ -32,3 +32,13 @@ Environment values: fixture, local, disposable SSH, disposable SSH peer (local c
 | SUITE-PY | M1 | local | (see BASE-PY) | PASS | - | 246 OK (2 skipped) (259f1d6). |
 | SUITE-CLI | M1 | local | `bash scripts/check-cli-package.sh` | PASS | - | At 259f1d6. |
 | M5-LOCAL | M5 | local rehearsal (disposable SSH peer + local controller) | 79078ff | PASS | docs/sprint/M5_REHEARSAL.md | 8/8 cases, 107 checks, 0 failed, 107 s. Real Claude Code 2.1.355 and Codex 0.174.0 turns. Not a live guest. |
+
+## Claude permission fix (2026-12-23)
+
+| Case | Environment | Result | Evidence |
+| --- | --- | --- | --- |
+| Full PWA suite | local fixtures | 189 pass, 0 fail, 1 skip | [Acceptance](CLAUDE_PERMISSIONS_ACCEPTANCE.md) |
+| Shared workspace/handoff guards | cross-language fixtures | 6 pass | Same |
+| Permission modes, approve/deny, resume, Stop | installed Claude CLI 2.1.357 | 8 pass | Same |
+| Permission selection, approvals, reload, autonomous consent, Stop | browser-emulated phone | PASS | Same |
+| Physical phone and delegated production guest cgroup | real environment | NOT RUN | Required before release; no deployment in this PR |

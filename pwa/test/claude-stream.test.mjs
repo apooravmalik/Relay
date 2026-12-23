@@ -39,7 +39,7 @@ test('tool_use, tool_result and permission denial become tool and blocked-approv
   assert.deepEqual(events[0], { type: 'tool', phase: 'started', toolUseId: 'toolu_1', name: 'Bash', summary: 'npm test' });
   assert.deepEqual(events[1], { type: 'tool', phase: 'started', toolUseId: 'toolu_2', name: 'Write', summary: '/w/hello.txt' });
   assert.equal(events[2].type, 'approval'); assert.equal(events[2].state, 'blocked'); assert.equal(events[2].tool, 'Bash'); assert.equal(events[2].summary, 'npm test');
-  assert.match(events[2].message, /cannot show approval prompts/);
+  assert.match(events[2].message, /effective permission policy/);
   assert.deepEqual(events[3], { type: 'tool', phase: 'failed', toolUseId: 'toolu_1', name: 'Bash', summary: 'npm test' });
   assert.deepEqual(events[4], { type: 'tool', phase: 'completed', toolUseId: 'toolu_2', name: 'Write', summary: '/w/hello.txt' });
   assert.deepEqual(events[5], { type: 'tool', phase: 'started', toolUseId: 'toolu_3', name: 'Read', summary: '/w/a.js', parentToolUseId: 'toolu_agent' });

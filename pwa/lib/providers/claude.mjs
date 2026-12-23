@@ -6,16 +6,17 @@
 //   - `--session-id <uuid>` to create a session and `--resume <id>` to continue one
 //   - SIGINT, the documented way to end a turn, sent only to the process Relay spawned.
 //     It is followed by SIGTERM. The cgroup scope owned by the SessionManager covers descendants.
-// Permissions are conservative and explicit: acceptEdits, with permission prompts off.
-// Nothing is ever bypassed.
+// Permission prompts use the installed CLI's SDK stdio control protocol.
+// Bypass requires explicit authorization on each turn; no permission rules are saved.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { relayVmDeveloperInstructions } from '../codex.mjs';
 import { SessionError } from '../session-store.mjs';
+import { claudePermissionModes, claudePermissions } from './claude-permissions.mjs';
 import { createClaudeStreamParser } from './claude-stream.mjs';
 import { classifyClaudeError, claudeError, ProviderError, providerErrorMessages } from './errors.mjs';
 
-export const MIN_CLAUDE_VERSION = [2, 1, 259];
+export const MIN_CLAUDE_VERSION = [2, 1, 357];
 export const CLAUDE_LOGIN_COMMAND = 'claude auth login';
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 // Static alias catalog from the official model-config docs. `fable` is excluded on purpose:
@@ -29,7 +30,7 @@ export const claudeModels = [
 const parentSessionVariables = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_CHILD_NOTES_DIR',
   'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_PID'];
 const loginInstructions = `Open a terminal on your Relay guest, run \`${CLAUDE_LOGIN_COMMAND}\`, and finish sign-in in your browser. Then refresh Relay.`;
-const approvalsDetail = 'Claude Code runs headless in acceptEdits mode with permission prompts off. It edits files inside the workspace without asking. Any other action that needs approval is denied and shown as blocked.';
+const approvalsDetail = 'Approve or deny individual tool requests in Relay. CLI rules still apply. Autonomous mode bypasses Claude checks only after authorization for that turn; it does not add OS isolation.';
 
 export function parseVersion(text) {
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(String(text || ''));
@@ -60,7 +61,7 @@ export function validateClaudeSelection({ model, effort } = {}) {
 
 export function createClaudeProvider({
   command = 'claude', spawn = nodeSpawn, env = process.env, maxTurns = Number.parseInt(process.env.RELAY_CLAUDE_MAX_TURNS || '', 10) || null,
-  instructions = relayVmDeveloperInstructions, tools = null, cacheMs = 5000, now = Date.now, interruptGraceMs = 5000, exitDrainMs = 2000, commandTimeoutMs = 15000,
+  instructions = relayVmDeveloperInstructions, tools = null, cacheMs = 5000, now = Date.now, interruptGraceMs = 5000, exitDrainMs = 2000, commandTimeoutMs = 15000, approvalTimeoutMs = 10 * 60 * 1000,
 } = {}) {
   const active = new Map();
   const cache = new Map();
@@ -124,7 +125,7 @@ export function createClaudeProvider({
       id: 'claude', label: 'Claude Code', ...installation, auth,
       capabilities: {
         models: installation.installed ? claudeModels : [], efforts: installation.installed ? efforts : [],
-        resume: true, interrupt: true, history: 'relay', approvals: 'blocked', approvalsDetail, login: 'terminal_instructions', logout: false,
+        resume: true, interrupt: true, history: 'relay', approvals: 'supported', permissionModes: claudePermissionModes, defaultPermissionMode: 'manual', approvalsDetail, login: 'terminal_instructions', logout: false,
       },
       login: { command: CLAUDE_LOGIN_COMMAND, instructions: loginInstructions },
     };
@@ -132,6 +133,7 @@ export function createClaudeProvider({
 
   async function validateInput(input) {
     validateClaudeSelection(input);
+    claudePermissions(input);
     const installation = await probe();
     if (!installation.installed) throw new SessionError(providerErrorMessages.PROVIDER_UNAVAILABLE, 503, 'PROVIDER_UNAVAILABLE');
     if (!installation.compatible) throw new SessionError(`Claude Code ${MIN_CLAUDE_VERSION.join('.')} or later is required. Run \`claude update\` in your Relay guest terminal.`, 503, 'PROVIDER_UNAVAILABLE');
@@ -139,9 +141,12 @@ export function createClaudeProvider({
     if (auth.state === 'signed_out') throw new SessionError(providerErrorMessages.AUTH_REQUIRED, 409, 'AUTH_REQUIRED');
   }
 
-  function buildArgs({ sessionId, resume, model, effort }) {
+  function buildArgs({ sessionId, resume, model, effort, ...selection }) {
+    const permissions = claudePermissions(selection);
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-      '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--append-system-prompt', instructions];
+      '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio',
+      '--disallowed-tools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
+      '--permission-mode', permissions.mode, '--permission-prompts', permissions.prompts, '--append-system-prompt', instructions];
     if (model && model !== 'default') args.push('--model', model);
     if (effort) args.push('--effort', effort);
     if (maxTurns) args.push('--max-turns', String(maxTurns));
@@ -151,33 +156,82 @@ export function createClaudeProvider({
     return args;
   }
 
-  function run({ cwd, text, threadId = null, model = null, effort = null, spawnOptions = {}, onEvent = () => {} }) {
+  function run({ cwd, text, threadId = null, model = null, effort = null, permissionMode, autonomousAuthorized, spawnOptions = {}, onEvent = () => {} }) {
+    const permissions = claudePermissions({ permissionMode, autonomousAuthorized });
     const sessionId = threadId || randomUUID();
-    const args = buildArgs({ sessionId, resume: Boolean(threadId), model, effort });
+    const args = buildArgs({ sessionId, resume: Boolean(threadId), model, effort, permissionMode, autonomousAuthorized });
     if (!threadId) onEvent({ type: 'conversation', conversation: { id: sessionId, name: preview(text), preview: preview(text), model, provider: 'claude' } });
     const launch = typeof spawnOptions.wrap === 'function' ? spawnOptions.wrap([command, ...args]) : { command, args };
     return new Promise((resolve, reject) => {
       let child, settled = false, concluded = false, interruptRequested = false, failure = null, turnId = null, initialized = false, stderr = '', exited = false, graceTimer, drainTimer;
       const key = activeKey(cwd, sessionId);
+      const pending = new Map();
+      const write = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+      const approvalEvent = (requestId, entry, state, message) => onEvent({ type: 'approval', requestId, state,
+        tool: entry.tool, toolUseId: entry.toolUseId, input: entry.input, message });
+      const answer = (requestId, decision, message = decision === 'allow' ? 'Approved once in Relay.' : 'Denied in Relay.') => {
+        const entry = pending.get(requestId);
+        if (!entry || settled || exited || failure || interruptRequested) throw new SessionError('This approval is no longer pending.', 409, 'STALE_APPROVAL');
+        // Persist the decision before letting the CLI execute. Never apply suggested permission rules.
+        approvalEvent(requestId, entry, decision === 'allow' ? 'approved' : 'denied', message);
+        pending.delete(requestId); clearTimeout(entry.timer);
+        write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
+          response: decision === 'allow' ? { behavior: 'allow', updatedInput: entry.input } : { behavior: 'deny', message } } });
+      };
       const finish = (error, value) => {
         if (settled) return;
         settled = true;
         clearTimeout(graceTimer); clearTimeout(drainTimer);
+        for (const entry of pending.values()) clearTimeout(entry.timer);
+        pending.clear();
         if (active.get(key)?.child === child) active.delete(key);
         if (error) reject(error); else resolve(value);
       };
       const stopChild = (signal = 'SIGTERM') => { try { if (!exited) child.kill(signal); } catch {} };
       const fail = (error) => { if (!failure) failure = error; stopChild(); };
       const parser = createClaudeStreamParser({
+        onControl: (message) => {
+          if (failure || settled || exited) return;
+          try {
+            if (message.type === 'control_cancel_request') {
+              const entry = pending.get(message.request_id);
+              if (entry) { approvalEvent(message.request_id, entry, 'cancelled', 'Claude cancelled this request.'); clearTimeout(entry.timer); pending.delete(message.request_id); }
+              return;
+            }
+            if (message.type !== 'control_request') return;
+            const requestId = message.request_id, request = message.request;
+            if (typeof requestId !== 'string' || !requestId || requestId.length > 200 || pending.has(requestId)) throw new Error('Invalid Claude control request.');
+            if (request?.subtype !== 'can_use_tool') {
+              write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: 'Relay does not support this control request.' } });
+              return;
+            }
+            const entry = { tool: request.tool_name, toolUseId: request.tool_use_id, input: request.input };
+            if (typeof entry.tool !== 'string' || entry.tool.length > 100 || (entry.toolUseId != null && (typeof entry.toolUseId !== 'string' || entry.toolUseId.length > 200)) || !entry.input || typeof entry.input !== 'object' || Array.isArray(entry.input)) throw new Error('Invalid Claude approval request.');
+            // Question forms and mode changes need richer UI semantics. Fail closed until supported.
+            if (['AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode'].includes(entry.tool) || JSON.stringify(entry.input).length > 32000 || pending.size >= 16 || permissions.prompts !== 'host' || interruptRequested) {
+              write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { behavior: 'deny', message: 'Relay cannot approve this request. Select a permission mode for a new turn if needed.' } } });
+              onEvent({ type: 'approval', state: 'blocked', tool: entry.tool, message: 'Unsupported interaction, permission policy, or oversized request; denied. Select next-turn permissions in Relay for mode changes.' });
+              return;
+            }
+            pending.set(requestId, entry);
+            entry.timer = setTimeout(() => { try { answer(requestId, 'deny', 'Approval expired after ten minutes.'); } catch (error) { fail(error); } }, approvalTimeoutMs);
+            entry.timer.unref?.();
+            approvalEvent(requestId, entry, 'pending', 'Review the complete tool input. Approval applies to this call only.');
+          } catch (error) { fail(error); }
+        },
         onEvent: (event) => {
           if (failure) return;
           try {
             if (event.type === 'init') {
               if (event.sessionId !== sessionId) return fail(claudeError('SESSION_MISMATCH'));
+              onEvent({ type: 'permissions', requestedMode: permissions.mode, effectiveMode: event.permissionMode || null, prompts: permissions.prompts, autonomousAuthorized: permissions.autonomousAuthorized });
+              if (permissions.mode !== 'bypassPermissions' && event.permissionMode === 'bypassPermissions') return fail(new SessionError('Claude reported an unauthorized permission bypass. Execution stopped.'));
               if (!turnId) { turnId = event.uuid || randomUUID(); onEvent({ type: 'turn', threadId: sessionId, turnId }); }
               return undefined;
             }
-            return onEvent(event);
+            const result = onEvent(event);
+            if (event.type === 'result') child.stdin.end();
+            return result;
           } catch (error) { return fail(error); }
         },
       });
@@ -187,8 +241,10 @@ export function createClaudeProvider({
         return finish(error?.code === 'ENOENT' ? claudeError('PROVIDER_UNAVAILABLE') : claudeError('PROVIDER_ERROR'));
       }
       active.set(key, {
-        child,
+        child, answer,
         interrupt() {
+          for (const [requestId, entry] of pending) { approvalEvent(requestId, entry, 'cancelled', 'Task stopped.'); clearTimeout(entry.timer); }
+          pending.clear();
           interruptRequested = true;
           stopChild('SIGINT');
           clearTimeout(graceTimer);
@@ -196,8 +252,9 @@ export function createClaudeProvider({
           graceTimer.unref?.();
         },
       });
-      child.stdin.on('error', () => {});
-      child.stdin.end(text);
+      child.stdin.on('error', () => { if (!exited && !parser.state.result) fail(claudeError('PROVIDER_ERROR')); });
+      write({ type: 'control_request', request_id: 'relay-initialize', request: { subtype: 'initialize' } });
+      write({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: sessionId });
       child.stdout.on('data', (chunk) => {
         if (!initialized) { initialized = true; try { spawnOptions.onInitialized?.(); } catch (error) { fail(error); } }
         parser.push(chunk);
@@ -256,6 +313,12 @@ export function createClaudeProvider({
   return {
     id: 'claude', label: 'Claude Code', requiresKnownSession: true, historySource: 'relay',
     probe, authStatus, describe, validateInput, run, interrupt, buildArgs,
+    respondApproval({ cwd, threadId, requestId, decision }) {
+      const entry = active.get(activeKey(cwd, threadId));
+      if (!entry) throw new SessionError('This approval is no longer pending.', 409, 'STALE_APPROVAL');
+      if (!['allow', 'deny'].includes(decision)) throw new SessionError('Choose allow or deny.', 400);
+      entry.answer(requestId, decision);
+    },
     models: async () => claudeModels,
     validateThread: async () => {},
     activeRuns: () => active.size,

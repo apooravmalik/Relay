@@ -20,6 +20,8 @@ const composer = document.querySelector('#composer');
 const fileViewer = document.querySelector('#file-viewer');
 const workspaceCreator = document.querySelector('#workspace-creator');
 const chatSettings = document.querySelector('#new-chat-settings');
+const permissionSelect = document.querySelector('#chat-permission-mode');
+const autonomousAuthorized = document.querySelector('#autonomous-authorized');
 const modelSelect = document.querySelector('#chat-model');
 const effortSelect = document.querySelector('#chat-effort');
 const uploadInput = document.querySelector('#file-upload');
@@ -339,10 +341,36 @@ async function loadProviders(force = false) {
     if (error.status === 404) { state.providers = null; state.providersAt = Date.now(); }
   }
   renderProviderSelect();
+  renderPermissions();
   renderSetup();
   return state.providers;
 }
 
+function renderPermissions() {
+  const modes = providerCapability('permissionModes') || [];
+  const previous = permissionSelect.value;
+  permissionSelect.replaceChildren(...modes.map((mode) => option(mode.id, mode.label)));
+  permissionSelect.value = modes.some((mode) => mode.id === previous) ? previous : providerCapability('defaultPermissionMode') || '';
+  autonomousAuthorized.checked = false;
+  document.querySelector('#permission-field').hidden = !modes.length;
+  updatePermissionSelection();
+}
+function updatePermissionSelection() {
+  const mode = (providerCapability('permissionModes') || []).find((mode) => mode.id === permissionSelect.value);
+  const detail = document.querySelector('#permission-detail');
+  detail.hidden = !mode; detail.textContent = mode?.detail || '';
+  document.querySelector('#autonomous-field').hidden = mode?.id !== 'bypassPermissions';
+}
+function showEffectivePermissions() {
+  const node = document.querySelector('#effective-permissions');
+  const session = state.session;
+  node.hidden = session?.provider !== 'claude';
+  if (node.hidden) return;
+  const p = session.permissions;
+  node.textContent = p?.effectiveMode
+    ? `This turn · effective permissions: ${p.effectiveMode} · prompts: ${p.prompts}. ${p.effectiveMode === 'bypassPermissions' ? 'Claude permission checks bypassed. ' : ''}CLI rules and VM user access apply; workspace locks are not an OS sandbox.`
+    : `This turn · requested permissions: ${p?.requestedMode || 'unknown'} · effective permissions not reported${finishedStates.has(session.state) ? ' (historical or failed startup)' : ' yet'}.`;
+}
 function updateAccessNote() {
   const note = document.querySelector('#codex-access-note');
   const blocked = providerCapability('approvals') === 'blocked';
@@ -373,6 +401,7 @@ function updateAgentChip() {
 async function loadModels(preferredProvider) {
   await loadProviders();
   if (preferredProvider && providerInfo(preferredProvider)) providerSelect.value = preferredProvider;
+  renderPermissions();
   const id = activeProviderId();
   const info = providerInfo(id);
   if (info) {
@@ -962,8 +991,8 @@ function toolGroup(tools) {
   return group;
 }
 function refreshToolSummary(group) {
-  const steps = group.querySelectorAll('li').length, blocked = group.querySelectorAll('li[data-tone="warn"]').length;
-  group.querySelector('summary').textContent = `Tool activity · ${steps} step${steps === 1 ? '' : 's'}${blocked ? ` · ${blocked} blocked` : ''}`;
+  const steps = group.querySelectorAll('li').length, blocked = group.querySelectorAll('li[data-tone="warn"]').length, pending = group.querySelectorAll('li[data-approval-state="pending"]').length;
+  group.querySelector('summary').textContent = `Tool activity · ${steps} step${steps === 1 ? '' : 's'}${pending ? ` · ${pending} awaiting approval` : ''}${blocked ? ` · ${blocked} blocked or denied` : ''}`;
 }
 function appendToolEvent(tools, event) {
   const key = event.toolUseId || event.itemId || `tool-${event.id}`;
@@ -977,11 +1006,33 @@ function appendToolEvent(tools, event) {
 }
 function appendApprovalEvent(tools, event) {
   const group = toolGroup(tools);
-  const item = element('li');
-  item.dataset.tone = 'warn';
-  const blocked = event.state === 'blocked';
-  item.append(badge(blocked ? 'blocked' : 'declined', 'warn'), element('code', '', event.tool || 'approval'), element('span', 'tool-summary', event.summary || event.message || (blocked ? 'This action needed approval and was denied.' : 'An approval request was declined automatically.')));
-  group.querySelector('ul').append(item);
+  let item = [...group.querySelectorAll('[data-approval-id]')].find((node) => node.dataset.approvalId === event.requestId);
+  if (!item) { item = element('li'); group.querySelector('ul').append(item); }
+  if (event.requestId) item.dataset.approvalId = event.requestId;
+  item.dataset.approvalState = event.state || 'declined';
+  item.dataset.tone = ['blocked', 'denied', 'declined'].includes(event.state) ? 'warn' : 'idle';
+  item.replaceChildren(badge(event.state || 'declined', 'warn'), element('code', '', event.tool || 'approval'));
+  item.append(element('span', 'tool-summary', event.message || event.summary || 'Approval declined.'));
+  if (event.input) item.append(element('pre', 'approval-input', JSON.stringify(event.input, null, 2)));
+  const session = state.session, workspaceId = state.workspace?.id, view = state.view;
+  if (event.state === 'pending') group.open = true;
+  if (event.state === 'pending') for (const [decision, label] of [['allow', 'Approve once'], ['deny', 'Deny']]) {
+    const button = element('button', 'secondary-action', label);
+    button.type = 'button'; button.dataset.approvalAction = decision;
+    button.disabled = !session || !['STARTING', 'RUNNING'].includes(session.state) || session.phase === 'finishing';
+    button.addEventListener('click', async () => {
+      for (const node of item.querySelectorAll('button')) node.disabled = true;
+      try {
+        const result = await api(`/api/workspaces/${workspaceId}/sessions/${session.id}/approvals`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId: event.requestId, decision }) });
+        if (view === state.view && state.session?.id === session.id) appendApprovalEvent(tools, { ...event, state: result.state });
+      } catch (error) {
+        if (view !== state.view || state.session?.id !== session.id) return;
+        item.append(element('span', '', error.message));
+        // A lost response is resolved by replay. Do not resend an approval automatically.
+      }
+    });
+    item.append(button);
+  }
   refreshToolSummary(group);
 }
 
@@ -1106,6 +1157,7 @@ async function createConversation() {
 
 function detachSession() {
   state.feed?.abort(); state.feed = null; state.view += 1; state.session = null;
+  showEffectivePermissions();
   clearPreview();
   setBusy(false);
   shell.setReconnecting(false);
@@ -1122,6 +1174,13 @@ function trackSession(session) {
 }
 
 function sessionStatus() {
+  showEffectivePermissions();
+  if (!['STARTING', 'RUNNING'].includes(state.session?.state) || state.session?.phase === 'finishing') for (const item of messageList.querySelectorAll('[data-approval-state="pending"]')) {
+    item.dataset.approvalState = 'cancelled';
+    item.querySelector('.status-chip').textContent = 'expired';
+    for (const button of item.querySelectorAll('button')) button.disabled = true;
+    refreshToolSummary(item.closest('.tool-group'));
+  }
   const session = state.session;
   if (!session) return;
   trackSession(session);
@@ -1217,6 +1276,7 @@ async function openSession(selected, optimistic = null) {
       // Tool progress is rendered only when the backend emits it; nothing is synthesised.
       if (event.type === 'tool') appendToolEvent(tools, event);
       if (event.type === 'approval') appendApprovalEvent(tools, event);
+      if (event.type === 'permissions') { state.session.permissions = event; showEffectivePermissions(); }
       if (event.type === 'retry') appendMessage('system', `Provider is retrying · attempt ${event.attempt} of ${event.maxRetries}.`);
       if (event.type === 'notice' || event.type === 'error') appendMessage('system', event.message || 'The provider reported a problem.');
       if (event.type === 'preview' && !renderedPreviews.has(event.port)) { renderedPreviews.add(event.port); appendPreviewLink(event); }
@@ -1260,6 +1320,11 @@ async function sendPrompt(event) {
     const text = upload ? `${message || 'Please inspect the uploaded file.'}\n\nUploaded file: ${upload.path}` : message;
     if (upload) renderMarkdown(content, text);
     const selection = { model: modelSelect.value || undefined, effort: effortSelect.value || undefined };
+    if (activeProviderId() === 'claude') {
+      selection.permissionMode = permissionSelect.value || 'manual';
+      selection.autonomousAuthorized = selection.permissionMode === 'bypassPermissions' && autonomousAuthorized.checked;
+      if (selection.permissionMode === 'bypassPermissions' && !selection.autonomousAuthorized) throw new Error('Open next-turn settings and explicitly authorize autonomous access for this turn.');
+    }
     // Only a controller that advertises /api/providers receives a provider; Codex-only controllers get the legacy body.
     const providerField = state.providers && providerSelect.value ? { provider: providerSelect.value } : {};
     try { if (providerSelect.value) localStorage.setItem('relay-provider', providerSelect.value); } catch {}
@@ -1268,6 +1333,7 @@ async function sendPrompt(event) {
     state.pendingStart = { workspaceId, idempotencyKey: body.idempotencyKey, createdAt: body.createdAt };
     try { localStorage.setItem('relay-pending-start', JSON.stringify(state.pendingStart)); } catch {}
     const { session } = await api(`/api/workspaces/${workspaceId}/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    autonomousAuthorized.checked = false;
     label.textContent = 'Accepted · loading…';
     state.pendingStart = null; try { localStorage.removeItem('relay-pending-start'); } catch {}
     prompt.value = ''; resizePrompt(); state.attachment = null; uploadInput.value = ''; renderAttachment();
@@ -1471,6 +1537,7 @@ document.querySelector('#folder-creator').addEventListener('submit', (event) => 
   addProject('create');
 });
 document.querySelector('#open-folder').addEventListener('click', () => addProject('open'));
+permissionSelect.addEventListener('change', () => { autonomousAuthorized.checked = false; updatePermissionSelection(); });
 modelSelect.addEventListener('change', populateEfforts);
 prompt.addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); composer.requestSubmit(); } });
 addMenu.addEventListener('click', () => {

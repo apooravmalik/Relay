@@ -30,7 +30,7 @@ below and never returns raw CLI output, account email or organisation.
       "id": "claude",
       "label": "Claude Code",
       "installed": true,
-      "version": "2.1.355",
+      "version": "2.1.357",
       "compatible": true,
       "auth": { "state": "signed_in", "method": "claude.ai", "detail": null },
       "capabilities": {
@@ -44,8 +44,10 @@ below and never returns raw CLI output, account email or organisation.
         "resume": true,
         "interrupt": true,
         "history": "relay",
-        "approvals": "blocked",
-        "approvalsDetail": "Claude Code runs headless in acceptEdits mode with permission prompts off. It edits files inside the workspace without asking. Any other action that needs approval is denied and shown as blocked.",
+        "approvals": "supported",
+        "defaultPermissionMode": "manual",
+        "permissionModes": [{"id":"manual","label":"Ask for approval","detail":"Existing CLI rules apply."}, {"id":"acceptEdits","label":"Accept edits","detail":"Other tools may ask."}, {"id":"plan","label":"Plan","detail":"Plan without ordinary edits."}, {"id":"dontAsk","label":"Do not ask","detail":"Deny requests needing approval."}, {"id":"bypassPermissions","label":"Autonomous","detail":"Requires per-turn authorization; full VM user access."}],
+        "approvalsDetail": "Approve or deny individual tool requests in Relay. CLI rules still apply. Autonomous mode requires authorization for each turn.",
         "login": "terminal_instructions",
         "logout": false
       },
@@ -80,7 +82,7 @@ below and never returns raw CLI output, account email or organisation.
 Field rules:
 
 - `installed: false` means the CLI is not on the controller's `PATH`. `version` is then `null`, `auth.state` is `unknown` and the models list is empty.
-- `compatible: false` means the installed CLI is too old for Relay's flags. For Claude that is any version below 2.1.259, which added `--permission-prompts`. `auth.detail` explains this. Starts are refused.
+- `compatible: false` means the installed CLI is too old for Relay's flags. For Claude that is any version below 2.1.357, the minimum version validated for these permission modes and host approval controls. `auth.detail` explains this. Starts are refused.
 - `auth.state` is one of:
   - `signed_in`
   - `signed_out`
@@ -97,7 +99,7 @@ Field rules:
 - `approvals`:
   - `none`: the provider never asks.
   - `blocked`: anything that needs approval is denied, and the denial is shown as an `approval` event with `state:"blocked"`.
-  - `supported`: interactive approvals. This value is reserved and no provider uses it yet.
+  - `supported`: individual Claude tool approvals in the PWA. This does not override existing CLI allow/deny rules.
 - `login`:
   - `device_code`: use the start and cancel endpoints below, then show `verificationUrl` and `userCode`.
   - `terminal_instructions`: Relay cannot sign in for you. Show `login.command` for the owner to run in their own guest terminal.
@@ -209,7 +211,8 @@ This is the same cursor and replay contract as before: `id:` is the event cursor
 | `turn` | `{threadId, turnId}` | both |
 | `delta` | `{text, itemId}`: assistant text. Long text arrives as several deltas with the same `itemId`. | both |
 | `reasoning` | `{text, itemId}` | both (Claude: thinking deltas, when the model emits them) |
-| `approval` | Codex: `{}`, an auto-declined request. Claude: `{state:"blocked", tool, toolUseId, summary, message}` | both |
+| `approval` | Codex: `{}`, an auto-declined request. Claude: `{requestId?, state:"pending"\|"approved"\|"denied"\|"cancelled"\|"blocked", tool, toolUseId?, input?, summary?, message}` | both |
+| `permissions` | `{requestedMode, effectiveMode, prompts, autonomousAuthorized}` from CLI init. `manual` is reported as `default` on 2.1.357. | claude |
 | `tool` | `{phase:"started"\|"completed"\|"failed", toolUseId, name, summary}`. `summary` is a short, truncated description such as a file path or command. Tool output is never stored. | claude |
 | `retry` | `{attempt, maxRetries, delayMs, error}` from `system/api_retry` | claude |
 | `notice` | `{code, message}`: for example `MALFORMED_OUTPUT` or `OVERSIZED_OUTPUT`, after the parser skipped bad lines | claude |
@@ -243,37 +246,70 @@ Provider error codes, used in `error` events and in `reason` text:
 
 ```
 claude -p --output-format stream-json --verbose --include-partial-messages
-       --permission-mode acceptEdits --permission-prompts none
+       --input-format stream-json --permission-prompt-tool stdio
+       --disallowed-tools AskUserQuestion,EnterPlanMode,ExitPlanMode
+       --permission-mode <selected mode> --permission-prompts <host|none>
        --append-system-prompt <Relay VM instructions>
        [--model <alias>] [--effort <level>] [--max-turns N]
        (--session-id <new uuid> | --resume <session id>)
 ```
 
-- The prompt goes to stdin, never argv.
+- The prompt is a JSON user message on stdin, never argv. Stdin stays open for control responses and closes after the terminal result. Relay sends the SDK `initialize` control request before the prompt.
 - Each run is launched through `relay_lib/session_scope_exec.py` inside the task's own delegated cgroup, so Stop and recovery act only on processes Relay owns.
-- `--dangerously-skip-permissions` and `bypassPermissions` are never used.
+- `bypassPermissions` requires explicit `autonomousAuthorized:true` on that turn. `--dangerously-skip-permissions` is not used.
 - Relay never reads or writes Claude credential files.
 - Variables that would link the run to a parent interactive Claude Code session are removed from the child environment: `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_*`, `CLAUDE_CODE_ENTRYPOINT` and similar. These exist only if the controller was itself started from a Claude Code session. Owner configuration such as `ANTHROPIC_*` or `CLAUDE_CODE_EFFORT_LEVEL` passes through unchanged.
 
 Configuration:
 
 - `RELAY_CLAUDE_MAX_TURNS` (optional) adds `--max-turns N`. It is unset by default, matching Codex, which has no turn cap.
-- The adapter also accepts an optional `tools` allowlist (`--tools`). The real-run harness uses `['Read','Write','Edit']`. Production leaves it unset, so the CLI's default tool set applies, still under `acceptEdits` with prompts off.
+- The adapter also accepts an optional `tools` allowlist (`--tools`). The permission acceptance harness uses `['Bash','Read','Write','Edit']`. Production leaves it unset; the selected mode applies to the default tool set, except the unsupported interaction and mode-change tools excluded above.
 
 If Stop arrives after the CLI has already written a successful `result`, the session is recorded as
 `COMPLETED`, matching Codex, whose turn reports `completed`. Otherwise it is `INTERRUPTED`.
 
 ## Durable schema (sessions.sqlite)
 
-- `sessions` gains `provider TEXT NOT NULL DEFAULT 'codex'` and `provider_session_id TEXT`, plus the index `(owner, workspace_id, provider_session_id)`. `owner` and `workspace_id` already existed.
-- The migration is detected by column presence and runs inside a transaction. Existing rows become `provider='codex'`, and `provider_session_id` is backfilled from `thread_id`. Events, guards and audit rows are untouched.
+- `sessions` gains a nullable `permissions TEXT` JSON column (requested mode, CLI-reported effective mode, prompt routing, per-turn authorization), plus `provider TEXT NOT NULL DEFAULT 'codex'` and `provider_session_id TEXT`, plus the index `(owner, workspace_id, provider_session_id)`. `owner` and `workspace_id` already existed.
+- Additive migrations are detected by column presence. Existing rows become `provider='codex'`, and `provider_session_id` is backfilled from `thread_id`. Events, guards and audit rows are untouched.
 - `PRAGMA user_version` deliberately stays `3`, because `relay_lib/export_workspace.py` refuses any other version for handoff guards. If a future change bumps it, update both sides together.
 - The workspace guard (`workspace_guards` plus overlap and identity checks plus the per-workspace `flock`) has no provider dimension. Codex and Claude therefore share one writer slot per workspace, and handoffs see either provider's task as active.
 
 ## Limitations
 
 - Claude history is rebuilt from Relay's own events. Events are kept for 7 days, and session rows for 30 days. After 30 days a Claude conversation can no longer be resumed through Relay, because resume requires a Relay-known session id. Relay does not read Claude's transcript files.
-- Claude approvals are blocked, never interactive. Commands outside the read-only set, such as `npm test` or `git commit`, are denied and shown as `approval` events with `state:"blocked"`. The owner's own `permissions.allow` rules in their Claude settings still apply.
+- Question forms and in-tool mode switches are unsupported and denied. Use the composer for answers and select a new mode for the next turn. Existing CLI settings (including allow/deny rules and managed policy) still apply. Permission modes and writer locks do not create an OS filesystem sandbox; autonomous commands have the service user's access.
 - Claude login cannot be done from the phone. The owner runs `claude auth login` in a guest terminal.
 - `no_entitlement` is inferred from a run's billing or account error. A status check alone cannot detect it.
 - If the owner runs `claude --resume <same id>` in a terminal while Relay runs that session, Relay's writer guard doesn't see it. Relay guards only the runs it launches.
+
+## Claude permission selection and approvals
+
+Session POST bodies accept `permissionMode` and `autonomousAuthorized` only for Claude.
+Modes: `manual` (default), `acceptEdits`, `plan`, `dontAsk`, `bypassPermissions`.
+`manual`, `acceptEdits`, and `plan` use `--permission-prompts host`; the other two use `none`.
+`bypassPermissions` requires the boolean `autonomousAuthorized:true` for each new turn, including resumes.
+Unknown modes and inconsistent authorization are rejected before reservation/spawn. These fields are bound
+into the idempotency digest when supplied. Legacy retries retain their digest. Consent does not carry
+from an earlier turn and is never saved as a reusable PWA preference.
+
+`GET /api/workspaces/:wid/sessions/:id` and list rows include `permissions`. Old rows have `null`,
+which the PWA labels unknown rather than inventing effective permissions. Before CLI init,
+`effectiveMode` is null. Once reported, metadata survives event expiration and controller restart.
+
+`POST /api/workspaces/:wid/sessions/:id/approvals` accepts
+`{"requestId":"<pending id>","decision":"allow"}` or `"deny"`. The route uses the same owner,
+workspace and cross-origin checks as starts. Only the matching live session can respond. Invalid,
+resolved, cancelled, timed-out or recovered requests return 409 (`STALE_APPROVAL`); malformed bodies
+return 400. Relay persists the decision before writing the control response. An approval supplies
+only the original tool input and applies once; suggested rules or permission-mode updates are never saved.
+
+Pending events contain the complete tool input, with a 32,000-character input limit and at most
+16 simultaneous requests. Unsupported or excessive requests are denied. Pending requests expire by
+denial after ten minutes. Stop cancels them. Browser disconnect/reload preserves the live request
+through durable event replay. Controller restart retains the writer/recovery guards, never repeats
+the prompt or replays an approval; recovered tasks cannot accept stale approvals.
+
+The wire format follows the official [Agent SDK permission handler](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/permissions.py)
+and [control protocol](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/query.py),
+verified against installed CLI 2.1.357. See [permission acceptance evidence](CLAUDE_PERMISSIONS_ACCEPTANCE.md).

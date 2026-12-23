@@ -124,6 +124,7 @@ export class SessionManager extends EventEmitter {
     const execution = this.active.get(id);
     if (!execution?.lock.alive() || !this.singleton.alive()) throw new SessionError('Execution lock ownership was lost.');
     const { type, ...data } = event;
+    if (type === 'permissions') this.store.update(id, { permissions: JSON.stringify(data) });
     if (type === 'conversation') this.store.update(id, { thread_id: event.conversation.id, provider_session_id: event.conversation.id });
     if (type === 'turn') {
       this.store.update(id, { thread_id: event.threadId, provider_session_id: event.threadId, turn_id: event.turnId });
@@ -187,6 +188,15 @@ export class SessionManager extends EventEmitter {
     active.interruptSent = true;
     try { await active.provider.interrupt({ cwd: this.store.raw(id).workspace_path, threadId: active.threadId }); }
     catch { active.interruptSent = false; }
+  }
+  async respondApproval(owner, workspaceId, id, body) {
+    await this.ensure();
+    const session = this.store.get(id, owner, workspaceId);
+    if (!body || typeof body.requestId !== 'string' || !body.requestId || body.requestId.length > 200 || !['allow', 'deny'].includes(body.decision)) throw new SessionError('Choose a pending request and allow or deny.', 400);
+    const active = this.active.get(id);
+    if (!['STARTING', 'RUNNING'].includes(session.state) || !active || active.finishing || !active.lock.alive() || !this.singleton.alive() || !active.provider.respondApproval) throw new SessionError('This task cannot accept approvals.', 409, 'STALE_APPROVAL');
+    active.provider.respondApproval({ cwd: this.store.raw(id).workspace_path, threadId: active.threadId, requestId: body.requestId, decision: body.decision });
+    return { requestId: body.requestId, state: body.decision === 'allow' ? 'approved' : 'denied' };
   }
   async preview(owner, workspaceId, id, port) {
     await this.ensure();

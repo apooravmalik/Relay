@@ -16,9 +16,9 @@ test('installed, version, auth and capabilities are detected through supported C
   const fake = await fakeClaude();
   try {
     const described = await fake.provider.describe();
-    assert.equal(described.installed, true); assert.equal(described.version, '2.1.355'); assert.equal(described.compatible, true);
+    assert.equal(described.installed, true); assert.equal(described.version, '2.1.357'); assert.equal(described.compatible, true);
     assert.deepEqual(described.auth, { state: 'signed_in', method: 'claude.ai' });
-    assert.equal(described.capabilities.approvals, 'blocked'); assert.equal(described.capabilities.login, 'terminal_instructions');
+    assert.equal(described.capabilities.approvals, 'supported'); assert.equal(described.capabilities.login, 'terminal_instructions');
     assert.equal(described.capabilities.resume, true); assert.equal(described.capabilities.interrupt, true); assert.equal(described.capabilities.history, 'relay');
     assert.ok(!described.capabilities.models.some((model) => model.id === 'fable'));
     assert.equal(described.login.command, 'claude auth login');
@@ -35,7 +35,7 @@ test('not installed and incompatible CLIs are reported and refuse to start', asy
   const old = await fakeClaude({ FAKE_CLAUDE_VERSION: '2.1.100' });
   try {
     const info = await old.provider.describe();
-    assert.equal(info.compatible, false); assert.match(info.auth.detail, /2\.1\.259 or later/);
+    assert.equal(info.compatible, false); assert.match(info.auth.detail, /2\.1\.357 or later/);
     await assert.rejects(old.provider.validateInput({}), (error) => error.code === 'PROVIDER_UNAVAILABLE');
   } finally { await old.cleanup(); }
 });
@@ -68,14 +68,14 @@ test('a run passes the prompt on stdin, uses conservative permissions, captures 
     assert.equal(result.status, 'completed');
     assert.match(result.threadId, /^[0-9a-f-]{36}$/);
     assert.equal(await readFile(path.join(cwd, 'hello.txt'), 'utf8'), 'relay');
-    assert.deepEqual(events.map((event) => event.type), ['conversation', 'turn', 'delta', 'delta', 'tool', 'tool', 'result']);
+    assert.deepEqual(events.map((event) => event.type), ['conversation', 'permissions', 'turn', 'delta', 'delta', 'tool', 'tool', 'result']);
     assert.equal(events[0].conversation.id, result.threadId); assert.equal(events[0].conversation.provider, 'claude');
-    assert.equal(events[1].threadId, result.threadId);
+    assert.equal(events[2].threadId, result.threadId);
     const [first] = await fake.invocations();
     assert.equal(first.prompt, 'create hello.txt'); assert.ok(!first.args.includes('create hello.txt'), 'prompt is not on argv');
     assert.equal(first.cwd, cwd); assert.equal(first.claudecode, null);
     const flag = (name) => first.args[first.args.indexOf(name) + 1];
-    assert.equal(flag('--permission-mode'), 'acceptEdits'); assert.equal(flag('--permission-prompts'), 'none');
+    assert.equal(flag('--permission-mode'), 'manual'); assert.equal(flag('--permission-prompts'), 'host');
     assert.equal(flag('--output-format'), 'stream-json'); assert.equal(flag('--model'), 'haiku'); assert.equal(flag('--effort'), 'low');
     assert.equal(flag('--session-id'), result.threadId);
     for (const forbidden of ['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', 'bypassPermissions']) assert.ok(!first.args.includes(forbidden));
@@ -198,4 +198,64 @@ test('a turn that finished successfully as Stop arrived is reported as completed
     await fake.provider.interrupt({ cwd, threadId });
     assert.equal((await running).status, 'completed');
   } finally { await fake.cleanup(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+
+test('permission selections pass through argv and bypass requires explicit per-turn authorization', async () => {
+  const fake = await fakeClaude(), cwd = await workspace();
+  try {
+    for (const permissionMode of ['manual', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']) {
+      const autonomousAuthorized = permissionMode === 'bypassPermissions';
+      const events = [];
+      await fake.provider.run({ cwd, text: 'ok', permissionMode, autonomousAuthorized, onEvent: (event) => events.push(event) });
+      const call = (await fake.invocations()).at(-1), flag = (name) => call.args[call.args.indexOf(name) + 1];
+      assert.equal(flag('--permission-mode'), permissionMode);
+      assert.equal(flag('--permission-prompts'), ['dontAsk', 'bypassPermissions'].includes(permissionMode) ? 'none' : 'host');
+      assert.equal(flag('--input-format'), 'stream-json'); assert.equal(flag('--permission-prompt-tool'), 'stdio');
+      assert.equal(events.find((e) => e.type === 'permissions').effectiveMode, permissionMode === 'manual' ? 'default' : permissionMode);
+    }
+    for (const input of [{ permissionMode: 'bypassPermissions' }, { permissionMode: 'bypassPermissions', autonomousAuthorized: 'true' }, { permissionMode: 'bad' }, { permissionMode: 'manual', autonomousAuthorized: true }]) {
+      await assert.rejects(fake.provider.validateInput(input), (error) => error.status === 400);
+      assert.throws(() => fake.provider.run({ cwd, text: 'ok', ...input }), (error) => error.status === 400);
+    }
+  } finally { await fake.cleanup(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+test('host approvals allow the exact original input once, deny, expire, cancel and refuse unsupported interactions', async () => {
+  const fake = await fakeClaude({}, { approvalTimeoutMs: 150 }), cwd = await workspace();
+  try {
+    for (const decision of ['allow', 'deny', 'expire', 'unsupported', 'cancel']) {
+      const events = []; let threadId;
+      const running = fake.provider.run({ cwd, text: decision === 'unsupported' ? 'approval-unsupported' : decision === 'cancel' ? 'approval-cancel' : 'approval', onEvent: (event) => {
+        events.push(event); if (event.type === 'turn') threadId = event.threadId;
+        if (event.type === 'approval' && event.state === 'pending' && ['allow', 'deny'].includes(decision)) {
+          assert.throws(() => fake.provider.respondApproval({ cwd: cwd + '-other', threadId, requestId: event.requestId, decision }), (error) => error.code === 'STALE_APPROVAL');
+          fake.provider.respondApproval({ cwd, threadId, requestId: event.requestId, decision });
+          assert.throws(() => fake.provider.respondApproval({ cwd, threadId, requestId: event.requestId, decision }), (error) => error.code === 'STALE_APPROVAL');
+        }
+      } });
+      assert.equal((await running).status, 'completed');
+      const expected = { allow: 'approved', deny: 'denied', expire: 'denied', unsupported: 'blocked', cancel: 'cancelled' }[decision];
+      assert.ok(events.some((event) => event.type === 'approval' && event.state === expected), decision);
+      assert.throws(() => fake.provider.respondApproval({ cwd, threadId, requestId: 'ask-1', decision: 'allow' }), (error) => error.code === 'STALE_APPROVAL');
+    }
+    const responses = (await readFile(fake.log + '.approvals', 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(responses[0].response.behavior, 'allow');
+    assert.equal(responses[0].response.updatedInput.command, 'printf "full\ncommand" > approved.txt');
+    assert.ok(!('updatedPermissions' in responses[0].response));
+    assert.ok(responses.slice(1).every((response) => response.response.behavior === 'deny'));
+  } finally { await fake.cleanup(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+test('an unauthorized effective bypass stops execution and pending approvals are cancelled on Stop', async () => {
+  const bad = await fakeClaude({ FAKE_CLAUDE_EFFECTIVE_MODE: 'bypassPermissions' }), fake = await fakeClaude(), cwd = await workspace();
+  try {
+    await assert.rejects(bad.provider.run({ cwd, text: 'hold' }), /unauthorized permission bypass/);
+    let threadId; const events = [];
+    const running = fake.provider.run({ cwd, text: 'approval', onEvent: (e) => { events.push(e); if (e.type === 'turn') threadId = e.threadId; } });
+    await until(async () => events.some((e) => e.state === 'pending'));
+    await fake.provider.interrupt({ cwd, threadId });
+    assert.equal((await running).status, 'interrupted');
+    assert.ok(events.some((e) => e.type === 'approval' && e.state === 'cancelled'));
+  } finally { await bad.cleanup(); await fake.cleanup(); await rm(cwd, { recursive: true, force: true }); }
 });
