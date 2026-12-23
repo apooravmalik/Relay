@@ -18,7 +18,9 @@ const MACHINE_ID = 'f1e2d3c4b5a6978877665544332211aa\n';
 // claude: 'missing' runs the REAL Claude adapter against a non-existent binary (a genuine not-installed
 // state). 'ready-stub' is a contract-shaped test double used only to exercise provider-selection UI;
 // it is never reported as a real Claude run.
-export async function startFixture({ accessKey = false, empty = false, failWorkspaces = false, models = true, claude = 'missing', codexSignedIn = true } = {}) {
+// Opt-in only (used by manual-server.mjs): `port` fixes the loopback port, and `overrides({ directory })`
+// returns createRelayServer dependencies that replace the synthetic ones below.
+export async function startFixture({ accessKey = false, empty = false, failWorkspaces = false, models = true, claude = 'missing', codexSignedIn = true, port = 0, overrides = null } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'relay-m3-'));
   const ready = { id: 'ws-demo', name: 'demo-portfolio', path: directory, status: 'ready', gitAvailable: true, branch: 'main', changedFileCount: 3, handoffReady: true };
   const plain = { id: 'ws-plain', name: 'scratch-notes', path: directory, status: 'ready', gitAvailable: false, changedFileCount: 0, handoffReady: false };
@@ -97,12 +99,18 @@ export async function startFixture({ accessKey = false, empty = false, failWorks
     interruptTurn: async () => { state.interrupts++; if (complete) complete.resolve({ status: 'interrupted' }); else state.pendingInterrupt = true; },
     openPreview: async (port) => ({ port, url: `https://preview.example.invalid:${port}/` }), stopPreview: async () => {},
     assertPreviewAvailable: async () => {},
+    ...overrides?.({ directory }),
   });
   await server.sessions.ready;
-  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  try {
+    await new Promise((done, failed) => { server.once('error', failed); server.listen(port, '127.0.0.1', () => { server.off('error', failed); done(); }); });
+  } catch (error) {
+    await server.sessions.close(); await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
-    base, state, directory, cookieName: SESSION_COOKIE,
+    base, state, directory, server, cookieName: SESSION_COOKIE,
     emit: (event) => emit?.(event),
     finish: (status = 'completed') => complete?.resolve({ status }),
     async close() { await new Promise((done) => server.close(done)); await server.sessions.close(); await rm(directory, { recursive: true, force: true }); },
