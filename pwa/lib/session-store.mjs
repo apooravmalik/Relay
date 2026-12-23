@@ -104,6 +104,7 @@ export class SessionStore {
         if (!columns.has('provider_session_id')) this.db.exec('ALTER TABLE sessions ADD COLUMN provider_session_id TEXT');
         this.db.exec('UPDATE sessions SET provider_session_id=thread_id WHERE provider_session_id IS NULL AND thread_id IS NOT NULL');
       });
+      if (!columns.has('permissions')) this.db.exec('ALTER TABLE sessions ADD COLUMN permissions TEXT');
       this.db.exec('CREATE INDEX IF NOT EXISTS session_provider_conversation ON sessions(owner,workspace_id,provider_session_id)');
       if (this.db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new SessionError('Session storage integrity check failed.', 503);
       if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new SessionError('Session storage references are inconsistent.', 503);
@@ -128,7 +129,7 @@ export class SessionStore {
     if (!row) throw new SessionError('Session not found.', 404, 'NOT_FOUND');
     return { id: row.id, requestKey: row.request_key, workspaceId: row.workspace_id, provider: row.provider || 'codex',
       providerSessionId: row.provider_session_id ?? row.thread_id ?? null, threadId: row.thread_id, turnId: row.turn_id,
-      model: row.model, effort: row.effort, state: row.state, phase: row.phase, reason: row.reason,
+      model: row.model, effort: row.effort, permissions: row.permissions ? JSON.parse(row.permissions) : null, state: row.state, phase: row.phase, reason: row.reason,
       createdAt: row.created_at, updatedAt: row.updated_at, lastEventId: row.last_event,
       eventsExpired: Boolean(row.events_expired), generation: row.last_event };
   }
@@ -153,6 +154,13 @@ export class SessionStore {
     const provider = body.provider ?? 'codex';
     if (typeof provider !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(provider)) throw new SessionError('Unsupported provider.', 400, 'UNSUPPORTED_PROVIDER');
     const request = { text: body.text.trim(), threadId: body.threadId || null, model: body.model || null, effort: body.effort || null, createdAt: body.createdAt };
+    if (body.permissionMode !== undefined || body.autonomousAuthorized !== undefined) {
+      if (provider !== 'claude') throw new SessionError('Permission selection is supported only for Claude.', 400, 'UNSUPPORTED_SETTING');
+      if (body.permissionMode !== undefined && (typeof body.permissionMode !== 'string' || body.permissionMode.length > 40)) throw new SessionError('Invalid permission mode.', 400, 'UNSUPPORTED_SETTING');
+      if (body.autonomousAuthorized !== undefined && typeof body.autonomousAuthorized !== 'boolean') throw new SessionError('Invalid autonomous authorization.', 400, 'UNSUPPORTED_SETTING');
+      if (body.permissionMode !== undefined) request.permissionMode = body.permissionMode;
+      if (body.autonomousAuthorized !== undefined) request.autonomousAuthorized = body.autonomousAuthorized;
+    }
     // A Codex request keeps the pre-provider digest, so retries from old clients still
     // match. Any other provider is bound into the digest.
     const digested = provider === 'codex' ? request : { ...request, provider };
@@ -190,6 +198,7 @@ export class SessionStore {
       this.db.prepare(`INSERT INTO sessions(id,owner,workspace_id,workspace_path,request_key,request_digest,requested_at,thread_id,model,effort,state,created_at,updated_at,boot_id,workspace_device,workspace_inode,provider,provider_session_id)
         VALUES(?,?,?,?,?,?,?,?,?,?,'STARTING',?,?,?,?,?,?,?)`).run(id, owner, workspace.id, workspace.path, key, digest, input.createdAt, input.threadId, input.model, input.effort, now, now, bootId, device, inode, input.provider || 'codex', input.threadId);
       this.db.prepare('INSERT INTO workspace_guards VALUES(?,?)').run(workspace.id, id);
+      if (input.provider === 'claude') this.update(id, { permissions: JSON.stringify({ requestedMode: input.permissionMode ?? 'manual', effectiveMode: null, prompts: null, autonomousAuthorized: input.autonomousAuthorized === true }) });
       this.insertEvent(id, 'input', { text: input.text });
       this.insertEvent(id, 'status', { state: 'STARTING', phase: 'starting' });
       return { session: this.view(this.raw(id)), created: true };
@@ -213,7 +222,7 @@ export class SessionStore {
     return this.insertEvent(id, type, payload);
   }); }
   update(id, fields) {
-    const allowed = new Set(['thread_id', 'turn_id', 'scope', 'phase', 'provider_session_id']);
+    const allowed = new Set(['thread_id', 'turn_id', 'scope', 'phase', 'provider_session_id', 'permissions']);
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([key]) => !allowed.has(key))) throw new Error('Invalid session metadata field.');
     this.db.prepare(`UPDATE sessions SET ${entries.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=?`).run(...entries.map(([, value]) => value), this.now(), id);

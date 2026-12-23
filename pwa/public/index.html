@@ -119,6 +119,7 @@
             </div>
             <button id="hide-chat" class="text-button" type="button">Hide</button>
           </div>
+          <p id="effective-permissions" class="access-note" role="status" hidden></p>
           <p id="codex-access-note" class="access-note">Codex has full access as the VM user and can read files such as <code>.env</code>.</p>
           <div id="session-recovery" class="session-recovery" role="status" hidden><p id="recovery-message"></p><div class="recovery-actions"><button id="recover-recheck" type="button">Recheck execution</button><button id="recover-terminate" type="button">Terminate owned task and recover</button></div></div>
           <div id="message-list" class="message-list" aria-label="Conversation messages"></div>
@@ -198,7 +199,7 @@
     </dialog>
     <dialog id="composer-menu" class="composer-menu">
       <header><strong>Add to message</strong><button id="close-composer-menu" class="icon-button small" type="button" aria-label="Close add menu">×</button></header>
-      <div class="composer-menu-actions"><button id="choose-file" type="button"><span aria-hidden="true">↑</span>Add file</button><button id="open-model-settings" type="button" hidden><span aria-hidden="true">⌁</span>Model &amp; effort</button></div>
+      <div class="composer-menu-actions"><button id="choose-file" type="button"><span aria-hidden="true">↑</span>Add file</button><button id="open-model-settings" type="button" hidden><span aria-hidden="true">⌁</span>Model &amp; permissions</button></div>
     </dialog>
     <dialog id="model-settings-dialog" class="model-settings-dialog">
       <header><strong>Next turn</strong><button id="close-model-settings" class="icon-button small" type="button" aria-label="Close model settings">×</button></header>
@@ -206,6 +207,9 @@
         <label id="provider-field" hidden>Agent <select id="chat-provider"></select></label>
         <label>Model <select id="chat-model"></select></label>
         <label>Effort <select id="chat-effort"></select></label>
+        <label id="permission-field" hidden>Permissions <select id="chat-permission-mode"></select></label>
+        <p id="permission-detail" hidden></p>
+        <label id="autonomous-field" hidden><input id="autonomous-authorized" type="checkbox"> I authorize Claude to bypass permission checks for my next turn, with full VM user access.</label>
       </section>
       <p id="provider-note" class="provider-note" hidden></p>
       <p>These settings apply to your next message.</p>

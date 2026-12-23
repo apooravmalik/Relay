@@ -432,6 +432,7 @@ export function createRelayServer(dependencies = {}) {
           if (!/^\d+$/.test(cursor)) throw new SessionError('Invalid event cursor.', 400);
           return await streamSession(sessions, login, workspace.id, id, Number(cursor), response);
         }
+        if (suffix.length === 3 && suffix[2] === 'approvals' && request.method === 'POST') return writeJson(response, 200, await sessions.respondApproval(login, workspace.id, id, await requestBody(request)));
         if (suffix.length === 3 && suffix[2] === 'stop' && request.method === 'POST') return writeJson(response, 202, { session: await sessions.stop(login, workspace.id, id) });
         if (suffix.length === 3 && suffix[2] === 'recovery') {
           if (request.method === 'GET') return writeJson(response, 200, await sessions.recovery(login, workspace.id, id));

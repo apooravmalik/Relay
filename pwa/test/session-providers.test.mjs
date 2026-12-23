@@ -269,7 +269,7 @@ test('HTTP: provider listing, login contract, old Codex clients and Claude conve
   const listed = await (await call('/api/providers')).json();
   assert.deepEqual(listed.providers.map((provider) => provider.id), ['codex', 'claude']);
   const claude = listed.providers.find((provider) => provider.id === 'claude');
-  assert.equal(claude.installed, true); assert.equal(claude.auth.state, 'signed_in'); assert.equal(claude.capabilities.approvals, 'blocked');
+  assert.equal(claude.installed, true); assert.equal(claude.auth.state, 'signed_in'); assert.equal(claude.capabilities.approvals, 'supported');
   assert.equal((await (await call('/api/providers/claude/models')).json()).models[0].id, 'default');
   const login = await call('/api/providers/claude/login', 'POST', {});
   assert.equal(login.status, 200); assert.deepEqual((({ status, login: kind, command }) => ({ status, kind, command }))(await login.json()), { status: 'signed_in', kind: 'terminal_instructions', command: 'claude auth login' });
@@ -305,3 +305,68 @@ test('HTTP: provider listing, login contract, old Codex clients and Claude conve
   assert.equal(history.historySource, 'relay'); assert.equal(history.messages[0].text, 'create hello.txt');
   assert.equal((await call('/api/workspaces/w1/conversations?provider=Bad')).status, 400);
 }));
+
+test('HTTP approvals are scoped to the authenticated owner, workspace, live session and single request', async () => httpFixture(async ({ server, call, settle, fake }) => {
+  const rejected = await call('/api/workspaces/w1/sessions', 'POST', body({ provider: 'claude', permissionMode: 'bypassPermissions' }));
+  assert.equal(rejected.status, 400); assert.equal((await rejected.json()).code, 'AUTONOMOUS_AUTHORIZATION_REQUIRED');
+  assert.equal((await fake.invocations()).length, 0);
+  const request = body({ provider: 'claude', text: 'approval', permissionMode: 'manual' });
+  const { session } = await (await call('/api/workspaces/w1/sessions', 'POST', request)).json();
+  await until(async () => server.sessions.store.events(session.id).some((event) => event.type === 'approval' && event.state === 'pending'));
+  const approve = { requestId: 'ask-1', decision: 'allow' }, url = `/api/workspaces/w1/sessions/${session.id}/approvals`;
+  await assert.rejects(server.sessions.respondApproval('other-owner', 'w1', session.id, approve), (error) => error.status === 404);
+  await assert.rejects(server.sessions.respondApproval('owner', 'other-workspace', session.id, approve), (error) => error.status === 404);
+  assert.equal((await call(`/api/workspaces/other-workspace/sessions/${session.id}/approvals`, 'POST', approve)).status, 404);
+  assert.equal((await call(url, 'POST', { ...approve, decision: 'always' })).status, 400);
+  assert.equal((await call(url, 'POST', { ...approve, requestId: 'wrong' })).status, 409);
+  const metadata = (await (await call(`/api/workspaces/w1/sessions/${session.id}`)).json()).session;
+  assert.deepEqual(metadata.permissions, { requestedMode: 'manual', effectiveMode: 'default', prompts: 'host', autonomousAuthorized: false });
+  const replay = server.sessions.store.events(session.id);
+  const pending = replay.find((event) => event.state === 'pending');
+  assert.equal(pending.input.command, 'printf "full\ncommand" > approved.txt');
+  assert.equal((await call('/api/workspaces/w1/sessions', 'POST', { ...request, permissionMode: 'acceptEdits' })).status, 409);
+  assert.equal((await call(url, 'POST', approve)).status, 200);
+  assert.equal((await call(url, 'POST', approve)).status, 409);
+  await settle();
+  assert.equal(server.sessions.store.get(session.id, 'owner', 'w1').state, 'COMPLETED');
+  assert.equal((await call(url, 'POST', approve)).status, 409);
+  const events = server.sessions.store.events(session.id);
+  assert.equal(events.filter((event) => event.type === 'approval' && event.state === 'approved').length, 1);
+  assert.equal((await call('/api/workspaces/w1/sessions', 'POST', request)).status, 202);
+  assert.equal((await fake.invocations()).length, 1, 'retry recovers the same session');
+}));
+
+test('authorized autonomous metadata is durable and does not authorize the next or resumed turn', async () => fixture(async ({ manager, workspace, fake, settle }) => {
+  const request = body({ provider: 'claude', permissionMode: 'bypassPermissions', autonomousAuthorized: true });
+  const first = await manager.start('owner', workspace, request); await settle();
+  const row = manager.store.get(first.id, 'owner', workspace.id);
+  assert.equal(row.permissions.effectiveMode, 'bypassPermissions'); assert.equal(row.permissions.autonomousAuthorized, true);
+  await assert.rejects(manager.start('owner', workspace, body({ provider: 'claude', threadId: row.threadId, permissionMode: 'bypassPermissions' })), (error) => error.code === 'AUTONOMOUS_AUTHORIZATION_REQUIRED');
+  await assert.rejects(manager.start('owner', workspace, { ...request, autonomousAuthorized: false }), /different prompt or settings/);
+  const second = await manager.start('owner', workspace, body({ provider: 'claude', threadId: row.threadId })); await settle();
+  assert.equal(manager.store.get(second.id, 'owner', workspace.id).permissions.effectiveMode, 'default');
+  const call = (await fake.invocations()).at(-1); assert.equal(call.args[call.args.indexOf('--permission-mode') + 1], 'manual');
+}));
+
+test('restart retains effective permissions and expires approvals without replaying execution or authorization', async () => {
+  const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'relay-permission-restart-')));
+  let manager;
+  try {
+    const store = new SessionStore(path.join(directory, 'sessions'));
+    const request = body({ provider: 'claude', permissionMode: 'manual', text: 'never replay' });
+    const { input, digest } = SessionStore.request(request);
+    const { session } = store.reserve({ owner: 'owner', workspace: { id: 'w1', path: directory }, key: request.idempotencyKey, input, digest, bootId: await bootId() });
+    const permissions = { requestedMode: 'manual', effectiveMode: 'default', prompts: 'host', autonomousAuthorized: false };
+    store.update(session.id, { thread_id: 'native', turn_id: 'turn-1', scope: JSON.stringify({ id: session.id, armed: true }), permissions: JSON.stringify(permissions) });
+    store.append(session.id, 'approval', { requestId: 'old', state: 'pending', tool: 'Bash', input: { command: 'never run' } });
+    store.close();
+    const scopes = new FixtureScopes(); scopes.entries.set(session.id, true);
+    let runs = 0, approvals = 0;
+    manager = new SessionManager({ stateDirectory: directory, scopes, providers: { claude: { run: async () => { runs++; }, respondApproval: () => { approvals++; } } } });
+    await manager.ready;
+    assert.deepEqual(manager.store.get(session.id, 'owner', 'w1').permissions, permissions);
+    assert.equal(manager.store.raw(session.id).state, 'INTERRUPTED');
+    await assert.rejects(manager.respondApproval('owner', 'w1', session.id, { requestId: 'old', decision: 'allow' }), (error) => error.code === 'STALE_APPROVAL');
+    assert.equal(runs, 0); assert.equal(approvals, 0);
+  } finally { await manager?.close(); await rm(directory, { recursive: true, force: true }); }
+});

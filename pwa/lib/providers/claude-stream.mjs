@@ -24,7 +24,7 @@ export function summarizeToolInput(name, input) {
   }
 }
 
-export function createClaudeStreamParser({ onEvent = () => {}, maxLineChars = 8 * 1024 * 1024, chunkChars = 16000 } = {}) {
+export function createClaudeStreamParser({ onEvent = () => {}, onControl = () => {}, maxLineChars = 8 * 1024 * 1024, chunkChars = 16000 } = {}) {
   const decoder = new StringDecoder('utf8');
   const state = {
     sessionId: null, model: null, init: null, result: null, assistantError: null, lastRetryError: null,
@@ -58,7 +58,7 @@ export function createClaudeStreamParser({ onEvent = () => {}, maxLineChars = 8 
       const summary = state.tools.get(toolUseId)?.summary || '';
       state.denials.push({ tool, toolUseId });
       emit({ type: 'approval', state: 'blocked', tool, toolUseId, summary,
-        message: `Claude Code needed approval to use ${tool}. Relay cannot show approval prompts, so the request was denied.` });
+        message: `Claude Code needed approval to use ${tool}. The request was denied by the effective permission policy or approval handler.` });
     }
   }
 
@@ -116,6 +116,7 @@ export function createClaudeStreamParser({ onEvent = () => {}, maxLineChars = 8 
   function handle(message) {
     const main = message.parent_tool_use_id == null;
     switch (message.type) {
+      case 'control_request': case 'control_response': case 'control_cancel_request': return onControl(message);
       case 'system': return system(message);
       case 'stream_event': return main ? streamEvent(message) : undefined;
       case 'assistant': return assistant(message, main);
