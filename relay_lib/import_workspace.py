@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -473,14 +474,88 @@ def verify_project(project, manifest, ignore_paths=()):
         if meta['branch'] and git(project, 'symbolic-ref', 'HEAD').decode().strip() != meta['branch']: raise ValueError('Git branch verification failed.')
 
 
+def _same_file(stream, path):
+    """True when the open lock descriptor is still the file named by path."""
+    try:
+        named = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(stream.fileno())
+    return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+
+
+def _remove_held_lock(stream, path):
+    # Called with the exclusive lock held. A process that opened the old file
+    # and locks it after this unlink sees that the name moved on and retries.
+    if _same_file(stream, path):
+        os.unlink(path)
+
+
+def sweep_import_locks(directory):
+    """Remove `<transfer>.pending.lock` files whose import is finished.
+
+    A lock is removed only while this process holds it exclusively (LOCK_NB, so
+    a running resume or abort is never waited for or disturbed), it is still
+    the file at that name, and its `<transfer>.pending.json` does not exist
+    (completed imports unlink it, aborted ones rename it to `.aborted.json`).
+    New imports never reuse a transfer ID, and import_lock re-checks the name
+    after locking, so removing a finished import's lock cannot split a lock.
+    """
+    try:
+        candidates = sorted(directory.glob('*.pending.lock'))
+    except OSError:
+        return []
+    removed = []
+    for path in candidates:
+        if not re.fullmatch(r'[0-9a-f]{32}\.pending\.lock', path.name) or path.with_suffix('.json').exists():
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            continue  # vanished, or a symlink: leave anything unexpected alone
+        with os.fdopen(fd, 'rb') as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue  # held: an import is being resumed or aborted
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or path.with_suffix('.json').exists():
+                continue
+            try:
+                _remove_held_lock(stream, path)
+                removed.append(path.name)
+            except OSError:
+                pass
+    return removed
+
+
 @contextmanager
 def import_lock(state_file):
-    with state_file.with_suffix('.lock').open('a') as lock:
+    path = state_file.with_suffix('.lock')
+    for _ in range(3):
+        lock = path.open('a')
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError('Another process is resuming or aborting this import.') from None
-        yield
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('Another process is resuming or aborting this import.') from None
+            if not _same_file(lock, path):
+                continue  # a finishing process removed this name after we opened it; take the new one
+            try:
+                yield
+            finally:
+                # The import is finished (receipt written) or aborted (journal
+                # archived): its lock is no longer needed. Remove it, and any
+                # left behind by earlier runs, while it is still held.
+                if not state_file.exists():
+                    try:
+                        _remove_held_lock(lock, path)
+                    except OSError:
+                        pass
+                    sweep_import_locks(path.parent)
+            return
+        finally:
+            lock.close()
+    raise ValueError('Another process is resuming or aborting this import.')
 
 
 def finish_transfer(args, state, state_file):
@@ -510,7 +585,12 @@ def _finish_transfer(args, state, state_file):
         verify_project(destination, manifest)
         return complete_transfer(args, state, state_file)
     pair = update_workspace.initial_pair(state, write_json_atomic)
-    update_workspace.remote_cp(sys.modules[__name__], args.vm, pair, 'begin_import', update_workspace.cp(pair))
+    try:
+        update_workspace.remote_cp(sys.modules[__name__], args.vm, pair, 'begin_import', update_workspace.cp(pair))
+    except RemoteError as exc:
+        if endpoint_already_paired(exc):
+            raise destination_paired_error(args, state, exc) from None
+        raise
     print('relay: transferring snapshot ' + transfer, file=sys.stderr)
     payload = download_export(ssh, host, state, staging,
                               'Transfer interrupted. Resume with --resume ' + transfer + ' --vm ' + args.vm)
@@ -572,11 +652,91 @@ def abort_import(args, state_file):
         return 0
 
 
+def endpoint_already_paired(exc):
+    """begin_import refused because the VM keeps a checkpoint for this destination.
+
+    New helpers say so with reason endpoint_checkpoint_exists; older ones send the
+    bare 'Handoff checkpoint differs.' for the same refusal. The other
+    checkpoint_mismatch at begin_import (the export identity check) is not this.
+    """
+    return isinstance(exc, RemoteError) and exc.code == 'checkpoint_mismatch' and (
+        exc.reason == 'endpoint_checkpoint_exists' or (not exc.reason and exc.message.startswith('Handoff checkpoint differs')))
+
+
+def suggest_destination(parent, name):
+    """A sibling folder name that neither exists nor carries a pairing record."""
+    for number in range(2, 100):
+        candidate = parent / ('%s-%d' % (name, number))
+        if not os.path.lexists(candidate) and not update_workspace.pairing_record(candidate).exists():
+            return candidate
+    return parent / (name + '-new')
+
+
+def new_destination_command(workspace, destination, vm):
+    other = suggest_destination(destination.parent, destination.name)
+    return 'relay pull --workspace %s --into %s --name %s --vm %s' % (
+        workspace, shlex.quote(str(other.parent)), shlex.quote(other.name), shlex.quote(vm or 'VM'))
+
+
+def destination_paired_error(args, state, exc):
+    manifest = state['manifest']
+    destination = Path(state['destination'])
+    transfer = manifest['transfer_id']
+    vm = shlex.quote(state['vm'])
+    command = new_destination_command(manifest['workspace_id'], destination, state['vm'])
+    message = ('The VM already keeps a Relay checkpoint for %s from an earlier import of this workspace (for example, the '
+               'local copy was deleted afterwards). An initial import cannot replace it, so resuming this transfer cannot '
+               'succeed. Nothing was published, and the earlier checkpoint is kept: Relay never discards checkpoints '
+               'automatically. Next step: release this pending import with `relay pull --abort-import %s --vm %s`, then '
+               'import into a new folder: %s' % (destination, transfer, vm, command))
+    details = {'destination': str(destination), 'abort': 'relay pull --abort-import %s --vm %s' % (transfer, vm),
+               'new_destination': command}
+    if isinstance(exc.details, dict) and isinstance(exc.details.get('checkpoint_generation'), int):
+        details['checkpoint_generation'] = exc.details['checkpoint_generation']
+    error = RemoteError('destination_paired', message, 'vm_checkpoint_exists', details, transfer)
+    error.next = ('Release it with `relay pull --abort-import %s --vm %s`, then import into a new folder: %s'
+                  % (transfer, vm, command))
+    return error
+
+
+def paired_failure(args, exc):
+    """Report destination_paired without a resume suggestion (resuming cannot work)."""
+    return fail(args, exc.code, exc.message, reason=exc.reason, details=exc.details, transfer_id=exc.transfer_id,
+                next=getattr(exc, 'next', None))
+
+
+def stale_pairing(args, destination):
+    """Refuse a destination whose folder is gone but whose pairing record remains.
+
+    Checked before any capture: an import there would be refused by the VM
+    (same workspace: its checkpoint for this destination exists) or would fail
+    to record its pairing after publication (another workspace). Read-only.
+    """
+    record = update_workspace.pairing_record(destination)
+    if os.path.lexists(destination) or not record.is_file():
+        return None
+    try:
+        pair = json.loads(record.read_text())
+    except (OSError, ValueError):
+        pair = {}
+    pair = pair if isinstance(pair, dict) else {}
+    command = new_destination_command(args.workspace, destination, args.vm)
+    message = ('%s was imported before and is still paired (pairing record %s, checkpoint %s, workspace %s on VM %s), but '
+               'that folder no longer exists. Relay cannot import into a paired destination, and it never discards a '
+               'pairing or the VM checkpoint automatically. Nothing was captured or changed. Next step: import into a new '
+               'folder: %s' % (destination, record, pair.get('checkpoint_id', 'unknown'), pair.get('workspace_id', 'unknown'),
+                               pair.get('vm', 'unknown'), command))
+    details = {'destination': str(destination), 'pairing': str(record), 'new_destination': command,
+               'paired_workspace': pair.get('workspace_id') if isinstance(pair.get('workspace_id'), str) else None,
+               'checkpoint_id': pair.get('checkpoint_id') if isinstance(pair.get('checkpoint_id'), str) else None}
+    return message, details, 'Import into a new folder: ' + command
+
+
 # Helper error codes reported as themselves; anything else becomes import_failed.
 KNOWN_CODES = ('workspace_not_found', 'unsupported_git_state', 'unsupported_policy', 'invalid_policy', 'policy_mismatch',
                'excluded_tracked_file', 'unsupported_file', 'source_changed', 'source_busy', 'writer_unverified',
                'writer_conflict', 'permission_denied', 'secret_detected', 'scan_limit', 'helper_upgrade_required',
-               'cli_upgrade_required')
+               'cli_upgrade_required', 'destination_paired')
 
 
 def main(argv=None):
@@ -647,6 +807,8 @@ def main(argv=None):
             if state['vm'] != args.vm or state['manifest']['transfer_id'] != args.resume: raise ValueError('Transfer identity or VM does not match.')
             return finish_transfer(args, state, state_file)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, RemoteError) and exc.code == 'destination_paired':
+                return paired_failure(args, exc)
             resume = 'relay pull --resume %s%s' % (args.resume, ' --vm ' + shlex.quote(args.vm) if args.vm else '')
             return fail(args, 'resume_failed', str(exc), **error_extra(exc, args.resume, resume))
     if not args.workspace or not args.into: parser.error('--workspace and --into are required')
@@ -666,6 +828,12 @@ def main(argv=None):
         destination = parent / name
         preview['destination'] = str(destination)
         if os.path.lexists(destination): preview['blockers'].append('destination_exists')
+        paired = stale_pairing(args, destination)
+        if paired and args.dry_run:
+            preview['blockers'].append('destination_paired')
+            preview['destination_paired'] = {'message': paired[0], **paired[1]}
+        elif paired:
+            return fail(args, 'destination_paired', paired[0], reason='pairing_exists', details=paired[1], next=paired[2])
         if args.dry_run:
             # Read-only: what the capture fence would pin against the VM's limits.
             preview['resources'] = resource_report(ssh, host, args.workspace)
@@ -688,6 +856,8 @@ def main(argv=None):
         write_json_atomic(state_file, state)
         return finish_transfer(args, state, state_file)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, RemoteError) and exc.code == 'destination_paired':
+            return paired_failure(args, exc)
         text = str(exc)
         code, sep, detail = text.partition(': ')
         state_file = Path.home() / '.relay-v0' / 'imports' / ((transfer or '') + '.pending.json')

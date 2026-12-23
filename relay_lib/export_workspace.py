@@ -579,13 +579,27 @@ def checkpoint(root, workspace_id, request):
                 base = current['checkpoint']
                 valid_base = base and proposed.get('parent_id') == base['transfer_id'] and proposed.get('generation') == base['generation'] + 1 and current['pending'] in (None, proposed)
             if not valid_base:
+                if action == 'begin_import' and current != {'checkpoint': None, 'pending': None}:
+                    # The usual cause: the destination was imported before (its local copy may
+                    # since have been deleted). The code stays checkpoint_mismatch for older CLIs.
+                    error('checkpoint_mismatch', 'Handoff checkpoint differs: this destination already has a checkpoint '
+                          'for this workspace from an earlier import, and an initial import cannot replace it.',
+                          'endpoint_checkpoint_exists',
+                          {'checkpoint_generation': (current['checkpoint'] or {}).get('generation'),
+                           'pending': current['pending'] is not None})
                 error('checkpoint_mismatch', 'Handoff checkpoint differs.')
             meta, entries, _ = inspect(root)
             if meta != proposed['git'] or entries != proposed['entries']:
                 error('source_changed', 'Workspace changed after capture. Inspect or start a fresh transfer.')
             return current
         if action == 'abort_import':
-            if current != {'checkpoint': None, 'pending': None}:
+            # Refuse only when this transfer reached the checkpoint (then resume). A
+            # checkpoint left by an earlier import into the same destination is not
+            # this transfer's: aborting leaves it exactly as it is.
+            transfer = request.get('transfer_id')
+            ours = not isinstance(transfer, str) or not re.fullmatch(r'[0-9a-f]{32}', transfer) or any(
+                item and item.get('transfer_id') == transfer for item in (current['checkpoint'], current['pending']))
+            if current != {'checkpoint': None, 'pending': None} and ours:
                 error('recovery_required', 'An initial checkpoint exists. Resume instead of aborting.')
             return current
         if action == 'init':
@@ -2433,7 +2447,9 @@ def dispatch_handoff(root, workspace_id, action, request):
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             # These initial steps never publish to the workspace or advance the
             # checkpoint. Release only a reservation created by this failed call.
-            if reservation == ('ACTIVE', True) and (action in ('git_begin', 'batch_begin') or request.get('action') in ('begin_import', 'begin_pull')):
+            # A refused abort_import changes nothing either; keeping the reservation it
+            # created would block every later handoff of this workspace.
+            if reservation == ('ACTIVE', True) and (action in ('git_begin', 'batch_begin') or request.get('action') in ('begin_import', 'begin_pull', 'abort_import')):
                 with guard_database(write=True) as connection:
                     connection.execute('DELETE FROM handoff_guards WHERE transfer_id=?', (spec.transfer,))
                 if spec.kind in ('import', 'plain_pull', 'git_pull'):

@@ -30,6 +30,11 @@ def pairing_path(destination):
     return state_dir() / (hashlib.sha256(os.fsencode(str(destination))).hexdigest() + '.json')
 
 
+def pairing_record(destination):
+    """pairing_path without creating the state directory (for read-only checks)."""
+    return Path.home() / '.relay-v0' / 'pairings' / (hashlib.sha256(os.fsencode(str(destination))).hexdigest() + '.json')
+
+
 def installation_id(write_json):
     path = state_dir() / 'installation.json'
     if not path.exists():
