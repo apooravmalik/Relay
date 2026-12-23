@@ -39,7 +39,7 @@ Index for the sprint. Plan: [NEW_YEAR_BETA_PLAN.md](NEW_YEAR_BETA_PLAN.md). Deci
 | M4.1 | `relay-admin provision` (plan/doctor/ledger/resume) | IMPLEMENTED (91 unit tests, host mocked) |
 | M4.2 | Self-service tester procedure | IMPLEMENTED (runbook: docs/sprint/OPERATOR_RUNBOOK.md) |
 | M4.3 | Live qualification on approved KVM host | BLOCKED |
-| M5 | External-user dress rehearsal runner and release gate | IN_PROGRESS (local rehearsal harness started; live rehearsal blocked on M4.3) |
+| M5 | External-user dress rehearsal runner and release gate | LOCAL REHEARSAL PASS (8/8 cases, 107 checks, real Claude + Codex turns; stand-in host, not a live guest). Live rehearsal BLOCKED on M4.3. See M5_REHEARSAL.md |
 
 M2 gate: BLOCKED on a real Codex turn (entitlement unverified) and on Claude Code in a guest image.
 
@@ -56,6 +56,19 @@ Raw artifacts live in the gitignored `.relay-sprint-artifacts/run-20261223/<mile
 
 - M4.3 BLOCKED on owner inputs (Tailscale auth key file, sudo approval for egress-up/provision, binary hash pins, tester SSH key). See HANDOFF.md, "Owner inputs needed".
 - M5 live rehearsal BLOCKED on M4.3.
+
+## Open findings (from M5 local rehearsal)
+
+- Product gap, needs owner decision: a project that exists only on the tester's desktop cannot be onboarded (`relay push --project` is refused on a managed guest; github.com is not on the guest egress allowlist).
+- `pull --update` during a running session returns `update_failed` with `reason: null`; should be a typed `source_busy` (relay_lib/update_workspace.py).
+- Controller restart/upgrade/key rotation signs every tester out (in-memory access-key sessions); document in the tester guide.
+- Cosmetic: tool rows show long absolute VM paths on a 390 px screen.
+- Re-run the rehearsal on the commit that lands the in-flight relay_lib changes.
+
+## Uncommitted / unreviewed work
+
+- relay_lib/{export,import,update}_workspace.py and scripts/acceptance/m1_matrix.py: partial performance and R2 harness work, unreviewed; not part of the evidence above.
+- R2 harness re-check pending.
 - M2 gate BLOCKED: real Codex turn (entitlement unverified); Claude Code in guest image (owner decision).
 - Deployment ordering: the production VM helper (release a9f30aba) must be upgraded with `relay setup-host --vm ALIAS --upgrade-helper /opt/relay/releases/<sha> --yes` BEFORE the new CLI is distributed, because the new CLI refuses protocol-less helpers.
 - Performance, not resolved: an incremental pull on a 24k-file tree is ~30% slower than baseline (32.6 s vs 25 s; the fence is walked about 4x), and a 13-path push takes 100–120 s. Optimisation WIP is on `wip/sprint-w3-perf-reimport`, not on the sprint branch.

@@ -31,3 +31,4 @@ Environment values: fixture, local, disposable SSH, disposable SSH peer (local c
 | SUITE-NPM | M1 | local | `npm test` | PASS | - | 184 tests, 183 pass, 0 fail, 1 skipped (259f1d6). |
 | SUITE-PY | M1 | local | (see BASE-PY) | PASS | - | 246 OK (2 skipped) (259f1d6). |
 | SUITE-CLI | M1 | local | `bash scripts/check-cli-package.sh` | PASS | - | At 259f1d6. |
+| M5-LOCAL | M5 | local rehearsal (disposable SSH peer + local controller) | 79078ff | PASS | docs/sprint/M5_REHEARSAL.md | 8/8 cases, 107 checks, 0 failed, 107 s. Real Claude Code 2.1.355 and Codex 0.174.0 turns. Not a live guest. |
