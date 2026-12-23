@@ -257,6 +257,37 @@ await runCase('M3-CODEX-RUN', 'run lifecycle: working status with timestamps, re
   await shot('completed');
 });
 
+await runCase('M3-JUMP-LATEST', 'latest button floats over the message list without moving the chat', async ({ page, fixture, base, shot }) => {
+  await openDemo(page, base);
+  await startChat(page, 'hold for a long answer');
+  await status(page, 'Working on VM');
+  fixture.emit({ type: 'delta', itemId: 'a-1', text: Array.from({ length: 30 }, (_, i) => `\n\nParagraph ${i + 1}: enough text to wrap and make the conversation scroll on a phone screen.`).join('') });
+  await page.getByText('Paragraph 30:').waitFor();
+  const list = page.locator('#message-list'), jump = page.locator('#jump-latest');
+  const boxes = () => Promise.all(['#message-list', '.message.assistant', '#composer'].map((selector) => page.locator(selector).first().boundingBox()));
+  await list.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await jump.waitFor({ state: 'hidden' });
+  await list.evaluate((node) => { node.scrollTop = Math.round(node.scrollHeight / 3); });
+  await jump.waitFor();
+  const shown = await boxes(), button = await jump.boundingBox();
+  await shot('latest-shown');
+  // Hide it without scrolling, so both measurements are taken at the same scroll position.
+  await jump.evaluate((node) => { node.style.display = 'none'; });
+  const hidden = await boxes();
+  await jump.evaluate((node) => { node.style.display = ''; });
+  assert.deepEqual(shown, hidden, 'showing the button does not move or resize anything');
+  const [area, , composer] = shown;
+  assert.ok(button.x >= area.x && button.y >= area.y && button.x + button.width <= area.x + area.width && button.y + button.height <= area.y + area.height, 'button lies inside the message list');
+  assert.ok(button.y + button.height <= composer.y, 'button does not cover the composer');
+  assert.ok(button.height >= 44, 'full-size touch target');
+  assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('button')?.id, { x: button.x + button.width / 2, y: button.y + button.height / 2 }), 'jump-latest', 'button is on top');
+  await jump.click();
+  await jump.waitFor({ state: 'hidden' });
+  assert.ok(await list.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight < 2), 'returns to the bottom');
+  fixture.finish();
+  await status(page, 'Completed');
+});
+
 await runCase('M3-RECOVERY-STATE', 'uncertain session shows recovery controls and blocks new work (stubbed controller response)', async ({ page, context, base, shot, note }) => {
   note('Session and event responses are stubbed at the network layer to reach an UNCERTAIN state deterministically; recovery semantics themselves are covered by pwa/test/session-*.test.mjs.');
   const now = Date.now();
@@ -515,7 +546,7 @@ await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the pu
     const forward = httpRequest({ host: upstream.hostname, port: upstream.port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
       if (req.url === '/service-worker.js' && version === 'b') {
         const chunks = []; answer.on('data', (chunk) => chunks.push(chunk));
-        answer.on('end', () => { const body = Buffer.concat(chunks).toString().replace("'relay-shell-m3-1'", "'relay-shell-m3-2'"); const headers = { ...answer.headers }; delete headers['content-length']; res.writeHead(200, headers); res.end(body); });
+        answer.on('end', () => { const body = Buffer.concat(chunks).toString().replace("'relay-shell-m3-2'", "'relay-shell-m3-3'"); const headers = { ...answer.headers }; delete headers['content-length']; res.writeHead(200, headers); res.end(body); });
         return;
       }
       res.writeHead(answer.statusCode, answer.headers); answer.pipe(res);
@@ -562,9 +593,9 @@ await runCase('M3-SERVICE-WORKER', 'service worker registers, caches only the pu
     const reloaded = page.waitForEvent('load');
     await page.locator('#apply-update').click();
     await reloaded;
-    await page.waitForFunction(async () => (await caches.keys()).includes('relay-shell-m3-2'), null, { timeout: 15000 });
+    await page.waitForFunction(async () => (await caches.keys()).includes('relay-shell-m3-3'), null, { timeout: 15000 });
     const names = await page.evaluate(() => caches.keys());
-    assert.ok(!names.includes('relay-shell-m3-1'), `old cache removed: ${names.join(',')}`);
+    assert.ok(!names.includes('relay-shell-m3-2'), `old cache removed: ${names.join(',')}`);
   } finally { proxy.close(); }
 }, { offline: true, allowConsole: [/ERR_INTERNET_DISCONNECTED/] });
 

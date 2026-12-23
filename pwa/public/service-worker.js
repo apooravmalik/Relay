@@ -1,7 +1,7 @@
 // Relay service worker. Caches only the public app shell (static UI files) so the app can open
 // offline and say so. It never caches /api/*, login, redirects, non-GET requests, responses marked
 // no-store or responses that set cookies, so private data and credentials are never stored.
-const VERSION = 'relay-shell-m3-1';
+const VERSION = 'relay-shell-m3-2';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/shell.js', '/settings.js', '/session-client.js', '/markdown.js', '/local-preview.js', '/manifest.webmanifest', '/icon-192.png'];
 const SHELL_PATHS = new Set(SHELL);
 

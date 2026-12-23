@@ -164,6 +164,7 @@ code, pre, kbd { font-family: var(--mono); }
 
 /* chat */
 .chat-panel { display: grid; flex: 1 1 auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto auto auto; min-height: 0; position: relative; }
+.chat-panel > * { grid-column: 1; } /* #jump-latest shares row 4 with the list: without this it gets its own column */
 .chat-panel > .chat-heading { grid-row: 1; }
 .chat-panel > #codex-access-note { grid-row: 2; }
 .chat-panel > #session-recovery { grid-row: 3; }
@@ -228,7 +229,7 @@ code, pre, kbd { font-family: var(--mono); }
 .reasoning-summary p { margin: 8px 0 0; white-space: pre-wrap; }
 @keyframes relay-pulse { 0%, 80%, 100% { opacity: .28; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) { .working-dots i { animation: none; opacity: .8; } * { scroll-behavior: auto !important; } }
-.jump-latest { align-items: center; align-self: end; background: var(--panel-2); border: 1px solid var(--control-border); border-radius: 999px; box-shadow: 0 4px 14px rgb(0 0 0 / .5); color: var(--text); cursor: pointer; display: inline-flex; font-size: .8rem; font-weight: 700; gap: 6px; justify-self: center; margin-bottom: 10px; min-height: 44px; padding: 0 14px 0 10px; z-index: 2; }
+.jump-latest { align-items: center; align-self: end; background: var(--panel-2); border: 1px solid var(--control-border); border-radius: 999px; box-shadow: 0 4px 14px rgb(0 0 0 / .5); color: var(--text); cursor: pointer; display: inline-flex; font-size: .8rem; font-weight: 700; gap: 6px; justify-self: center; margin-bottom: 10px; min-height: 44px; padding: 0 14px 0 10px; z-index: 10; }
 .change-summary { align-items: center; background: transparent; border: 1px solid var(--border); border-radius: 10px; color: var(--text); cursor: pointer; display: flex; gap: 12px; margin: 0 0 8px; min-height: 44px; padding: 8px 12px; text-align: left; width: 100%; }
 .change-summary span { font-size: .88rem; font-weight: 650; }
 .change-summary .chevron { color: var(--muted); margin-left: auto; }
