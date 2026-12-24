@@ -1,18 +1,33 @@
 # Guest egress allowlist for the Firecracker test guest (core-proxy.mjs).
 #
-# DISCOVERY LIST: these entries are unverified until the discovery run confirms
-# which hosts Codex and Tailscale actually contact. Every addition is an
-# operator decision made by editing this file and restarting the core proxy.
-# The proxy logs denied hosts but never adds them here automatically.
+# Every entry is an operator decision made by editing this file, reviewing the
+# diff, installing it root-owned at /usr/local/lib/relay-egress/allowlist.txt,
+# re-pinning egress.allowlist_sha256 and restarting the core proxy
+# (relay-admin egress-up --config FILE --restart --yes). The proxy logs denied
+# hosts but never adds them here automatically.
 #
 # Format: "[group]" starts a group (logged as "group"). Plain lines are exact,
 # lowercase hostnames. "re:" lines are regexes that must be anchored with ^ and $.
 # Only port 443 is ever allowed, whatever is listed here.
+#
+# Evidence: the codex and tailscale entries were all used, and no other Codex
+# or Tailscale host was needed, in the 8-11 Dec 2026 guest runs (proxy log on
+# the Relay VM host). The claude entries come from the official Claude Code
+# network requirements (code.claude.com/docs/en/network-config) and are not yet
+# live-verified: Claude Code is not installed in the guest base image yet.
 
 [codex]
 auth.openai.com
 chatgpt.com
 api.openai.com
+
+[claude]
+# Model requests (/v1/messages), feature flags and the WebFetch domain check.
+api.anthropic.com
+# OAuth token exchange, refresh and revocation for claude.ai and Console accounts.
+platform.claude.com
+# claude.ai account authentication.
+claude.ai
 
 [tailscale]
 controlplane.tailscale.com

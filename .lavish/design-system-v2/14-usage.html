@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Usage · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="Usage" data-context="Fix worker lease · Relay" data-back="03-main-chat.html" data-back-label="Back to chat"></div>
+    <div class="page"><div class="page__inner stack stack--loose">
+      <div class="segments" role="group" aria-label="Provider">
+        <button type="button" data-show="#usage-claude" aria-pressed="true"><r-brand class="icon-sm" name="claude"></r-brand>Claude Code</button>
+        <button type="button" data-show="#usage-codex" aria-pressed="false"><r-brand class="icon-sm" name="codex"></r-brand>Codex</button>
+      </div>
+      <div id="usage-claude" class="stack stack--loose" style="padding:0">
+        <section><h2 class="group-title">Reported by Claude Code</h2><div class="rows"><div class="row"><span class="row__body">Context window<small>How full this chat is</small></span><span class="tone-muted">Unavailable</span></div><div class="row"><span class="row__body">Last turn<small>Tokens in and out</small></span><span class="tone-muted">Unavailable</span></div><div class="row"><span class="row__body">This chat<small>Total tokens</small></span><span class="tone-muted">Unavailable</span></div></div></section>
+        <section><h2 class="group-title">Account</h2><div class="rows"><div class="row"><span class="row__body">Plan usage</span><span class="tone-muted">Unavailable</span></div><div class="row"><span class="row__body">Renewal</span><span class="tone-muted">Unavailable</span></div></div></section>
+        <p class="lead" style="padding:0 4px">Claude Code doesn’t report these values to Relay, so none are shown or estimated. Check the provider’s own tools for your plan.</p>
+        <section><h2 class="group-title">Recorded by Relay for this chat</h2><dl class="rows">
+          <div class="row"><dt class="row__body">Turns</dt><dd class="num">2</dd></div><div class="row"><dt class="row__body">Tool actions</dt><dd class="num">13</dd></div><div class="row"><dt class="row__body">Started</dt><dd class="num">11:02</dd></div></dl></section>
+      </div>
+      <div id="usage-codex" class="stack stack--loose" style="padding:0" hidden>
+        <section><h2 class="group-title">Reported by Codex</h2><div class="rows"><div class="row"><span class="row__body">Context window</span><span class="tone-muted">Unavailable</span></div><div class="row"><span class="row__body">Plan usage</span><span class="tone-muted">Unavailable</span></div><div class="row"><span class="row__body">Renewal</span><span class="tone-muted">Unavailable</span></div></div></section>
+        <p class="lead" style="padding:0 4px">Codex doesn’t report these values to Relay, so none are shown or estimated.</p>
+      </div>
+    </div></div>
+  </main>
+</div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

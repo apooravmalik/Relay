@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Background agents · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body data-open="agents">
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <div data-part="chat-header"></div>
+    <div data-part="timeline"></div>
+    <div class="dock-area">
+      <div data-part="composer" data-placeholder="Message Claude" data-model="Sonnet · High"></div>
+    </div>
+  </main>
+</div>
+<div data-part="chat-overlays"></div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

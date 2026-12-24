@@ -42,6 +42,19 @@ on the VM to check for open files. The PWA and managed service have their own
 requirements, including Node 22, Codex, Tailscale, and delegated cgroup v2 for
 V1.4 task execution. See the [deployment guide](deployment.md#requirements).
 
+## Choosing the VM
+
+Every command takes `--vm ALIAS`. Without it Relay uses, in order: the `RELAY_VM` environment variable, the default saved by `relay vm use ALIAS`, then `relay-v0` if that is a real `Host` block in `~/.ssh/config` (or a Lima instance). If none applies, Relay stops with `vm_not_configured`, or `vm_ambiguous` when several aliases exist (it never picks one for you), and lists the candidate aliases with the exact `relay vm use ALIAS` command. With `--json` the error is a typed JSON object.
+
+```bash
+relay vm list              # Host aliases found in ~/.ssh/config (wildcards skipped)
+relay vm use relay-do-v0   # validates the alias and its known_hosts entry (no connection), then saves it
+relay vm use relay-do-v0 --check   # also one SSH connection with ConnectTimeout=10
+relay vm show [--json]     # the VM that commands will use, and why
+```
+
+The default lives in `${XDG_CONFIG_HOME:-~/.config}/relay/profile.json` (mode 0600). `use` refuses an alias that has no `Host` block or no existing `known_hosts` entry; verify the fingerprint out of band first (see `relay setup-host`).
+
 ## Preflight and host setup
 
 `relay preflight` tells you whether this desktop can use a guest and what to
@@ -180,6 +193,26 @@ lists the preview and recovery commands.
 
 `relay push --workspace` and `relay pull --workspace` (including `--update`) check what the transfer would carry. If it includes sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, or paths marked `protect` in `.relayignore`), Relay lists their names and sizes (never contents) and asks you to type `yes`. Anything else, including pressing Enter, cancels with nothing transferred. Only secrets that would actually move are listed: unchanged ones are not asked about again.
 
-Without a terminal (scripts, CI) the transfer stops with `secrets_consent_required` unless you pass `--include-secrets`. Dry runs, resumes, inspections and rollbacks never ask.
+The list shows each file's type (env file, env template, key/certificate, marked protect) and size, and states the direction: this computer to the VM, or the VM to this computer. `.env.example` and similar templates are listed too, because the policy treats every `.env.*` name as sensitive. Without a terminal (scripts, CI) the transfer stops with `secrets_consent_required` unless you pass `--include-secrets`; the error lists the files and the exact command to rerun (`rerun_command` and `file_details` in `--json`). Dry runs, resumes, inspections and rollbacks never ask.
 
 Relay does not edit `.relayignore` for you. To keep a file out for good, add `exclude <path>` to `.relayignore` on **both** the desktop and the VM workspace before the first transfer. Adding it on one side after a workspace is paired makes later pulls stop with `POLICY_MISMATCH`, and for a plain folder the next push would plan to delete that file on the VM.
+
+## Pushing from a folder that is not paired
+
+`relay push --workspace` only works from a folder that `relay pull --workspace ... --into` created, because that import writes the receipt and checkpoint Relay compares against. From any other folder the push stops with `UNPAIRED` and prints the safe next step with your workspace ID, folder name and VM filled in:
+
+```bash
+relay pull --workspace WORKSPACE_ID --into PARENT --name NAME --vm ALIAS --dry-run
+```
+
+Assisted pairing, done by you:
+
+1. Run that command without `--dry-run` (add `--include-secrets` if env files should come along) to import the VM workspace into a paired copy.
+2. Bring your local commits (`git fetch` or `git pull` from your original folder) and any ignored files into the paired copy.
+3. In the paired copy run `relay push --workspace WORKSPACE_ID --project PAIRED_COPY --dry-run`, review the plan, then push.
+
+Relay never forges a receipt or adopts an existing folder automatically. Back up any uncommitted work on the VM before you import over an older checkout.
+
+## Approving a Git push or update
+
+A Git `push` or `pull --update` whose HEAD moved needs `--commit FULLSHA`, and `--expect PLAN_ID` binds the apply to the reviewed dry run. The dry run prints an approval summary (commit, checkpoint the change builds on, policy digests, destination VM, workspace and path) and the exact next command with both values filled in. If `--expect` no longer matches, Relay names what changed since that dry run (HEAD on this computer or the VM, the checkpoint, the policy, or the file set) and asks for a new dry run. There is no `--force` and no blanket approval. Dry runs keep a small plan record beside the pairing file (`*.plans/`, no file contents) so a stale plan can be explained.

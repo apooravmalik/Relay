@@ -13,19 +13,43 @@ removed from the host staging area. The manifest (spec.json) holds no secrets.
   relay-admin status   [--name NAME]
   relay-admin destroy  --name NAME
 
+One-command provisioning (see docs/research/managed-beta/PROVISIONER_DESIGN.md):
+
+  relay-admin plan       --config FILE --name NAME [--json] [--adopt-stale-slot]     (read-only)
+  relay-admin provision  --config FILE --name NAME [--json] [--yes] [--adopt-stale-slot]
+  relay-admin enroll-info --name NAME [--json]                                         (read-only)
+  relay-admin abandon    --name NAME [--json] [--yes]      (undo a provision that never reached enroll-info)
+  relay-admin upgrade    --name NAME --release DIR --sha LABEL [--tree-sha256 H] [--manifest-sha256 H] [--yes] [--start] [--no-backup] [--drained]
+  relay-admin rollback   --name NAME [--to LABEL] [--yes] [--start] [--drained]
+  relay-admin release-digest --release DIR [--sha LABEL]                               (read-only)
+  relay-admin stage-release --checkout DIR --sha SHA [--out DIR] [--json]   (git archive + pack-time manifest; new dir only)
+
+Egress core proxy (fleet-wide prerequisite, shared by every guest; see PROVISIONER_DESIGN.md):
+
+  relay-admin egress-up     (--config FILE | --allowlist-sha256 H) [--core-sha256 H] [--restart] [--yes] [--json]
+  relay-admin egress-status [--config FILE | --allowlist-sha256 H] [--probe] [--recent N] [--json]   (read-only)
+
 State root: ~/relay-fleet (override RELAY_FLEET). Base images: ~/guest-build (override RELAY_BASE_DIR).
 """
 import argparse
+import contextlib
+import fcntl
+import grp
 import hashlib
+import io
+import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -43,6 +67,11 @@ LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{2,39}$')  # release label: a 
 MAX_SLOT = 15
 TAG = 'tag:relay-beta'
 FIRECRACKER = 'firecracker-v1.10.1-x86_64'
+JAILER = 'jailer-v1.10.1-x86_64'
+KERNEL = 'vmlinux-6.1.102'
+# Defaults used by start when a spec carries no limits (guests built before provision existed).
+DEFAULT_LIMITS = {'vcpu': 1, 'guest_mem_mib': 1024, 'unit_mem_max_mib': 1450, 'cpu_quota_pct': 100, 'tasks_max': 256, 'disk_mib': 8192, 'runtime_sec': 3600}
+OWNER_MARKER = '.provisioned-by'  # inside a guest dir: the ledger id of the provision that created it
 
 
 def die(message, code=1):
@@ -52,7 +81,8 @@ def die(message, code=1):
 
 def sh(*cmd, check=True, sudo=False, capture=True, **kw):
     cmd = (['sudo', '-n'] if sudo else []) + list(cmd)
-    done = subprocess.run(cmd, capture_output=capture, text=True, **kw)
+    try: done = subprocess.run(cmd, capture_output=capture, text=True, **kw)
+    except FileNotFoundError: done = subprocess.CompletedProcess(cmd, 127, '', 'command not found: %s' % cmd[0])
     if check and done.returncode: die('%s failed: %s' % (' '.join(shlex.quote(c) for c in cmd[:4]), (done.stderr or done.stdout).strip()[:300]))
     return done
 
@@ -215,8 +245,9 @@ if [ -s /etc/relay-test/probe.txt ]; then
   say "PROBE done"
 fi
 
+# rel = release the PWA unit runs from; work = Codex app-server and relay-handoff processes (0 means drained).
 while true; do
-  say "HEALTH pwa=$(systemctl is-active relay-test-pwa) code=$(curl -s -o /dev/null -w %{{http_code}} http://127.0.0.1:4388/api/health) ts=$(tailscale status --json 2>/dev/null | jq -r .BackendState)"
+  say "HEALTH pwa=$(systemctl is-active relay-test-pwa) code=$(curl -s -o /dev/null -w %{{http_code}} http://127.0.0.1:4388/api/health) ts=$(tailscale status --json 2>/dev/null | jq -r .BackendState) rel=$(basename "$(systemctl show relay-test-pwa -p WorkingDirectory --value)") work=$(pgrep -u relay -c -f 'app-server|relay-handoff')"
   sleep 30
 done
 '''
@@ -248,8 +279,11 @@ HANDOFF_ENV = 'RELAY_WORKSPACE_REGISTRY_FILE=/home/relay/.relay-test/workspaces.
 TAILSCALED_DEFAULT = 'PORT="41641"\nFLAGS="--tun=userspace-networking"\nTS_NO_LOGS_NO_SUPPORT=true\n'
 
 
-def add_tree(image, root, dest, skip=('.git', 'node_modules', '__pycache__', 'test')):
-    """Mirror a release directory under dest, files root:root, executables 0755."""
+TREE_SKIP = ('.git', 'node_modules', '__pycache__', 'test')
+
+
+def add_tree(image, root, dest, skip=TREE_SKIP):
+    """Mirror a release directory under dest, files root:root, executables 0755. installable_files() lists the same set."""
     image.mkdir(dest)
     for current, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith('test'))
@@ -302,6 +336,23 @@ def cmd_net_up(args):
     return 0
 
 
+def create_guest_dir(gdir, owner=None):
+    """With an owner (provision), the dir appears with its ownership marker already inside: there is no unmarked window."""
+    if not owner:
+        gdir.mkdir(parents=True); os.chmod(gdir, 0o770); return
+    gdir.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix='.%s.' % gdir.name, dir=gdir.parent))
+    (tmp / OWNER_MARKER).write_text(owner + '\n')
+    os.chmod(tmp, 0o770)
+    if gdir.exists(): shutil.rmtree(tmp); die('guest exists: %s' % gdir.name)
+    os.rename(tmp, gdir)
+
+
+def read_marker(gdir):
+    try: return (gdir / OWNER_MARKER).read_text().strip()
+    except OSError: return None
+
+
 def cmd_build(args):
     if not NAME_RE.match(args.name): die('name must match %s' % NAME_RE.pattern)
     if not SHA_RE.match(args.sha): die('--sha must be a hex commit id')
@@ -320,7 +371,8 @@ def cmd_build(args):
     net = slot_net(args.slot)
     for other in sorted((FLEET / 'guests').glob('*/spec.json')) if (FLEET / 'guests').exists() else []:
         if json.loads(other.read_text()).get('slot') == args.slot: die('slot %d is already used by %s' % (args.slot, other.parent.name))
-    gdir.mkdir(parents=True); os.chmod(gdir, 0o770)
+    owner = getattr(args, 'owner', None)
+    create_guest_dir(gdir, owner)
     root = gdir / 'root.img'; results = gdir / 'results.img'
     sh('cp', '--sparse=always', str(BASE / BASE_ROOT), str(root)); sh('cp', '--sparse=always', str(BASE / 'results.img'), str(results))
     image = Image()
@@ -374,18 +426,25 @@ def cmd_build(args):
         image.cleanup()
     spec = {'schema_version': 1, 'name': args.name, 'slot': args.slot, 'sha': args.sha, 'net': {k: net[k] for k in ('tap', 'host_ip', 'guest_ip', 'mac')},
             'tag': TAG, 'built': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'dns_name': None}
+    if getattr(args, 'limits', None): spec['limits'] = dict(args.limits)
+    if getattr(args, 'release_meta', None): spec['release_meta'] = args.release_meta
+    if owner: spec['provisioned_by'] = owner
+    spec['installed'] = [args.sha]; spec['known_good'] = [args.sha]  # the baseline counts as known good; later releases only after a verified health check
     (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
     print(json.dumps({'built': args.name, 'slot': args.slot, 'sha': args.sha, 'root_used': sh('du', '-sh', str(root)).stdout.split()[0]}))
     return 0
 
 
+def spec_limits(spec): return {**DEFAULT_LIMITS, **(spec.get('limits') or {})}
+
+
 def firecracker_config(spec):
-    n = spec['net']
+    n = spec['net']; lim = spec_limits(spec)
     return {'boot-source': {'kernel_image_path': '/vmlinux', 'boot_args': 'console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw fstab=no cloud-init=disabled'},
             'drives': [{'drive_id': 'rootfs', 'path_on_host': '/root.img', 'is_root_device': True, 'is_read_only': False, 'cache_type': 'Writeback', 'io_engine': 'Sync'},
                        {'drive_id': 'inject', 'path_on_host': '/inject.img', 'is_root_device': False, 'is_read_only': True, 'io_engine': 'Sync'},
                        {'drive_id': 'results', 'path_on_host': '/results.img', 'is_root_device': False, 'is_read_only': False, 'cache_type': 'Writeback', 'io_engine': 'Sync'}],
-            'machine-config': {'vcpu_count': 1, 'mem_size_mib': 1024, 'smt': False},
+            'machine-config': {'vcpu_count': lim['vcpu'], 'mem_size_mib': lim['guest_mem_mib'], 'smt': False},
             'network-interfaces': [{'iface_id': 'eth0', 'host_dev_name': n['tap'], 'guest_mac': n['mac']}],
             'logger': {'log_path': '/fc.log', 'level': 'Info', 'show_level': True, 'show_log_origin': False}}
 
@@ -452,8 +511,11 @@ def cmd_start(args):
     script.chmod(0o750)
     post = gdir / 'poststop.sh'
     post.write_text(POSTSTOP.format(name=args.name, gdir=gdir, jail=JAIL, fc=FIRECRACKER, owner=owner)); post.chmod(0o750)
-    sh('systemd-run', '--unit=' + unit(args.name), '-p', 'MemoryMax=%dM' % args.mem_max, '-p', 'MemoryHigh=%dM' % (args.mem_max - 250), '-p', 'TasksMax=256',
-       '-p', 'CPUQuota=100%', '-p', 'RuntimeMaxSec=%d' % args.runtime_sec, '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=10', '-p', 'ExecStopPost=/bin/bash %s' % post, 'bash', str(script), sudo=True)
+    lim = spec_limits(spec)  # explicit flags win, then the limits recorded at build, then the historical defaults
+    mem_max = args.mem_max if getattr(args, 'mem_max', None) else lim['unit_mem_max_mib']
+    runtime = args.runtime_sec if getattr(args, 'runtime_sec', None) is not None else lim['runtime_sec']
+    sh('systemd-run', '--unit=' + unit(args.name), '-p', 'MemoryMax=%dM' % mem_max, '-p', 'MemoryHigh=%dM' % (mem_max - 250), '-p', 'TasksMax=%d' % lim['tasks_max'],
+       '-p', 'CPUQuota=%d%%' % lim['cpu_quota_pct'], '-p', 'RuntimeMaxSec=%s' % (runtime or 'infinity'), '-p', 'KillMode=control-group', '-p', 'TimeoutStopSec=10', '-p', 'ExecStopPost=/bin/bash %s' % post, 'bash', str(script), sudo=True)
     running = False
     for _ in range(40):  # the unit is active as soon as launch.sh runs; wait for the VMM itself
         if sh('pgrep', '-f', 'firecracker.*--id %s( |$)' % args.name, check=False).stdout.strip(): running = True; break
@@ -494,28 +556,94 @@ def require_stopped(name):
     return gdir
 
 
-def cmd_upgrade(args):
-    """Install another release next to the current one and point the service at it. Roll back by running it with the old --sha."""
-    if not LABEL_RE.match(args.sha): die('--sha must be a release label of letters, digits, dot, dash or underscore')
-    spec = load_spec(args.name); gdir = require_stopped(args.name)
-    release = Path(args.release)
-    for needed in ('pwa/server.mjs', 'deploy/relay-handoff'):
-        if not (release / needed).exists(): die('release is missing %s' % needed)
-    existing = sh('debugfs', '-R', 'ls /opt/relay/' + args.sha, str(gdir / 'root.img'), check=False).stdout
+def release_in_image(gdir, label):
+    return 'server.mjs' in sh('debugfs', '-R', 'ls /opt/relay/%s/pwa' % label, str(gdir / 'root.img'), check=False).stdout
+
+
+def switch_release(spec, gdir, label, release=None):
+    """Point the guest at release `label` (installing it from `release` first when given). The guest must be stopped."""
     image = Image()
     try:
-        if 'server.mjs' not in sh('debugfs', '-R', 'ls /opt/relay/%s/pwa' % args.sha, str(gdir / 'root.img'), check=False).stdout:
-            add_tree(image, release, '/opt/relay/' + args.sha)
-        image.put('/etc/systemd/system/relay-test-pwa.service', pwa_unit(args.sha, spec['net']))
-        image.put('/usr/local/sbin/relay-seed.sh', SEED % {'sha': args.sha}, 0o755)
+        if release is not None and not release_in_image(gdir, label): add_tree(image, release, '/opt/relay/' + label)
+        image.put('/etc/systemd/system/relay-test-pwa.service', pwa_unit(label, spec['net']))
+        image.put('/usr/local/sbin/relay-seed.sh', SEED % {'sha': label}, 0o755)
+        image.put('/usr/local/sbin/relay-guest-boot.sh', boot_script(spec['name'], label), 0o755)  # current HEALTH fields (rel, work)
         errors = image.apply(gdir / 'root.img')
         if errors: die('debugfs reported errors: %s' % errors[:3])
-        if args.sha not in read_back(gdir / 'root.img', '/etc/systemd/system/relay-test-pwa.service'): die('unit was not updated')
+        if label not in read_back(gdir / 'root.img', '/etc/systemd/system/relay-test-pwa.service'): die('unit was not updated')
     finally: image.cleanup()
-    previous, spec['sha'] = spec['sha'], args.sha
-    (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
-    print(json.dumps({'upgraded': args.name, 'from': previous, 'to': args.sha}))
-    return 0
+
+
+def save_spec(gdir, spec): (gdir / 'spec.json').write_text(json.dumps(spec, indent=2) + '\n')
+
+
+def change_release(args, target, release=None, kind='upgrade'):
+    """Shared by upgrade and rollback: drain check, stop, optional backup, switch, optional start + health, automatic rollback on failure."""
+    out = Out(getattr(args, 'json', False))
+    with fleet_lock():
+        spec = load_spec(args.name); gdir = guest_dir(args.name); current = spec['sha']
+        if target == current: die('release %s is already current; %s needs a distinct release' % (target, kind))
+        installed = spec.get('installed') or [current]; known_good = spec.get('known_good') or [current]
+        running = active(args.name)
+        restart = running or getattr(args, 'start', False)
+        do_backup = kind == 'upgrade' and not getattr(args, 'no_backup', False)
+        actions = ([{'id': 'unit:stop:' + unit(args.name), 'change': 'stop the running guest (after the drain check)'}] if running else []) + \
+                  ([{'id': 'backup:create:' + args.name, 'change': 'verified backup of the stopped guest under %s' % (FLEET / 'backups' / args.name)}] if do_backup else []) + \
+                  [{'id': 'image:switch:' + args.name, 'change': ('install release %s into the guest image and ' % target if release is not None else '') + 'point relay-test-pwa at /opt/relay/%s' % target}] + \
+                  ([{'id': 'unit:start:' + unit(args.name), 'change': 'start the guest and verify health on %s (roll back to %s if unhealthy)' % (target, current)}] if restart else [])
+        if running:
+            drain = drain_state(args.name)
+            out.event('drain', **drain)
+            if not drain['drained'] and not getattr(args, 'drained', False): die('guest is not verifiably drained (%s); finish or stop the work, or pass --drained after checking it yourself' % drain['reason'], 2)
+        if not authorize(args, out, actions): return 3
+        if running: quiet(cmd_stop, argparse.Namespace(name=args.name))
+        gdir = require_stopped(args.name)
+        backup = None
+        if do_backup: backup = quiet(cmd_backup, argparse.Namespace(name=args.name))[1].get('backup')
+        switch_release(spec, gdir, target, release)
+        spec['previous'], spec['sha'] = current, target
+        spec['installed'] = sorted(set(installed) | {target}); spec['known_good'] = known_good
+        save_spec(gdir, spec)
+        result = {'name': args.name, 'kind': kind, 'from': current, 'to': target, 'backup': backup, 'health': 'not-run (guest left stopped; start it and check status)'}
+        if restart:
+            quiet(cmd_start, argparse.Namespace(name=args.name, authkey=None, probe_file=None, mem_max=None, runtime_sec=None))
+            health = wait_health(args.name, getattr(args, 'health_timeout', 240), expect_rel=target)
+            result['health'] = health
+            if not health['healthy']:
+                out.event('rollback', reason=health['reason'], to=current)
+                quiet(cmd_stop, argparse.Namespace(name=args.name)); require_stopped(args.name)
+                switch_release(spec, gdir, current)
+                spec['sha'], spec['previous'] = current, target
+                save_spec(gdir, spec)
+                quiet(cmd_start, argparse.Namespace(name=args.name, authkey=None, probe_file=None, mem_max=None, runtime_sec=None))
+                after = wait_health(args.name, getattr(args, 'health_timeout', 240), expect_rel=current)
+                result.update({'to': current, 'rolled_back': True, 'failed_release': target, 'health_after_rollback': after,
+                               'data_restore': ('not automatic: relay-admin restore --name %s --backup %s' % (args.name, backup)) if backup else 'no backup taken'})
+                out.event('result', ok=False, **result)
+                return 1
+            if target not in spec['known_good']: spec['known_good'].append(target)
+            save_spec(gdir, spec)
+        out.event('result', ok=True, **result)
+        return 0
+
+
+def cmd_upgrade(args):
+    """Install a distinct, verified release next to the current one and point the service at it."""
+    if not LABEL_RE.match(args.sha): die('--sha must be a release label of letters, digits, dot, dash or underscore')
+    release = Path(args.release)
+    verdict = verify_release(release, args.sha, manifest_pin=args.manifest_sha256, tree_pin=args.tree_sha256, required=('pwa/server.mjs', 'deploy/relay-handoff'), label_re=LABEL_RE)
+    if verdict['status'] != 'pass': die('release verification failed: %s' % verdict['detail'], 2)
+    return change_release(args, args.sha, release, 'upgrade')
+
+
+def cmd_rollback(args):
+    """Switch back to a release already in the guest image that is recorded as known good (default: the previous one)."""
+    spec = load_spec(args.name)
+    target = args.to or spec.get('previous')
+    if not target: die('no previous release recorded for %s; pass --to LABEL' % args.name, 2)
+    if target not in (spec.get('known_good') or [spec['sha']]): die('release %s is not recorded as known good for %s' % (target, args.name), 2)
+    if target not in (spec.get('installed') or [spec['sha']]) and not release_in_image(guest_dir(args.name), target): die('release %s is not installed in the guest image' % target, 2)
+    return change_release(args, target, None, 'rollback')
 
 
 def cmd_backup(args):
@@ -544,6 +672,13 @@ def cmd_restore(args):
 
 
 def cmd_destroy(args):
+    with fleet_lock():
+        rc = _destroy(args)
+        if ledger_path(args.name).is_file(): archive_ledger(args.name, 'destroyed')
+        return rc
+
+
+def _destroy(args):
     spec = load_spec(args.name)
     cmd_stop(args)
     sh('rm', '-rf', str(JAIL / FIRECRACKER / args.name), sudo=True, check=False)
@@ -557,6 +692,1258 @@ def cmd_destroy(args):
     return 0
 
 
+# =====================================================================================================
+# One-command provisioning: plan / provision / enroll-info / abandon.
+# validate -> net-up(slot) -> build -> start -> health -> enroll-info, recorded in a per-guest ledger.
+# =====================================================================================================
+PROC_MEMINFO = Path('/proc/meminfo')
+PROC_LOADAVG = Path('/proc/loadavg')
+OS_RELEASE = Path('/etc/os-release')
+DEV_KVM = Path('/dev/kvm')
+CGROUP_ROOT = Path('/sys/fs/cgroup')
+NETNS_DIR = Path('/run/netns')
+NODE_BIN = '/usr/local/bin/node'
+EGRESS_LIB = Path('/usr/local/lib/relay-egress')
+MIB = 2 ** 20
+STAGES = ('validate', 'net-up', 'build', 'start', 'health', 'enroll-info')
+RELEASE_REQUIRED = ('pwa/server.mjs', 'relay', 'deploy/relay-handoff', 'package.json')
+MANIFEST_NAME = 'release-manifest.json'
+HEX64 = re.compile(r'^[0-9a-f]{64}$')
+SECRET_RE = re.compile(r'tskey-[A-Za-z0-9_-]+|scrypt\$[^\s"\']+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_AUTH, EXIT_BUSY = 0, 1, 2, 3, 4
+NET_KEYS = ('netns', 'tap', 'nft', 'front')
+_sleep, _clock = time.sleep, time.monotonic  # replaced by the unit tests
+
+
+class StageError(Exception):
+    pass
+
+
+def now(): return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def redact(value):
+    if isinstance(value, str): return SECRET_RE.sub('[REDACTED]', value)
+    if isinstance(value, dict): return {k: redact(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)): return [redact(v) for v in value]
+    return value
+
+
+def _human(kind, f):
+    if kind == 'check': return '  %-10s %-26s %s' % ('[%s]' % f.get('status'), f.get('id'), f.get('detail', ''))
+    if kind == 'stage':
+        tail = f.get('error') or ('%.1fs' % f['seconds'] if 'seconds' in f else '')
+        return '[%s] %s %s' % (f.get('stage'), f.get('state'), tail)
+    if kind == 'action': return '  will change: %s' % f.get('change')
+    if kind == 'enroll-info':
+        ssh = f.get('ssh') or {}
+        return '\n'.join(['Send the tester, through a trusted channel:', '  PWA URL:            %s' % f.get('pwa_url'),
+                          '  SSH:                ssh -p %s %s@%s' % (ssh.get('port'), ssh.get('user'), ssh.get('host')),
+                          '  Host key (SHA256):  %s' % ssh.get('host_key_fingerprint'), '  Release:            %s' % f.get('release'),
+                          '  Also send:          ' + '; '.join(f.get('send_via_trusted_channel', [])[1:]),
+                          '  Never send:         ' + '; '.join(f.get('never_send', []))])
+    return '%s: %s' % (kind, json.dumps(f, sort_keys=True))
+
+
+class Out:
+    """Progress: one stable JSON object per line with --json (keys: event, ts, ...), short human lines otherwise. Always redacted."""
+
+    def __init__(self, json_mode): self.json = bool(json_mode)
+
+    def event(self, kind, /, **fields):
+        fields = redact(fields)
+        if self.json: print(json.dumps({'event': kind, 'ts': now(), **fields}), flush=True)
+        else: print(_human(kind, fields), flush=True)
+
+
+_LOCK = {'depth': 0}
+
+
+@contextlib.contextmanager
+def fleet_lock():
+    """One mutating relay-admin operation at a time per fleet (slot allocation and admission control are not racy). Re-entrant."""
+    if _LOCK['depth']:
+        _LOCK['depth'] += 1
+        try: yield
+        finally: _LOCK['depth'] -= 1
+        return
+    FLEET.mkdir(parents=True, exist_ok=True); os.chmod(FLEET, 0o700)
+    fd = os.open(str(FLEET / '.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd); die('another relay-admin operation holds %s' % (FLEET / '.lock'), EXIT_BUSY)
+    _LOCK['depth'] = 1
+    try: yield
+    finally:
+        _LOCK['depth'] = 0; fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+
+
+def quiet(fn, ns):
+    """Run an existing cmd_* inside a stage: capture its JSON line, turn die() into StageError."""
+    so, se = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se): rc = fn(ns)
+    except SystemExit as error:
+        raise StageError(redact(se.getvalue().strip().replace('relay-admin: ', '') or 'exit %s' % error.code))
+    detail = {}
+    for line in reversed(so.getvalue().splitlines()):
+        try: detail = json.loads(line); break
+        except ValueError: continue
+    return rc, detail if isinstance(detail, dict) else {'output': detail}
+
+
+# ---- ledger: FLEET/ledger/NAME.json, 0600, no secrets, atomic replace ----
+def ledger_dir(): return FLEET / 'ledger'
+
+
+def ledger_path(name): return ledger_dir() / (name + '.json')
+
+
+def load_ledger(name):
+    path = ledger_path(name)
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def save_ledger(ledger):
+    folder = ledger_dir(); folder.mkdir(parents=True, exist_ok=True); os.chmod(folder, 0o700)
+    fd, tmp = tempfile.mkstemp(prefix='.%s.' % ledger['name'], dir=folder)  # mkstemp creates 0600
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(json.dumps(redact(ledger), indent=2, sort_keys=True) + '\n'); handle.flush(); os.fsync(handle.fileno())
+    os.replace(tmp, ledger_path(ledger['name']))
+
+
+def archive_ledger(name, why):
+    folder = ledger_dir() / 'archive'; folder.mkdir(parents=True, exist_ok=True); os.chmod(folder, 0o700)
+    os.replace(ledger_path(name), folder / ('%s.%s.%s.json' % (name, why, time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()))))
+
+
+def other_ledgers(name):
+    folder = ledger_dir()
+    for path in sorted(folder.glob('*.json')) if folder.is_dir() else []:
+        if path.stem != name:
+            try: yield json.loads(path.read_text())
+            except ValueError: continue
+
+
+def mark(ledger, stage, state, **detail):
+    entry = {'state': state, 'at': now(), 'invocation': ledger['invocations'][-1]['id'] if ledger['invocations'] else None}
+    if detail: entry['detail'] = detail
+    ledger['stages'][stage] = entry
+    save_ledger(ledger)
+
+
+# ---- config ----
+CONFIG_KEYS = {
+    'schema_version': int, 'slot': int, 'health_timeout_sec': int,
+    'release': {'dir': str, 'label': str, 'manifest_sha256': str, 'tree_sha256': str},
+    'limits': {k: int for k in DEFAULT_LIMITS},
+    'reserve': {'host_mem_mib': int, 'host_disk_mib': int, 'max_guests': int, 'max_load1': float},
+    'egress': {'allowlist': str, 'allowlist_sha256': str, 'core_socket': str, 'core_proxy_sha256': str},
+    'host': {'firecracker_sha256': str, 'jailer_sha256': str, 'kernel_sha256': str, 'os': list, 'min_kernel': str, 'min_node': int, 'min_python': str},
+    'tailscale': {'min_version': str},
+    'secrets': {'key_record': str, 'ssh_pubkey': str, 'authkey': str},
+}
+CONFIG_REQUIRED = ('slot', 'release.dir', 'release.label', 'egress.allowlist', 'egress.allowlist_sha256', 'host.firecracker_sha256',
+                   'host.jailer_sha256', 'host.kernel_sha256', 'secrets.key_record', 'secrets.ssh_pubkey', 'secrets.authkey')
+CONFIG_DEFAULTS = {'schema_version': 1, 'health_timeout_sec': 240, 'limits': dict(DEFAULT_LIMITS),
+                   'reserve': {'host_mem_mib': 700, 'host_disk_mib': 8192, 'max_guests': 2, 'max_load1': 1.5},
+                   'egress': {'core_socket': '/run/relay-egress/core.sock'},
+                   'host': {'os': ['ubuntu 24.04'], 'min_kernel': '5.10', 'min_node': 20, 'min_python': '3.10'},
+                   'tailscale': {'min_version': '1.80.0'}, 'release': {}, 'secrets': {}}
+LIMIT_RANGES = {'vcpu': (1, 2), 'guest_mem_mib': (256, 2048), 'unit_mem_max_mib': (512, 2560), 'cpu_quota_pct': (10, 200),
+                'tasks_max': (32, 4096), 'disk_mib': (1024, 65536), 'runtime_sec': (0, 2592000)}
+
+
+def load_config(path):
+    """Return (config, sha256, errors). Strict: unknown keys, wrong types, inline secrets and missing pins are errors."""
+    path = Path(path)
+    try: raw = path.read_text()
+    except OSError as error: return None, None, ['cannot read config %s: %s' % (path, error.strerror)]
+    if SECRET_RE.search(raw): return None, None, ['config contains an inline secret; secrets must be file paths under "secrets"']
+    try: data = json.loads(raw)
+    except ValueError as error: return None, None, ['config is not valid JSON: %s' % error]
+    if not isinstance(data, dict): return None, None, ['config must be a JSON object']
+    errors = []
+
+    def walk(obj, schema, prefix):
+        for key, value in obj.items():
+            dotted = prefix + key
+            if key not in schema: errors.append('unknown config key: %s' % dotted); continue
+            want = schema[key]
+            if isinstance(want, dict):
+                if isinstance(value, dict): walk(value, want, dotted + '.')
+                else: errors.append('%s must be an object' % dotted)
+            elif want is int and (isinstance(value, bool) or not isinstance(value, int)): errors.append('%s must be an integer' % dotted)
+            elif want is float and (isinstance(value, bool) or not isinstance(value, (int, float))): errors.append('%s must be a number' % dotted)
+            elif want not in (int, float) and not isinstance(value, want): errors.append('%s must be a %s' % (dotted, want.__name__))
+    walk(data, CONFIG_KEYS, '')
+    if errors: return None, None, errors
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in CONFIG_DEFAULTS.items()}
+    for key, value in data.items():
+        if isinstance(value, dict): cfg[key] = {**cfg.get(key, {}), **value}
+        else: cfg[key] = value
+    for dotted in CONFIG_REQUIRED:
+        section, _, key = dotted.partition('.')
+        if (cfg.get(section, {}).get(key) if key else cfg.get(section)) in (None, ''): errors.append('missing required config key: %s' % dotted)
+    if errors: return None, None, errors
+    if cfg['schema_version'] != 1: errors.append('schema_version must be 1')
+    if not 1 <= cfg['slot'] <= MAX_SLOT: errors.append('slot must be between 1 and %d (slot 0 is the legacy lab slot)' % MAX_SLOT)
+    if not SHA_RE.match(cfg['release']['label']): errors.append('release.label must be a hex commit id (7-40 characters)')
+    for key, (low, high) in LIMIT_RANGES.items():
+        if not low <= cfg['limits'][key] <= high: errors.append('limits.%s must be between %d and %d' % (key, low, high))
+    if cfg['limits']['unit_mem_max_mib'] < cfg['limits']['guest_mem_mib'] + 256: errors.append('limits.unit_mem_max_mib must exceed guest_mem_mib by at least 256 (VMM overhead)')
+    if not 30 <= cfg['health_timeout_sec'] <= 1800: errors.append('health_timeout_sec must be between 30 and 1800')
+    for dotted in ('release.manifest_sha256', 'release.tree_sha256', 'egress.allowlist_sha256', 'egress.core_proxy_sha256', 'host.firecracker_sha256', 'host.jailer_sha256', 'host.kernel_sha256'):
+        section, _, key = dotted.partition('.')
+        value = cfg[section].get(key)
+        if value is not None and not HEX64.match(value): errors.append('%s must be a lowercase sha256 hex digest' % dotted)
+    if not os.path.isabs(cfg['egress']['core_socket']): errors.append('egress.core_socket must be an absolute path')
+    if not all(isinstance(x, str) for x in cfg['host']['os']): errors.append('host.os must be a list of "id version" strings')
+    if errors: return None, None, errors
+    base = path.resolve().parent
+    resolve = lambda p: str((base / p).resolve()) if not os.path.isabs(p) else str(Path(p))
+    cfg['release']['dir'] = resolve(cfg['release']['dir'])
+    cfg['egress']['allowlist'] = resolve(cfg['egress']['allowlist'])
+    for key in ('key_record', 'ssh_pubkey', 'authkey'): cfg['secrets'][key] = resolve(cfg['secrets'][key])
+    digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    return cfg, digest, []
+
+
+# ---- release integrity ----
+def installable_files(root):
+    """Relative paths of the files add_tree() copies into a guest (same skip rules)."""
+    found = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in TREE_SKIP and not d.startswith('test'))
+        for file in files:
+            source = Path(current) / file
+            if not source.is_symlink(): found.append(os.path.relpath(source, root))
+    return sorted(found)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(MIB), b''): digest.update(chunk)
+    return digest.hexdigest()
+
+
+def tree_digest(root):
+    """sha256 over "<sha256>  <relpath>\\n" for every installable file except the manifest, sorted by path."""
+    lines = ''.join('%s  %s\n' % (file_sha256(Path(root) / rel), rel) for rel in installable_files(root) if rel != MANIFEST_NAME)
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def manifest_files(doc):
+    files = doc.get('files'); listed = {}
+    if isinstance(files, dict):
+        for rel, value in files.items(): listed[rel] = value.get('sha256') if isinstance(value, dict) else value
+    elif isinstance(files, list):
+        for item in files:
+            if isinstance(item, dict): listed[item.get('path')] = item.get('sha256')
+    return listed
+
+
+def verify_release(release, label, manifest_pin=None, tree_pin=None, required=RELEASE_REQUIRED, label_re=SHA_RE):
+    """Verify a release dir. release-manifest.json (if present) is authoritative; otherwise a tree_sha256 pin is required."""
+    def result(status, detail, **extra): return {'status': status, 'detail': detail, **extra}
+    release = Path(release)
+    if not label_re.match(label or ''): return result('fail', 'invalid release label')
+    if not release.is_dir(): return result('fail', 'release dir not found: %s' % release)
+    missing = [n for n in required if not (release / n).is_file()]
+    if missing: return result('fail', 'release is missing %s' % ', '.join(missing))
+    manifest = release / MANIFEST_NAME
+    if manifest.is_file():
+        raw = manifest.read_bytes()
+        if manifest_pin and hashlib.sha256(raw).hexdigest() != manifest_pin: return result('fail', '%s does not match release.manifest_sha256' % MANIFEST_NAME)
+        try: doc = json.loads(raw)
+        except ValueError: return result('fail', '%s is not valid JSON' % MANIFEST_NAME)
+        if not isinstance(doc, dict): return result('fail', '%s must be a JSON object' % MANIFEST_NAME)
+        commit = next((doc[k] for k in ('git_sha', 'gitSha', 'commit', 'revision') if isinstance(doc.get(k), str)), None)
+        if not commit or not re.match(r'^[0-9a-f]{7,64}$', commit): return result('fail', '%s has no git commit id (git_sha)' % MANIFEST_NAME)
+        if SHA_RE.match(label) and not (commit.startswith(label) or label.startswith(commit)): return result('fail', 'manifest commit %s does not match release label %s' % (commit[:12], label))
+        if doc.get('git_dirty') is True: return result('fail', '%s says the release was packed from a checkout with uncommitted changes' % MANIFEST_NAME)
+        listed = manifest_files(doc)
+        if not listed: return result('fail', '%s lists no files' % MANIFEST_NAME)
+        bad = []
+        for rel, want in sorted(listed.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(rel, str) or rel.startswith('/') or '..' in Path(rel).parts or not isinstance(want, str) or not HEX64.match(want):
+                bad.append('invalid entry %r' % (rel,)); continue
+            target = release / rel
+            if target.is_symlink() or not target.is_file(): bad.append('missing %s' % rel)
+            elif file_sha256(target) != want: bad.append('checksum mismatch %s' % rel)
+        if bad: return result('fail', '; '.join(bad[:6]))
+        # The pack-time manifest may cover only part of what a guest installs (the CLI/helper package, not the PWA).
+        # Uncovered installable files are accepted only when a tree_sha256 pin over the whole tree also matches.
+        unlisted = [rel for rel in installable_files(release) if rel != MANIFEST_NAME and rel not in listed]
+        tree_note = ''
+        if unlisted:
+            sample = '%s%s' % (', '.join(unlisted[:5]), ' (+%d more)' % (len(unlisted) - 5) if len(unlisted) > 5 else '')
+            if not tree_pin: return result('fail', 'not covered by the manifest: %s; pin release.tree_sha256=%s after verifying them out of band' % (sample, tree_digest(release)))
+            observed = tree_digest(release)
+            if observed != tree_pin: return result('fail', 'not covered by the manifest: %s, and the tree digest %s does not match the pinned %s' % (sample, observed, tree_pin))
+            tree_note = ', %d uncovered files verified by the tree pin' % len(unlisted)
+        meta = {k: v for k, v in doc.items() if k != 'files' and (isinstance(v, (str, int, float, bool)) and len(str(v)) <= 80 or
+                isinstance(v, dict) and all(isinstance(x, (str, int, float, bool)) for x in v.values()) and len(json.dumps(v)) <= 200)}
+        integrity = 'manifest' + ('+pin' if manifest_pin else '') + ('+tree-pin' if tree_note else '')
+        return result('pass', 'manifest verified: %d files, commit %s%s%s' % (len(listed), commit[:12], ', manifest pinned' if manifest_pin else '', tree_note),
+                      integrity=integrity, meta=meta)
+    observed = tree_digest(release)
+    if not tree_pin:
+        return result('fail', 'no %s and no release.tree_sha256 pin; verify this release out of band, then pin tree_sha256=%s' % (MANIFEST_NAME, observed))
+    if observed != tree_pin: return result('fail', 'release tree digest %s does not match the pinned %s' % (observed, tree_pin))
+    return result('pass', 'tree digest matches the pin (%d files)' % len(installable_files(release)), integrity='tree-pin', meta={'label': label})
+
+
+# ---- egress allowlist (mirrors core-proxy.mjs parseAllowlist, plus breadth limits) ----
+_HOST_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+HOSTNAME_RE = re.compile(r'^(?=.{1,253}$)%s(?:\.%s)+$' % (_HOST_LABEL, _HOST_LABEL))
+
+
+def check_allowlist(text):
+    entries, problems = 0, []
+    for number, raw in enumerate(text.split('\n'), 1):
+        line = raw.strip()
+        if not line or line.startswith('#') or re.match(r'^\[[a-z0-9_-]+\]$', line): continue
+        entries += 1
+        if line.startswith('re:'):
+            source = line[3:]
+            if not (source.startswith('^') and source.endswith('$')): problems.append('line %d: regex must be anchored with ^ and $' % number); continue
+            if any(t in source for t in ('|', '.*', '.+', '(?')): problems.append('line %d: regex too broad (alternation, .*, .+ or inline flags)' % number); continue
+            if not re.search(r'\\\.[a-z0-9-]+\\\.[a-z]{2,63}\$$', source): problems.append('line %d: regex must end in a literal domain such as \\.example\\.com$' % number); continue
+            try: re.compile(source)
+            except re.error: problems.append('line %d: invalid regex' % number)
+        elif not HOSTNAME_RE.match(line) or re.match(r'^[\d.]+$', line): problems.append('line %d: not a lowercase hostname' % number)
+    if not entries: problems.append('allowlist is empty')
+    if entries > 64: problems.append('allowlist has %d entries (limit 64)' % entries)
+    return entries, problems
+
+
+# ---- small host probes (wrapped so the unit tests can replace them) ----
+def which(tool): return shutil.which(tool)
+def disk_free_mib(path): return shutil.disk_usage(path).free // MIB
+def host_cpu_count(): return os.cpu_count() or 1
+def host_uname(): return os.uname().release, os.uname().machine
+def vtuple(text): return tuple(int(x) for x in re.findall(r'\d+', text or '')[:3])
+
+
+def mem_available_mib():
+    found = re.search(r'MemAvailable:\s+(\d+)', PROC_MEMINFO.read_text())
+    return int(found.group(1)) // 1024 if found else 0
+
+
+def running_guests():
+    listing = sh('systemctl', 'list-units', 'rlab-*', '--state=active', '--no-legend', '--plain', check=False).stdout
+    guests = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].startswith('rlab-'): continue
+        name = fields[0][:-len('.service')] if fields[0].endswith('.service') else fields[0]
+        props = dict(l.split('=', 1) for l in sh('systemctl', 'show', name, '-p', 'MemoryCurrent', '-p', 'MemoryMax', check=False).stdout.splitlines() if '=' in l)
+        current = int(props['MemoryCurrent']) // MIB if props.get('MemoryCurrent', '').isdigit() else 0
+        ceiling = int(props['MemoryMax']) // MIB if props.get('MemoryMax', '').isdigit() else DEFAULT_LIMITS['unit_mem_max_mib']
+        guests.append({'unit': name, 'mem_current_mib': current, 'mem_max_mib': ceiling})
+    return guests
+
+
+def privileged_sha256(path, privileged):
+    """sha256 of a host file; root-only files are read with `sudo -n sha256sum` (read-only) when privileged, else deferred."""
+    try: return file_sha256(path), None
+    except FileNotFoundError: return None, 'missing: %s' % path
+    except PermissionError:
+        if not privileged: return None, 'deferred'
+    done = sh('sha256sum', str(path), sudo=True, check=False)
+    found = re.match(r'^([0-9a-f]{64})\s', done.stdout or '')
+    return (found.group(1), None) if found else (None, 'cannot read %s even with sudo -n' % path)
+
+
+def net_inventory(n, privileged):
+    """What exists for a slot: netns, tap, nft rule, egress front. None = unknown (needs root)."""
+    netns = (NETNS_DIR / NETNS).exists()
+    inv = {'netns': netns, 'tap': False, 'nft': False, 'front': sh('systemctl', 'is-active', n['front_unit'], check=False).stdout.strip() == 'active'}
+    if netns:
+        if privileged:
+            links = sh('ip', 'netns', 'exec', NETNS, 'ip', '-br', 'link', sudo=True, check=False).stdout
+            inv['tap'] = any(line.split()[0].split('@')[0] == n['tap'] for line in links.splitlines() if line.split())
+            rules = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False)
+            inv['nft'] = rules.returncode == 0 and ('iifname "%s"' % n['tap']) in rules.stdout
+        else: inv['tap'] = inv['nft'] = None
+    return inv
+
+
+def slot_users(slot, name):
+    """Other guests (built, or reserved by an in-progress provision ledger) that hold this slot."""
+    users = []
+    for spec in sorted((FLEET / 'guests').glob('*/spec.json')) if (FLEET / 'guests').is_dir() else []:
+        if spec.parent.name == name: continue
+        try:
+            if json.loads(spec.read_text()).get('slot') == slot: users.append(spec.parent.name)
+        except ValueError: users.append(spec.parent.name + ' (unreadable spec)')
+    users += ['%s (provision in progress)' % l['name'] for l in other_ledgers(name) if l.get('slot') == slot and l['name'] not in users]
+    return users
+
+
+def owned_net(ledger):
+    """Slot resources this guest's ledger owns or already accepted (created, pending or adopted)."""
+    res = (ledger or {}).get('resources', {})
+    return {k for k in NET_KEYS if k in res and (res[k].get('created') in (True, 'pending') or res[k].get('adopted'))}
+
+
+def validate(cfg, name, privileged, ledger=None, adopt_stale=False):
+    """All preflight checks. Read-only. privileged=True (provision) may use `sudo -n` for read-only probes only."""
+    checks, ctx = [], {'adopt': []}
+
+    def add(cid, status, detail=''): checks.append({'id': cid, 'status': status, 'detail': detail})
+    lim, reserve, slot = cfg['limits'], cfg['reserve'], cfg['slot']
+    gdir = guest_dir(name)
+    n = slot_net(slot)
+    add('name.format', 'pass' if NAME_RE.match(name) else 'fail', name if NAME_RE.match(name) else 'name must match %s' % NAME_RE.pattern)
+
+    # name collision and resume
+    marker = read_marker(gdir) if gdir.exists() else None
+    if gdir.exists():
+        if ledger and marker == ledger['ledger_id']: add('name.collision', 'pass', 'resuming this provision (guest dir carries its ownership marker)')
+        elif ledger: add('name.collision', 'fail', 'guest dir %s is not owned by this provision ledger' % gdir)
+        else: add('name.collision', 'fail', 'guest %s already exists and was not created by provision; choose a new name' % name)
+    elif ledger and ledger['stages'].get('build', {}).get('state') == 'done':
+        add('name.collision', 'fail', 'the ledger records a completed build but %s is gone (removed outside provision); run relay-admin abandon --name %s' % (gdir, name))
+    elif (FLEET / 'backups' / name).exists():
+        add('name.collision', 'fail', 'retained backups exist for %s; they are never reused or deleted by provision, choose a new name' % name)
+    elif active(name):
+        add('name.collision', 'fail', 'unit %s is running without a guest dir' % unit(name))
+    else: add('name.collision', 'pass', 'name is free')
+
+    # slot collision and stale resources
+    users = slot_users(slot, name)
+    add('slot.collision', 'fail' if users else 'pass', ('slot %d is held by %s' % (slot, ', '.join(users))) if users else 'slot %d is free' % slot)
+    inv = net_inventory(n, privileged)
+    ctx['net'] = inv
+    if not users:
+        own = owned_net(ledger)
+        stale = [k for k in ('tap', 'nft', 'front') if inv[k] is True and k not in own]
+        unknown = [k for k in ('tap', 'nft') if inv[k] is None]
+        if stale and adopt_stale:
+            ctx['adopt'] = stale; add('slot.stale', 'warn', 'adopting leftover %s for slot %d; abandon will not remove them' % ('/'.join(stale), slot))
+        elif stale:
+            add('slot.stale', 'fail', 'slot %d has leftover %s with no owner (an old guest destroyed without --release-slot?); clean it up, or pass --adopt-stale-slot' % (slot, '/'.join(stale)))
+        elif unknown: add('slot.stale', 'deferred', 'tap and firewall inventory need root; provision checks them with sudo -n before any change')
+        else: add('slot.stale', 'pass', 'no leftover slot resources')
+
+    # secrets: files only, format and permissions checked, content never printed
+    problems = []
+    for key, prefix in (('key_record', 'scrypt$'), ('authkey', 'tskey-'), ('ssh_pubkey', None)):
+        path = Path(cfg['secrets'][key])
+        try:
+            info = path.stat(); text = path.read_text().strip()
+        except OSError as error:
+            problems.append('%s: cannot read %s (%s)' % (key, path, error.strerror)); continue
+        if not stat.S_ISREG(info.st_mode): problems.append('%s: not a regular file' % key); continue
+        if prefix and not text.startswith(prefix): problems.append('%s: unexpected format' % key)
+        if key == 'ssh_pubkey' and (len(text.splitlines()) != 1 or 'PRIVATE KEY' in text or not re.match(r'^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$', text)):
+            problems.append('ssh_pubkey: not a single OpenSSH public key line')
+        if key != 'ssh_pubkey' and info.st_mode & 0o077 and path.parent.stat().st_mode & 0o077:
+            problems.append('%s: readable by group/other and its directory is not private' % key)
+    add('secrets.files', 'fail' if problems else 'pass', '; '.join(problems) or 'key record, SSH public key and auth key files present (contents not shown)')
+
+    # release integrity
+    verdict = verify_release(cfg['release']['dir'], cfg['release']['label'], cfg['release'].get('manifest_sha256'), cfg['release'].get('tree_sha256'))
+    add('release.integrity', verdict['status'], verdict['detail'])
+    ctx['release_meta'] = dict(verdict.get('meta') or {}, integrity=verdict.get('integrity'))
+    if verdict.get('integrity') == 'manifest': add('release.pin', 'warn', 'release-manifest.json is self-consistent but not pinned (release.manifest_sha256)')
+
+    # host platform
+    os_text = OS_RELEASE.read_text() if OS_RELEASE.is_file() else ''
+    os_id = '%s %s' % ((re.search(r'^ID=("?)([^"\n]*)\1$', os_text, re.M) or [None, None, '?'])[2], (re.search(r'^VERSION_ID=("?)([^"\n]*)\1$', os_text, re.M) or [None, None, '?'])[2])
+    add('host.os', 'pass' if os_id in cfg['host']['os'] else 'fail', os_id + ('' if os_id in cfg['host']['os'] else ' is not in host.os %s' % cfg['host']['os']))
+    release_k, machine = host_uname()
+    add('host.arch', 'pass' if machine == 'x86_64' else 'fail', machine)
+    add('host.kernel', 'pass' if vtuple(release_k) >= vtuple(cfg['host']['min_kernel']) else 'fail', '%s (minimum %s)' % (release_k, cfg['host']['min_kernel']))
+    add('host.python', 'pass' if sys.version_info[:3] >= vtuple(cfg['host']['min_python']) else 'fail', '%d.%d.%d' % sys.version_info[:3])
+    node = sh(NODE_BIN, '--version', check=False).stdout.strip() if os.access(NODE_BIN, os.X_OK) else ''
+    add('host.node', 'pass' if node and vtuple(node)[:1] >= (cfg['host']['min_node'],) else 'fail', '%s at %s (minimum %d)' % (node or 'missing', NODE_BIN, cfg['host']['min_node']))
+    missing = [t for t in ('debugfs', 'e2fsck', 'ip', 'systemd-run', 'systemctl', 'jq', 'nft', 'sudo', 'pgrep') if not which(t)]
+    add('host.tools', 'fail' if missing else 'pass', ('missing: ' + ', '.join(missing)) if missing else 'all present')
+    systemd = vtuple(sh('systemctl', '--version', check=False).stdout.split('\n')[0])
+    add('host.systemd', 'pass' if systemd and systemd[0] >= 245 else 'fail', 'systemd %s' % (systemd[0] if systemd else 'unknown'))
+    try: controllers = (CGROUP_ROOT / 'cgroup.controllers').read_text().split()
+    except OSError: controllers = None
+    need = [c for c in ('memory', 'cpu', 'pids') if c not in (controllers or [])]
+    add('host.cgroup2', 'fail' if controllers is None or need else 'pass', 'cgroup v2 unified hierarchy not found' if controllers is None else ('missing controllers: ' + ', '.join(need)) if need else 'memory, cpu, pids')
+    try:
+        info = os.stat(DEV_KVM)
+        ok = stat.S_ISCHR(info.st_mode) and info.st_gid == FC_GID and info.st_mode & 0o060 == 0o060
+        add('host.kvm', 'pass' if ok else 'fail', '%s char=%s gid=%d mode=%o (jailer runs as %d:%d)' % (DEV_KVM, stat.S_ISCHR(info.st_mode), info.st_gid, info.st_mode & 0o777, FC_UID, FC_GID))
+    except OSError as error: add('host.kvm', 'fail', '%s unavailable (%s): Firecracker needs KVM, there is no fallback' % (DEV_KVM, error.strerror))
+    try: add('host.fc_user', 'pass', 'uid %d is %s' % (FC_UID, pwd.getpwuid(FC_UID).pw_name))
+    except KeyError: add('host.fc_user', 'fail', 'no user with uid %d (the jailer target)' % FC_UID)
+    for cid, path, key in (('host.firecracker', ASSETS / FIRECRACKER, 'firecracker_sha256'), ('host.jailer', ASSETS / JAILER, 'jailer_sha256'), ('host.kernel_image', ASSETS / KERNEL, 'kernel_sha256')):
+        got, problem = privileged_sha256(path, privileged)
+        if problem == 'deferred': add(cid, 'deferred', '%s is root-only; provision hashes it with sudo -n sha256sum' % path.name)
+        elif problem: add(cid, 'fail', problem)
+        else: add(cid, 'pass' if got == cfg['host'][key] else 'fail', '%s sha256 %s%s' % (path.name, got[:16], '' if got == cfg['host'][key] else ' != pinned host.%s' % key))
+    images = [BASE / BASE_ROOT, BASE / 'inject.img', BASE / 'results.img']
+    absent = [p.name for p in images if not os.path.isfile(p)]
+    if absent: add('host.base_image', 'fail', 'missing base images: ' + ', '.join(absent))
+    else:
+        size = os.stat(images[0]).st_size // MIB
+        add('host.base_image', 'pass' if size <= lim['disk_mib'] else 'fail', 'root image %d MiB (limits.disk_mib %d; the image size is the disk bound)' % (size, lim['disk_mib']))
+    status = sh('debugfs', '-R', 'cat /var/lib/dpkg/status', str(BASE / BASE_ROOT), check=False).stdout if not absent else ''
+    found = re.search(r'^Package: tailscale\n(?:[^\n]+\n)*?Version: ([^\n]+)', status, re.M)
+    host_ts = sh('tailscale', 'version', check=False).stdout.split('\n')[0].strip() if which('tailscale') else 'absent'
+    if found: add('tailscale.guest_version', 'pass' if vtuple(found.group(1)) >= vtuple(cfg['tailscale']['min_version']) else 'fail',
+                  'guest image tailscale %s (minimum %s; host %s)' % (found.group(1), cfg['tailscale']['min_version'], host_ts))
+    else: add('tailscale.guest_version', 'fail', 'tailscale is not installed in the base image (or the image is unreadable)')
+
+    # egress
+    try:
+        text = Path(cfg['egress']['allowlist']).read_text()
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        entries, problems = check_allowlist(text)
+        if digest != cfg['egress']['allowlist_sha256']: problems.insert(0, 'sha256 %s != pinned egress.allowlist_sha256' % digest[:16])
+        add('egress.allowlist', 'fail' if problems else 'pass', '; '.join(problems[:4]) if problems else '%d entries, port 443 only, pinned' % entries)
+    except OSError as error: add('egress.allowlist', 'fail', 'cannot read allowlist: %s' % error.strerror)
+    sock = cfg['egress']['core_socket']
+    try: is_sock = stat.S_ISSOCK(os.stat(sock).st_mode)
+    except FileNotFoundError: is_sock = False
+    except PermissionError: is_sock = (sh('test', '-S', sock, sudo=True, check=False).returncode == 0) if privileged else None
+    if is_sock is None: add('egress.core', 'deferred', 'core proxy socket is root-only; provision checks it with sudo -n')
+    else: add('egress.core', 'pass' if is_sock else 'fail', 'core proxy socket present' if is_sock else
+              'egress core proxy is not running (%s missing); start it first: relay-admin egress-up --config FILE --yes' % sock)
+    core = egress_unit_state()
+    if core['active'] and core['managed']:
+        loaded = core['loaded_allowlist_sha256']
+        add('egress.unit', 'pass' if loaded == cfg['egress']['allowlist_sha256'] else 'fail',
+            'started by egress-up with the pinned allowlist' if loaded == cfg['egress']['allowlist_sha256'] else
+            'the running core loaded allowlist sha256 %s, not the pinned one; relay-admin egress-up --config FILE --restart --yes' % (loaded or '?')[:16])
+    elif core['active']:
+        add('egress.unit', 'warn', '%s is running but was not started by relay-admin egress-up, so its sandbox and loaded allowlist are unknown; '
+            'restart it: relay-admin egress-up --config FILE --restart --yes' % EGRESS_UNIT)
+    elif is_sock:
+        add('egress.unit', 'warn', 'a core socket exists but %s is not active (unknown listener); restart it with relay-admin egress-up' % EGRESS_UNIT)
+    pin = cfg['egress'].get('core_proxy_sha256')
+    if pin:
+        try: got = file_sha256(EGRESS_LIB / 'core-proxy.mjs')
+        except OSError as error: got = None; add('egress.core_code', 'fail', 'cannot read %s: %s' % (EGRESS_LIB / 'core-proxy.mjs', error.strerror))
+        if got: add('egress.core_code', 'pass' if got == pin else 'fail', 'core-proxy.mjs sha256 %s%s' % (got[:16], '' if got == pin else ' != pinned egress.core_proxy_sha256'))
+    add('egress.front_code', 'pass' if os.path.isfile(EGRESS_LIB / 'front-relay.mjs') else 'fail', str(EGRESS_LIB / 'front-relay.mjs'))
+
+    # admission control: refuse (waitlist) rather than overcommit the shared host
+    own_running = active(name)
+    guests = [g for g in running_guests() if g['unit'] != unit(name)]
+    avail = mem_available_mib()
+    outstanding = sum(max(0, g['mem_max_mib'] - g['mem_current_mib']) for g in guests)
+    need_mem = 0 if own_running else lim['unit_mem_max_mib']
+    headroom = avail - outstanding - need_mem
+    add('reserve.memory', 'pass' if headroom >= reserve['host_mem_mib'] else 'fail',
+        'MemAvailable %d MiB - other guests\' unused cgroup ceiling %d - this guest %d = %d MiB left (reserve %d)%s' % (
+            avail, outstanding, need_mem, headroom, reserve['host_mem_mib'], '' if headroom >= reserve['host_mem_mib'] else '; admission refused, put the tester on the waitlist'))
+    free = disk_free_mib(FLEET if FLEET.exists() else HOME)
+    growth = 0
+    for img in (FLEET / 'guests').glob('*/*.img') if (FLEET / 'guests').is_dir() else []:
+        info = img.stat(); growth += max(0, info.st_size - info.st_blocks * 512) // MIB
+    need_disk = 0 if gdir.exists() else sum(os.stat(p).st_size // MIB for p in images[::2] if os.path.isfile(p))
+    disk_left = free - growth - need_disk
+    add('reserve.disk', 'pass' if disk_left >= reserve['host_disk_mib'] else 'fail',
+        'free %d MiB - unallocated growth of existing guest disks %d - this guest %d = %d MiB left (reserve %d)%s' % (
+            free, growth, need_disk, disk_left, reserve['host_disk_mib'], '' if disk_left >= reserve['host_disk_mib'] else '; admission refused'))
+    count = len(guests) + 1
+    try: load1 = float(PROC_LOADAVG.read_text().split()[0])
+    except (OSError, ValueError, IndexError): load1 = 0.0
+    cpu_problems = []
+    if count > reserve['max_guests']: cpu_problems.append('%d guests would run (max_guests %d)' % (count, reserve['max_guests']))
+    if load1 > reserve['max_load1']: cpu_problems.append('load average %.2f above max_load1 %.2f' % (load1, reserve['max_load1']))
+    if lim['vcpu'] > host_cpu_count(): cpu_problems.append('vcpu %d exceeds host CPUs %d' % (lim['vcpu'], host_cpu_count()))
+    add('reserve.cpu', 'fail' if cpu_problems else 'pass', ('; '.join(cpu_problems) + '; admission refused') if cpu_problems else
+        '%d guest(s) incl. this one (max %d), load %.2f, %d vCPU at CPUQuota %d%%, TasksMax %d' % (count, reserve['max_guests'], load1, lim['vcpu'], lim['cpu_quota_pct'], lim['tasks_max']))
+    if privileged:
+        add('host.sudo', 'pass' if sh('true', sudo=True, check=False).returncode == 0 else 'fail', 'passwordless sudo for the network, unit and jail steps')
+    else: add('host.sudo', 'deferred', 'not probed by plan')
+    ctx['own_running'] = own_running
+    return checks, ctx
+
+
+def plan_actions(cfg, name, ledger, ctx):
+    """Exactly what provision would change on the host, with stable ids. Authorization covers these ids only."""
+    n = slot_net(cfg['slot']); lim = cfg['limits']; net = ctx['net']; gdir = guest_dir(name)
+    stages = (ledger or {}).get('stages', {})
+    acts = []
+    def add(stage, aid, change): acts.append({'stage': stage, 'id': aid, 'change': change})
+    if not net['netns']: add('net-up', 'netns:create:' + NETNS, 'create network namespace %s (shared by every guest; never removed by abandon)' % NETNS)
+    if net['tap'] is not True:
+        add('net-up', 'tap:create:' + n['tap'], '%s tap %s in netns %s owned by uid %d, host address %s/30' % ('create' if net['tap'] is False else 'create if missing', n['tap'], NETNS, FC_UID, n['host_ip']))
+    if net['nft'] is not True:
+        add('net-up', 'nft:add:' + n['tap'], 'add nft rule in netns %s: drop traffic from %s to anything but %s' % (NETNS, n['tap'], n['host_ip']))
+    if not net['front']:
+        add('net-up', 'unit:start:' + n['front_unit'], 'start transient unit %s (egress front, User=relaylab, MemoryMax=128M, listens on %s:3128)' % (n['front_unit'], n['host_ip']))
+    built = stages.get('build', {}).get('state') == 'done' and (gdir / 'spec.json').is_file()
+    if not built:
+        size = sum(os.stat(p).st_size // MIB for p in (BASE / BASE_ROOT, BASE / 'results.img') if os.path.isfile(p))
+        if gdir.exists(): add('build', 'guest:rebuild:' + name, 'remove the partial guest dir left by an interrupted build of this provision (never booted) and rebuild it')
+        add('build', 'guest:create:' + name, 'create %s: sparse copies of the base images (%d MiB apparent), release %s, access-key record, SSH public key and auth key written into the image' % (gdir, size, cfg['release']['label']))
+    if not ctx.get('own_running'):
+        add('start', 'unit:start:' + unit(name), 'start transient unit %s via sudo systemd-run: jailer + firecracker, %d vCPU / %d MiB, MemoryMax=%dM, TasksMax=%d, CPUQuota=%d%%, RuntimeMaxSec=%s' % (
+            unit(name), lim['vcpu'], lim['guest_mem_mib'], lim['unit_mem_max_mib'], lim['tasks_max'], lim['cpu_quota_pct'], lim['runtime_sec'] or 'infinity'))
+    return acts
+
+
+def authorize(args, out, actions):
+    """Host-mutating steps need --yes (or typing the guest name at a terminal) and cover exactly the listed changes."""
+    if not actions: return True
+    for action in actions: out.event('action', **action)
+    if getattr(args, 'yes', False):
+        out.event('authorized', by='--yes', actions=[a['id'] for a in actions]); return True
+    if not getattr(args, 'json', False) and sys.stdin.isatty():
+        if input('Type the %s (%s) to authorize exactly these changes: ' % (getattr(args, 'confirm_label', 'guest name'), args.name)).strip() == args.name:
+            out.event('authorized', by='interactive', actions=[a['id'] for a in actions]); return True
+    out.event('result', ok=False, authorization_required=True, actions=[a['id'] for a in actions], hint='rerun with --yes to authorize exactly the listed changes')
+    return False
+
+
+def require_authorized(needed, authorized, stage):
+    extra = [a for a in needed if a not in authorized]
+    if extra: raise StageError('%s would make changes that were not authorized: %s; rerun provision to review the new plan' % (stage, ', '.join(extra)))
+
+
+# ---- stages ----
+def stage_net_up(cfg, name, ledger, authorized, ctx):
+    n = slot_net(cfg['slot']); res = ledger['resources']
+    before = net_inventory(n, True)
+    ids = {'netns': 'netns:create:' + NETNS, 'tap': 'tap:create:' + n['tap'], 'nft': 'nft:add:' + n['tap'], 'front': 'unit:start:' + n['front_unit']}
+    names = {'netns': NETNS, 'tap': n['tap'], 'nft': n['tap'], 'front': n['front_unit']}
+    for key in NET_KEYS:  # write-ahead: claim what we are about to create, record what was already there
+        current = res.get(key)
+        if not before[key] and not (current and current.get('created') is True): res[key] = {'name': names[key], 'created': 'pending'}
+        elif before[key] and not current: res[key] = {'name': names[key], 'created': False, 'adopted': key in ctx.get('adopt', [])}
+    if all(before[k] for k in NET_KEYS):
+        for key in NET_KEYS:
+            if res[key].get('created') == 'pending': res[key]['created'] = True  # created by an interrupted run of this provision
+        save_ledger(ledger)
+        return {'skipped': 'slot network already present', 'tap': n['tap']}
+    require_authorized([ids[k] for k in NET_KEYS if not before[k]], authorized, 'net-up')
+    save_ledger(ledger)
+    quiet(cmd_net_up, argparse.Namespace(slot=cfg['slot']))
+    after = net_inventory(n, True)
+    missing = [k for k in NET_KEYS if not after[k]]
+    if missing: raise StageError('net-up finished but %s is still missing' % ', '.join(missing))
+    for key in NET_KEYS:
+        if res[key].get('created') == 'pending': res[key]['created'] = True
+    save_ledger(ledger)
+    return {'tap': n['tap'], 'created': [k for k in NET_KEYS if res[k].get('created') is True]}
+
+
+def stage_build(cfg, name, ledger, authorized, ctx):
+    gdir = guest_dir(name); res = ledger['resources']
+    if gdir.exists():
+        if read_marker(gdir) != ledger['ledger_id']: raise StageError('guest dir %s is not owned by this provision' % gdir)
+        previous = ctx.get('previous', {})
+        if (gdir / 'spec.json').is_file() and previous.get('build', {}).get('state') == 'done':
+            return {'skipped': 'already built', 'built': name}
+        if 'start' in previous: raise StageError('refusing to rebuild %s: a start was already attempted, the guest may hold data' % name)
+        require_authorized(['guest:rebuild:' + name], authorized, 'build')
+        shutil.rmtree(gdir)  # our own partial build: carries our marker and never booted
+    require_authorized(['guest:create:' + name], authorized, 'build')
+    res['guest_dir'] = {'name': str(gdir), 'created': 'pending'}; save_ledger(ledger)
+    rel = cfg['release']; sec = cfg['secrets']
+    _, detail = quiet(cmd_build, argparse.Namespace(name=name, slot=cfg['slot'], release=rel['dir'], sha=rel['label'], key_record=sec['key_record'], ssh_pubkey=sec['ssh_pubkey'],
+                                                    authkey=sec['authkey'], owner=ledger['ledger_id'], limits=cfg['limits'], release_meta=ctx.get('release_meta')))
+    res['guest_dir']['created'] = True; save_ledger(ledger)
+    return {'built': name, 'release': rel['label'], 'root_used': detail.get('root_used')}
+
+
+def stage_start(cfg, name, ledger, authorized, ctx):
+    gdir = guest_dir(name); res = ledger['resources']
+    if read_marker(gdir) != ledger['ledger_id']: raise StageError('guest dir %s is not owned by this provision' % gdir)
+    if active(name):
+        res.setdefault('unit', {'name': unit(name), 'created': True}); save_ledger(ledger)
+        return {'skipped': 'already running', 'unit': unit(name)}
+    require_authorized(['unit:start:' + unit(name)], authorized, 'start')
+    res['unit'] = {'name': unit(name), 'created': 'pending'}; save_ledger(ledger)
+    try: _, detail = quiet(cmd_start, argparse.Namespace(name=name, authkey=None, probe_file=None, mem_max=None, runtime_sec=None))
+    except StageError:
+        if active(name): quiet(cmd_stop, argparse.Namespace(name=name))
+        raise
+    if not detail.get('active'):
+        quiet(cmd_stop, argparse.Namespace(name=name))  # only the unit this stage started; disks are kept for diagnosis
+        raise StageError('the VMM did not come up; unit stopped, disks kept (see %s/serial.log and fc.log)' % gdir)
+    res['unit']['created'] = True; save_ledger(ledger)
+    return {'unit': unit(name), 'active': True}
+
+
+def parse_health(line): return dict(part.split('=', 1) for part in line.split() if '=' in part)
+
+
+def serial_text(name):
+    serial = guest_dir(name) / 'serial.log'
+    return serial.read_text(errors='replace') if serial.exists() else ''
+
+
+def wait_health(name, timeout, expect_rel=None):
+    """Poll the guest's RTS|HEALTH lines (serial.log is truncated at each start, so every line is from this boot)."""
+    deadline = _clock() + timeout; last = None
+    while True:
+        lines = re.findall(r'RTS\|HEALTH ([^\n]*)', serial_text(name))
+        if lines:
+            last = parse_health(lines[-1])
+            rel_ok = expect_rel is None or 'rel' not in last or last['rel'] == expect_rel
+            if last.get('pwa') == 'active' and last.get('code') in ('200', '401') and last.get('ts') == 'Running' and rel_ok:
+                return {'healthy': True, 'pwa': last['pwa'], 'code': last['code'], 'tailnet': last['ts'], 'release': last.get('rel'),
+                        'release_verified': expect_rel is not None and last.get('rel') == expect_rel}
+        if not active(name): return {'healthy': False, 'reason': 'guest unit is not running', 'last': last}
+        if _clock() >= deadline: return {'healthy': False, 'reason': 'no healthy HEALTH line within %ds' % timeout, 'last': last}
+        _sleep(3)
+
+
+def drain_state(name, max_age=90):
+    """Drained = a fresh HEALTH line (serial.log written in the last max_age s) reports work=0."""
+    serial = guest_dir(name) / 'serial.log'
+    if not serial.exists(): return {'drained': False, 'reason': 'no serial log'}
+    lines = re.findall(r'RTS\|HEALTH ([^\n]*)', serial_text(name))
+    if not lines: return {'drained': False, 'reason': 'no HEALTH line yet'}
+    last = parse_health(lines[-1]); age = time.time() - serial.stat().st_mtime
+    if age > max_age: return {'drained': False, 'reason': 'health stream is stale (%ds old)' % age}
+    if 'work' not in last: return {'drained': False, 'reason': 'this guest does not report in-flight work (built before the drain signal)'}
+    if last['work'] != '0': return {'drained': False, 'reason': '%s Codex or handoff processes running' % last['work'], 'work': last['work']}
+    return {'drained': True, 'reason': 'work=0', 'work': '0'}
+
+
+def stage_health(cfg, name, ledger, authorized, ctx):
+    health = wait_health(name, cfg['health_timeout_sec'], expect_rel=cfg['release']['label'])
+    if not health['healthy']: raise StageError('guest did not become healthy: %s (left running for diagnosis; rerun provision to re-check)' % health['reason'])
+    return health
+
+
+def enroll_info(name):
+    """What the owner sends the tester through a trusted channel. Never private keys, the auth key or the key record."""
+    spec = load_spec(name); text = serial_text(name)
+    prints = re.findall(r'RTS\|SSHFP: \S+ (SHA256:[A-Za-z0-9+/=]+)', text)
+    selfs = [s for s in re.findall(r'RTS\|SELF: ([^\n]*)', text) if s.startswith('{')]
+    try: dns = (json.loads(selfs[-1]).get('dns') or '').rstrip('.') if selfs else ''
+    except ValueError: dns = ''
+    dns = dns if HOSTNAME_RE.match(dns or '-') else ''
+    return {'name': name, 'release': spec['sha'], 'release_meta': spec.get('release_meta'),
+            'pwa_url': 'https://%s/' % dns if dns else 'https://<%s>.<tailnet>.ts.net/ (not reported yet; rerun enroll-info once the guest has joined)' % name,
+            'ssh': {'user': 'relay', 'port': 2222, 'host': dns or '<guest tailnet name>', 'host_key_fingerprint': prints[-1] if prints else None,
+                    'verify': 'the tester compares this fingerprint before trusting the host key'},
+            'send_via_trusted_channel': ['the PWA URL', 'the access key (the plaintext you generated with the key record; relay-admin never sees it)',
+                                         'the SSH host key fingerprint', 'the Tailscale share or invite for this guest'],
+            'never_send': ['the Tailscale auth key', 'any SSH private key', 'the access-key record file']}
+
+
+def stage_enroll(cfg, name, ledger, authorized, ctx):
+    info = enroll_info(name)
+    if not info['ssh']['host_key_fingerprint']: raise StageError('the guest has not reported its SSH host key fingerprint yet')
+    spec = load_spec(name)
+    if info['ssh']['host'] != '<guest tailnet name>' and spec.get('dns_name') != info['ssh']['host']:
+        spec['dns_name'] = info['ssh']['host']; save_spec(guest_dir(name), spec)
+    if info['release'] not in spec.get('known_good', []): spec.setdefault('known_good', []).append(info['release']); save_spec(guest_dir(name), spec)
+    ctx['enroll'] = info
+    return {'host_key_fingerprint': info['ssh']['host_key_fingerprint'], 'pwa_url_known': not info['pwa_url'].startswith('https://<')}
+
+
+STAGE_FUNCS = (('net-up', stage_net_up), ('build', stage_build), ('start', stage_start), ('health', stage_health), ('enroll-info', stage_enroll))
+
+
+def provision(args, plan_only):
+    out = Out(args.json)
+    cfg, cfg_sha, errors = load_config(args.config)
+    if errors:
+        for error in errors: out.event('check', id='config.schema', status='fail', detail=error)
+        out.event('result', ok=False, refused=True, reason='invalid config'); return EXIT_REFUSED
+    if not NAME_RE.match(args.name): die('invalid guest name', EXIT_REFUSED)
+    with (contextlib.nullcontext() if plan_only else fleet_lock()):
+        ledger = load_ledger(args.name)
+        if ledger and ledger.get('config_sha256') != cfg_sha:
+            out.event('check', id='config.resume', status='fail', detail='a provision ledger for %s exists with a different config (%s, now %s); rerun with the original config, or abandon/destroy that guest first' % (
+                args.name, ledger.get('config_sha256', '?')[:12], cfg_sha[:12]))
+            out.event('result', ok=False, refused=True, reason='config mismatch'); return EXIT_REFUSED
+        if ledger:
+            interrupted = [s for s, v in ledger['stages'].items() if v.get('state') in ('running', 'interrupted')]
+            out.event('resume', ledger_id=ledger['ledger_id'], stages={s: v.get('state') for s, v in ledger['stages'].items()}, interrupted=interrupted)
+            if interrupted and not plan_only:
+                for stage in interrupted: ledger['stages'][stage]['state'] = 'interrupted'
+                save_ledger(ledger)
+        checks, ctx = validate(cfg, args.name, privileged=not plan_only, ledger=ledger, adopt_stale=args.adopt_stale_slot)
+        ctx['previous'] = json.loads(json.dumps((ledger or {}).get('stages', {})))  # stage records before this invocation touches them
+        for check in checks: out.event('check', **check)
+        failed = [c['id'] for c in checks if c['status'] == 'fail' or (not plan_only and c['status'] == 'deferred')]
+        actions = plan_actions(cfg, args.name, ledger, ctx)
+        if plan_only:
+            for action in actions: out.event('action', **action)
+            out.event('plan', ok=not failed, mutating=False, name=args.name, slot=cfg['slot'], release=cfg['release']['label'], stages=list(STAGES),
+                      failed=failed, deferred=[c['id'] for c in checks if c['status'] == 'deferred'], warnings=[c['id'] for c in checks if c['status'] == 'warn'],
+                      actions=[a['id'] for a in actions], config_sha256=cfg_sha)
+            return EXIT_OK if not failed else EXIT_REFUSED
+        if failed:
+            out.event('result', ok=False, refused=True, failed=failed, reason='validation failed; nothing was changed'); return EXIT_REFUSED
+        if not authorize(args, out, actions): return EXIT_AUTH
+        if ledger is None:
+            ledger = {'schema_version': 1, 'name': args.name, 'ledger_id': secrets.token_hex(8), 'config_path': str(Path(args.config).resolve()), 'config_sha256': cfg_sha,
+                      'slot': cfg['slot'], 'release': {'label': cfg['release']['label'], **ctx.get('release_meta', {})}, 'created': now(), 'invocations': [], 'stages': {}, 'resources': {}}
+        ledger['invocations'].append({'id': secrets.token_hex(4), 'started': now(), 'pid': os.getpid(), 'authorized': [a['id'] for a in actions]})
+        mark(ledger, 'validate', 'done', passed=sum(c['status'] == 'pass' for c in checks), warnings=[c['id'] for c in checks if c['status'] == 'warn'])
+        out.event('stage', stage='validate', state='done')
+        authorized = {a['id'] for a in actions}
+        for stage, fn in STAGE_FUNCS:
+            out.event('stage', stage=stage, state='start')
+            mark(ledger, stage, 'running')
+            started = _clock()
+            try: detail = fn(cfg, args.name, ledger, authorized, ctx)
+            except StageError as error:
+                mark(ledger, stage, 'failed', error=str(error))
+                ledger['invocations'][-1].update(ended=now(), result='failed at ' + stage); save_ledger(ledger)
+                out.event('stage', stage=stage, state='fail', error=str(error), seconds=round(_clock() - started, 1))
+                out.event('result', ok=False, failed_stage=stage, resume='rerun the same command to resume; relay-admin abandon --name %s undoes this provision until enroll-info has been issued' % args.name)
+                return EXIT_FAILED
+            except KeyboardInterrupt:
+                mark(ledger, stage, 'interrupted'); raise
+            mark(ledger, stage, 'done', **detail)
+            out.event('stage', stage=stage, state='skip' if 'skipped' in detail else 'done', seconds=round(_clock() - started, 1), detail=detail)
+        ledger['complete'] = True; ledger['invocations'][-1].update(ended=now(), result='complete'); save_ledger(ledger)
+        out.event('enroll-info', **ctx['enroll'])
+        out.event('result', ok=True, name=args.name, slot=cfg['slot'], release=cfg['release']['label'])
+        return EXIT_OK
+
+
+def cmd_plan(args): return provision(args, plan_only=True)
+
+
+def cmd_provision(args): return provision(args, plan_only=False)
+
+
+def cmd_enroll_info(args):
+    Out(args.json).event('enroll-info', **enroll_info(args.name)); return 0
+
+
+def cmd_release_digest(args):
+    release = Path(args.release)
+    if not release.is_dir(): die('release dir not found: %s' % release)
+    report = {'release': str(release), 'tree_sha256': tree_digest(release), 'files': len(installable_files(release)), 'manifest': (release / MANIFEST_NAME).is_file()}
+    if report['manifest']:
+        report['manifest_sha256'] = file_sha256(release / MANIFEST_NAME)
+        try: listed = set(manifest_files(json.loads((release / MANIFEST_NAME).read_text())))
+        except ValueError: listed = set()
+        # helper_release.py lists only package.json "files" (CLI and helper), so pwa/** and package.json need the tree pin too.
+        report['manifest_covers'] = sum(1 for rel in installable_files(release) if rel in listed)
+        report['uncovered'] = report['files'] - report['manifest_covers'] - 1
+        if args.sha: report['manifest_check'] = verify_release(release, args.sha, required=('pwa/server.mjs', 'deploy/relay-handoff'), label_re=LABEL_RE)
+    print(json.dumps(report)); return 0
+
+
+def cmd_abandon(args):
+    """Undo a provision that never reached enroll-info: remove only what its ledger created. Never touches handed-over guests."""
+    out = Out(args.json)
+    with fleet_lock():
+        ledger = load_ledger(args.name)
+        if not ledger: die('no provision ledger for %s; abandon only undoes provision runs (use stop, backup and destroy)' % args.name, EXIT_REFUSED)
+        if ledger.get('complete') or ledger['stages'].get('enroll-info', {}).get('state') == 'done':
+            die('%s was handed over (enroll-info issued) and may hold tenant data; use stop, backup and destroy explicitly' % args.name, EXIT_REFUSED)
+        res = ledger['resources']; gdir = guest_dir(args.name); n = slot_net(ledger['slot'])
+        ours = lambda key: res.get(key, {}).get('created') in (True, 'pending')
+        actions, kept = [], []
+        if active(args.name):
+            if not ours('unit'): die('%s is running but this provision did not start it; refusing' % unit(args.name), EXIT_REFUSED)
+            actions.append({'id': 'unit:stop:' + unit(args.name), 'change': 'stop %s (started by this provision, never handed over)' % unit(args.name)})
+        if gdir.exists():
+            if read_marker(gdir) == ledger['ledger_id']: actions.append({'id': 'guest:remove:' + args.name, 'change': 'remove %s (created by this provision, never handed over)' % gdir})
+            else: kept.append('%s (not created by this provision)' % gdir)
+        users = slot_users(ledger['slot'], args.name)
+        for key, aid, change in (('front', 'unit:stop:' + n['front_unit'], 'stop egress front %s' % n['front_unit']),
+                                 ('nft', 'nft:delete:' + n['tap'], 'delete the nft rule for %s' % n['tap']),
+                                 ('tap', 'tap:delete:' + n['tap'], 'delete tap %s' % n['tap'])):
+            if not ours(key): kept.append('%s (%s)' % (res.get(key, {}).get('name', key), 'adopted' if res.get(key, {}).get('adopted') else 'not created by this provision'))
+            elif users: kept.append('%s (slot now used by %s)' % (res[key]['name'], ', '.join(users)))
+            else: actions.append({'id': aid, 'change': change})
+        if 'netns' in res: kept.append('netns %s (shared by all guests)' % NETNS)
+        if not authorize(args, out, actions): return EXIT_AUTH
+        done = []
+        for action in actions:
+            kind = action['id']
+            if kind.startswith('unit:stop:rlab-'): quiet(cmd_stop, argparse.Namespace(name=args.name))
+            elif kind.startswith('guest:remove:'): shutil.rmtree(gdir)
+            elif kind.startswith('unit:stop:'): sh('systemctl', 'stop', n['front_unit'], sudo=True, check=False)
+            elif kind.startswith('nft:delete:'):
+                listing = sh('ip', 'netns', 'exec', NETNS, 'nft', '-a', 'list', 'chain', 'inet', 'relaylab', 'input', sudo=True, check=False).stdout
+                for line in listing.splitlines():
+                    handle = re.search(r'# handle (\d+)', line)
+                    if ('iifname "%s"' % n['tap']) in line and handle:
+                        sh('ip', 'netns', 'exec', NETNS, 'nft', 'delete', 'rule', 'inet', 'relaylab', 'input', 'handle', handle.group(1), sudo=True, check=False)
+            elif kind.startswith('tap:delete:'): sh('ip', 'netns', 'exec', NETNS, 'ip', 'link', 'del', n['tap'], sudo=True, check=False)
+            done.append(kind)
+        archive_ledger(args.name, 'abandoned')
+        manual = ['delete the node in the tailnet admin console if it is listed'] if ledger['stages'].get('health') else []
+        out.event('result', ok=True, abandoned=args.name, removed=done, kept=kept, manual=manual)
+        return 0
+
+
+# =====================================================================================================
+# Egress core proxy: egress-up / egress-status.
+# One core proxy serves every guest (each slot's front relay dials the same socket), so starting it is a
+# fleet-wide prerequisite run once per host boot, not a per-guest provision stage: provision's ledger and
+# abandon model is per guest and must never stop or restart egress that other guests depend on.
+# =====================================================================================================
+EGRESS_UNIT = 'relay-egress-core'
+EGRESS_SOCKET = '/run/relay-egress/core.sock'     # RuntimeDirectory=relay-egress; net-up's front units dial this exact path
+EGRESS_LOG = '/var/log/relay-egress/proxy.jsonl'  # LogsDirectory=relay-egress (with DynamicUser it lives in /var/log/private: root reads it)
+EGRESS_USER = 'relay-egress'  # DynamicUser: a fresh unprivileged uid per start, unless an admin created a static user of this name
+EGRESS_GROUP = 'relaylab'     # the socket's group: the front units run as relaylab, so they (and only they) may connect
+FRONT_USER = 'relaylab'
+EGRESS_MARK = 'relay-admin egress-up v1'
+EGRESS_MIN_SYSTEMD = 247      # ProtectProc=
+TRUSTED_CODE_UIDS = (0,)      # the core trusts its code and allowlist: they must be root-owned and not group/world-writable
+RESOLV_CONF = Path('/etc/resolv.conf')
+# Defence in depth under the proxy's own per-connection address vetting: the unit's cgroup cannot reach these at all.
+EGRESS_IP_DENY = ('0.0.0.0/8', '127.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
+                  '224.0.0.0/4', '240.0.0.0/4', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8')
+EGRESS_SHOW = ('LoadState', 'ActiveState', 'SubState', 'NRestarts', 'Description', 'DynamicUser', 'User', 'Group', 'Environment', 'ActiveEnterTimestamp')
+PROBE_HOST = 'relay-selftest.invalid'  # valid DNS syntax, never allowlisted, never resolved: the proxy must answer 403
+PROBE_PY = ('import socket,sys\n'
+            's=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect(sys.argv[1])\n'
+            's.sendall(b"CONNECT %s:443 HTTP/1.1\\r\\nHost: %s:443\\r\\n\\r\\n")\n'
+            'print(s.recv(128).decode("latin1").split("\\r\\n")[0])\n') % (PROBE_HOST, PROBE_HOST)
+
+
+def group_entry(name): return grp.getgrnam(name)
+def user_entry(name): return pwd.getpwnam(name)
+
+
+def resolver_allow():
+    """Nameservers in /etc/resolv.conf inside EGRESS_IP_DENY (such as the 127.0.0.53 resolved stub) get an exact IPAddressAllow."""
+    nets = [ipaddress.ip_network(n) for n in EGRESS_IP_DENY]
+    try: text = RESOLV_CONF.read_text()
+    except OSError: return []
+    allow = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != 'nameserver': continue
+        try: ip = ipaddress.ip_address(parts[1].split('%')[0])
+        except ValueError: continue
+        if any(ip.version == n.version and ip in n for n in nets): allow.add('%s/%d' % (ip, 32 if ip.version == 4 else 128))
+    return sorted(allow)
+
+
+def egress_unit_args(allowlist, allowlist_sha256):
+    """The exact systemd-run command egress-up uses. Every property is documented in docs/sprint/OPERATOR_RUNBOOK.md."""
+    allow = resolver_allow()
+    props = ['Description=%s (%s)' % (EGRESS_UNIT, EGRESS_MARK),
+             'DynamicUser=yes', 'User=' + EGRESS_USER, 'Group=' + EGRESS_GROUP,
+             'RuntimeDirectory=relay-egress', 'RuntimeDirectoryMode=0750', 'LogsDirectory=relay-egress', 'LogsDirectoryMode=0750', 'UMask=0027',
+             'Environment=PROXY_SOCKET=' + EGRESS_SOCKET, 'Environment=PROXY_LOG=' + EGRESS_LOG,
+             'Environment=PROXY_ALLOWLIST=' + allowlist, 'Environment=RELAY_ALLOWLIST_SHA256=' + allowlist_sha256,
+             'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=', 'PrivateTmp=yes', 'PrivateDevices=yes',
+             'ProtectSystem=strict', 'ProtectHome=yes', 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
+             'ProtectControlGroups=yes', 'ProtectClock=yes', 'ProtectHostname=yes', 'ProtectProc=invisible', 'RestrictNamespaces=yes',
+             'RestrictRealtime=yes', 'RestrictSUIDSGID=yes', 'LockPersonality=yes', 'RemoveIPC=yes',
+             'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', 'SystemCallArchitectures=native',
+             'SystemCallFilter=@system-service', 'SystemCallErrorNumber=EPERM',
+             'IPAddressDeny=' + ' '.join(EGRESS_IP_DENY)] + (['IPAddressAllow=' + ' '.join(allow)] if allow else []) + \
+            ['MemoryMax=256M', 'TasksMax=64', 'LimitNOFILE=1024', 'Restart=on-failure', 'RestartSec=2', 'KillMode=control-group', 'TimeoutStopSec=10']
+    cmd = ['systemd-run', '--unit=' + EGRESS_UNIT, '--quiet']
+    for prop in props: cmd += ['-p', prop]
+    return cmd + [NODE_BIN, str(EGRESS_LIB / 'core-proxy.mjs')], allow
+
+
+def unit_env(value):
+    try: items = shlex.split(value or '')
+    except ValueError: items = []
+    return dict(item.split('=', 1) for item in items if '=' in item)
+
+
+def egress_unit_state():
+    """What systemd says about the core unit (no root needed)."""
+    done = sh('systemctl', 'show', EGRESS_UNIT, *[a for p in EGRESS_SHOW for a in ('-p', p)], check=False)
+    props = dict(line.split('=', 1) for line in (done.stdout or '').splitlines() if '=' in line)
+    env = unit_env(props.get('Environment'))
+    return {'unit': EGRESS_UNIT, 'load': props.get('LoadState') or None, 'active': props.get('ActiveState') == 'active', 'state': props.get('ActiveState') or 'unknown', 'sub_state': props.get('SubState') or None,
+            'managed': props.get('Description') == '%s (%s)' % (EGRESS_UNIT, EGRESS_MARK) and props.get('DynamicUser') == 'yes',
+            'user': props.get('User') or None, 'group': props.get('Group') or None,
+            'restarts': int(props['NRestarts']) if props.get('NRestarts', '').isdigit() else None, 'since': props.get('ActiveEnterTimestamp') or None,
+            'allowlist': env.get('PROXY_ALLOWLIST'), 'loaded_allowlist_sha256': env.get('RELAY_ALLOWLIST_SHA256'), 'log': env.get('PROXY_LOG')}
+
+
+def socket_state(path, privileged):
+    """True / False, or None when the socket dir is not readable and sudo -n may not be used."""
+    try: return stat.S_ISSOCK(os.stat(path).st_mode)
+    except FileNotFoundError: return False
+    except PermissionError:
+        if not privileged: return None
+        return sh('test', '-S', path, sudo=True, check=False).returncode == 0
+
+
+def egress_state(privileged=True):
+    state = egress_unit_state()
+    state['socket_path'] = EGRESS_SOCKET
+    state['socket'] = socket_state(EGRESS_SOCKET, privileged)
+    return state
+
+
+def egress_inputs(args, require_pin):
+    """The allowlist, its pin and the socket, from the provision config or from --allowlist-sha256 with the installed default path."""
+    if getattr(args, 'config', None):
+        cfg, _, errors = load_config(args.config)
+        if errors: return None, errors
+        e = cfg['egress']
+        return {'allowlist': e['allowlist'], 'allowlist_sha256': e['allowlist_sha256'], 'core_socket': e['core_socket'],
+                'core_proxy_sha256': getattr(args, 'core_sha256', None) or e.get('core_proxy_sha256'), 'min_node': cfg['host']['min_node']}, []
+    pin, core_pin = getattr(args, 'allowlist_sha256', None), getattr(args, 'core_sha256', None)
+    if require_pin and not pin: return None, ['pass --config FILE (the provision config) or --allowlist-sha256 H for %s' % (EGRESS_LIB / 'allowlist.txt')]
+    for name, value in (('--allowlist-sha256', pin), ('--core-sha256', core_pin)):
+        if value and not HEX64.match(value): return None, ['%s must be a lowercase sha256 hex digest' % name]
+    return {'allowlist': str(EGRESS_LIB / 'allowlist.txt'), 'allowlist_sha256': pin, 'core_socket': EGRESS_SOCKET, 'core_proxy_sha256': core_pin, 'min_node': 20}, []
+
+
+def untrusted(path):
+    """Why the core should not load this file with its authority (owner or write bits of the file and its directory), or None."""
+    problems = []
+    for item in (Path(path), Path(path).parent):
+        try: info = os.stat(item)
+        except OSError as error: return '%s: %s' % (item, error.strerror)
+        if info.st_uid not in TRUSTED_CODE_UIDS: problems.append('%s is not root-owned' % item)
+        if info.st_mode & 0o022: problems.append('%s is group- or world-writable' % item)
+    return '; '.join(problems) or None
+
+
+def egress_preflight(inp, privileged):
+    """Read-only checks before the core is started. Fails closed."""
+    checks = []
+    def add(cid, status, detail=''): checks.append({'id': cid, 'status': status, 'detail': detail})
+    allow = str(inp['allowlist'])
+    if not os.path.isabs(allow) or re.search(r'\s', allow) or allow.startswith(('/home/', '/root/', '/run/user/')):
+        add('egress.allowlist', 'fail', 'the allowlist must be an absolute path without spaces, outside /home, /root and /run/user (the core runs with ProtectHome=yes)')
+    else:
+        try:
+            raw = Path(allow).read_bytes(); digest = hashlib.sha256(raw).hexdigest()
+            entries, problems = check_allowlist(raw.decode())
+            if inp.get('allowlist_sha256') and digest != inp['allowlist_sha256']: problems.insert(0, 'sha256 %s != pinned %s' % (digest[:16], inp['allowlist_sha256'][:16]))
+            trust = untrusted(allow)
+            if trust: problems.append(trust)
+            add('egress.allowlist', 'fail' if problems else 'pass', '; '.join(problems[:4]) if problems else '%s: %d entries, sha256 %s (pinned), root-owned' % (allow, entries, digest[:16]))
+        except (OSError, UnicodeDecodeError) as error: add('egress.allowlist', 'fail', 'cannot read %s: %s' % (allow, getattr(error, 'strerror', None) or 'not UTF-8'))
+    code = EGRESS_LIB / 'core-proxy.mjs'
+    try:
+        got = file_sha256(code); problems = []
+        if inp.get('core_proxy_sha256') and got != inp['core_proxy_sha256']: problems.append('sha256 %s != pinned %s' % (got[:16], inp['core_proxy_sha256'][:16]))
+        trust = untrusted(code)
+        if trust: problems.append(trust)
+        add('egress.core_code', 'fail' if problems else 'pass', '; '.join(problems) if problems else '%s sha256 %s%s, root-owned' % (code, got[:16], ' (pinned)' if inp.get('core_proxy_sha256') else ' (not pinned)'))
+    except OSError as error: add('egress.core_code', 'fail', 'cannot read %s: %s' % (code, error.strerror))
+    node = sh(NODE_BIN, '--version', check=False).stdout.strip() if os.access(NODE_BIN, os.X_OK) else ''
+    add('egress.node', 'pass' if node and vtuple(node)[:1] >= (inp['min_node'],) else 'fail', '%s at %s (minimum %d)' % (node or 'missing', NODE_BIN, inp['min_node']))
+    systemd = vtuple(sh('systemctl', '--version', check=False).stdout.split('\n')[0])
+    add('egress.systemd', 'pass' if systemd and systemd[0] >= EGRESS_MIN_SYSTEMD else 'fail', 'systemd %s (minimum %d for the sandbox properties)' % (systemd[0] if systemd else 'unknown', EGRESS_MIN_SYSTEMD))
+    try:
+        group = group_entry(EGRESS_GROUP); front = user_entry(FRONT_USER)
+        ok = front.pw_gid == group.gr_gid or FRONT_USER in group.gr_mem
+        add('egress.group', 'pass' if ok else 'fail', 'socket group %s (gid %d); front user %s %s' % (EGRESS_GROUP, group.gr_gid, FRONT_USER, 'is a member' if ok else 'is NOT a member, so the front relays could not connect'))
+    except KeyError: add('egress.group', 'fail', 'group %s or user %s does not exist (the jailer/front user, a host prerequisite)' % (EGRESS_GROUP, FRONT_USER))
+    add('egress.socket_path', 'pass' if inp['core_socket'] == EGRESS_SOCKET else 'fail',
+        EGRESS_SOCKET if inp['core_socket'] == EGRESS_SOCKET else 'egress.core_socket must be %s (the path net-up gives every front relay)' % EGRESS_SOCKET)
+    if privileged: add('host.sudo', 'pass' if sh('true', sudo=True, check=False).returncode == 0 else 'fail', 'passwordless sudo for systemd-run and the socket probe')
+    return checks
+
+
+def wait_egress(timeout=20):
+    deadline = _clock() + timeout
+    while True:
+        state = egress_state(privileged=True)
+        if (state['active'] and state['socket']) or state['state'] == 'failed' or _clock() >= deadline: return state
+        _sleep(1)
+
+
+def wait_unloaded(timeout=10):
+    """After stop + reset-failed a transient unit is garbage-collected; systemd-run --unit fails while the old one is still loaded."""
+    deadline = _clock() + timeout
+    while egress_unit_state()['load'] == 'loaded' and _clock() < deadline: _sleep(0.5)
+
+
+def egress_probe():
+    """Connect as the front user (proves the socket permissions the front relays need) and expect a policy denial."""
+    done = sh('-u', FRONT_USER, 'python3', '-I', '-c', PROBE_PY, EGRESS_SOCKET, sudo=True, check=False, cwd='/')
+    lines = (done.stdout or '').strip().splitlines()
+    status = lines[0].strip() if lines else ''
+    return {'ok': status.startswith('HTTP/1.1 403'), 'as_user': FRONT_USER, 'request': 'CONNECT %s:443' % PROBE_HOST,
+            'response': status[:60] or 'no reply (exit %d)' % done.returncode, 'expected': 'HTTP/1.1 403 (not allowlisted, never resolved)'}
+
+
+def egress_journal(lines=20):
+    done = sh('journalctl', '-u', EGRESS_UNIT, '-n', str(lines), '-o', 'cat', '--no-pager', sudo=True, check=False)
+    return [redact(line)[:300] for line in (done.stdout or '').splitlines()[-lines:]]
+
+
+def recent_decisions(count):
+    """Summary of the last COUNT proxy log lines (read with sudo -n tail). Hosts in the log are validated DNS names."""
+    count = max(1, min(int(count), 5000))
+    done = sh('tail', '-n', str(count), EGRESS_LOG, sudo=True, check=False)
+    totals, denied, parsed = {}, {}, 0
+    for line in (done.stdout or '').splitlines():
+        try: record = json.loads(line)
+        except ValueError: continue
+        if not isinstance(record, dict): continue
+        parsed += 1
+        key = '%s:%s' % (record.get('decision'), record.get('reason'))
+        totals[key] = totals.get(key, 0) + 1
+        if record.get('reason') == 'NOT_ALLOWLISTED':
+            host = record.get('host') if isinstance(record.get('host'), str) and HOSTNAME_RE.match(record.get('host')) else '<invalid>'
+            denied[host] = denied.get(host, 0) + 1
+    return {'log': EGRESS_LOG, 'read': parsed, 'by_decision': totals, 'not_allowlisted': sorted(denied.items(), key=lambda kv: (-kv[1], kv[0]))[:10],
+            'note': 'denied hosts are never added automatically; any allowlist change is a reviewed edit plus a new pin'}
+
+
+def cmd_egress_up(args):
+    out = Out(args.json)
+    args.name, args.confirm_label = EGRESS_UNIT, 'unit name'
+    inp, errors = egress_inputs(args, require_pin=True)
+    if errors:
+        for error in errors: out.event('check', id='egress.config', status='fail', detail=error)
+        out.event('result', ok=False, refused=True, reason='invalid input'); return EXIT_REFUSED
+    with fleet_lock():
+        checks = egress_preflight(inp, privileged=True)
+        for check in checks: out.event('check', **check)
+        failed = [c['id'] for c in checks if c['status'] == 'fail']
+        if failed:
+            out.event('result', ok=False, refused=True, failed=failed, reason='preflight failed; nothing was changed'); return EXIT_REFUSED
+        state = egress_state(privileged=True)
+        out.event('egress', **state)
+        current = state['active'] and state['managed'] and state['socket'] is True and state['loaded_allowlist_sha256'] == inp['allowlist_sha256']
+        if current and not args.restart:
+            out.event('result', ok=True, changed=False, unit=EGRESS_UNIT, socket=EGRESS_SOCKET, log=EGRESS_LOG, detail='already running with the pinned allowlist'); return EXIT_OK
+        cmd, resolvers = egress_unit_args(inp['allowlist'], inp['allowlist_sha256'])
+        describe = ('start transient unit %s: %s %s as DynamicUser %s, group %s; socket %s (0660, dir 0750); log %s; allowlist %s (sha256 %s); '
+                    'sandboxed (no capabilities, ProtectSystem=strict, ProtectHome, syscall filter); IPAddressDeny loopback/private/link-local/CGNAT%s; '
+                    'MemoryMax=256M TasksMax=64 Restart=on-failure' % (EGRESS_UNIT, NODE_BIN, EGRESS_LIB / 'core-proxy.mjs', EGRESS_USER, EGRESS_GROUP, EGRESS_SOCKET,
+                                                                      EGRESS_LOG, inp['allowlist'], inp['allowlist_sha256'][:16], ' except resolver %s' % ', '.join(resolvers) if resolvers else ''))
+        if state['active']:
+            why = ('not started by egress-up' if not state['managed'] else 'socket missing' if state['socket'] is not True else
+                   'loaded a different allowlist' if state['loaded_allowlist_sha256'] != inp['allowlist_sha256'] else 'restart requested')
+            if not args.restart:
+                out.event('result', ok=False, refused=True, reason='%s is running but %s; rerun with --restart to replace it (open guest tunnels drop and reconnect)' % (EGRESS_UNIT, why))
+                return EXIT_REFUSED
+            actions = [{'id': 'unit:restart:' + EGRESS_UNIT, 'change': 'stop the running %s (%s; every guest\'s open tunnels drop) and %s' % (EGRESS_UNIT, why, describe)}]
+        elif state['socket'] is True:
+            out.event('result', ok=False, refused=True, reason='%s exists but %s is not active: another process may be listening there; stop it first' % (EGRESS_SOCKET, EGRESS_UNIT))
+            return EXIT_REFUSED
+        else:
+            actions = [{'id': 'unit:start:' + EGRESS_UNIT, 'change': describe}]
+        if not authorize(args, out, actions): return EXIT_AUTH
+        if state['active']: sh('systemctl', 'stop', EGRESS_UNIT, sudo=True, check=False)
+        sh('systemctl', 'reset-failed', EGRESS_UNIT, sudo=True, check=False)
+        wait_unloaded()
+        started = sh(*cmd, sudo=True, check=False)
+        after = wait_egress() if started.returncode == 0 else egress_state(privileged=True)
+        probe = egress_probe() if after['active'] and after['socket'] else {'ok': False, 'response': 'not probed (unit %s, socket %s)' % (after['state'], after['socket'])}
+        if started.returncode or not (after['active'] and after['managed'] and after['socket'] and probe['ok']):
+            journal = egress_journal()
+            sh('systemctl', 'stop', EGRESS_UNIT, sudo=True, check=False); sh('systemctl', 'reset-failed', EGRESS_UNIT, sudo=True, check=False)
+            out.event('result', ok=False, changed=True, stopped=True, systemd_run=redact((started.stderr or '').strip())[-300:] or None, state=after, probe=probe, journal=journal,
+                      reason='the core did not come up healthy; the unit this run started was stopped, so guests have no egress until egress-up succeeds')
+            return EXIT_FAILED
+        out.event('result', ok=True, changed=True, unit=EGRESS_UNIT, socket=EGRESS_SOCKET, log=EGRESS_LOG, allowlist=inp['allowlist'], allowlist_sha256=inp['allowlist_sha256'],
+                  resolver_allow=resolvers, probe=probe, state=after)
+        return EXIT_OK
+
+
+def cmd_egress_status(args):
+    """Read-only (sudo -n only for `test -S` and, with --recent, `tail` of the root-only log). --probe adds one deny line to the proxy log."""
+    out = Out(args.json)
+    inp, errors = egress_inputs(args, require_pin=False)
+    if errors:
+        for error in errors: out.event('check', id='egress.config', status='fail', detail=error)
+        return EXIT_REFUSED
+    state = egress_state(privileged=True)
+    allowlist = state['allowlist'] or inp['allowlist']
+    try: current = file_sha256(allowlist)
+    except OSError: current = None
+    pin, problems = inp.get('allowlist_sha256'), []
+    if not state['active']: problems.append('%s is not active (run relay-admin egress-up)' % EGRESS_UNIT)
+    elif not state['managed']: problems.append('%s was not started by relay-admin egress-up: unknown sandbox and loaded allowlist (egress-up --restart)' % EGRESS_UNIT)
+    if state['active'] and state['socket'] is False: problems.append('%s is missing' % EGRESS_SOCKET)
+    if state['socket'] is None: problems.append('socket state unknown (sudo -n unavailable)')
+    if state['managed'] and current and state['loaded_allowlist_sha256'] != current: problems.append('the allowlist file changed since the core started; it still enforces the old one (egress-up --restart)')
+    if pin and current != pin: problems.append('the allowlist file does not match the pin')
+    if pin and state['managed'] and state['loaded_allowlist_sha256'] != pin: problems.append('the running core loaded a different allowlist than the pin')
+    report = dict(state, allowlist_file=allowlist, allowlist_file_sha256=current, allowlist_pinned=pin)
+    if args.probe:
+        report['probe'] = egress_probe()
+        if not report['probe']['ok']: problems.append('probe as %s did not get a policy denial' % FRONT_USER)
+    if args.recent: report['recent'] = recent_decisions(args.recent)
+    report.update(ok=not problems, problems=problems)
+    out.event('egress-status', **report)
+    return EXIT_OK if not problems else EXIT_FAILED
+
+
+# ---- release staging: git archive of one commit + the pack-time manifest (relay_lib/helper_release.py) ----
+STAGE_PATHS = ('relay', 'package.json', 'deploy/relay-handoff', 'pwa', 'relay_lib')  # what a guest and the VM helper install
+PACK_TOOL = 'relay_lib/helper_release.py'
+
+
+def git_run(checkout, *args, binary=False):
+    try: done = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=not binary, timeout=300)
+    except (OSError, subprocess.SubprocessError) as error: die('git %s failed: %s' % (args[0], type(error).__name__), EXIT_REFUSED)
+    if done.returncode:
+        err = done.stderr.decode(errors='replace') if binary else done.stderr
+        die('git %s failed: %s' % (args[0], err.strip()[:200]), EXIT_REFUSED)
+    return done.stdout
+
+
+def extract_release(data, dest):
+    """Write a git-archive tar into dest with add_tree's skip rules. No symlinks, no absolute or .. paths, explicit modes."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
+        for member in tar.getmembers():
+            parts = Path(member.name).parts
+            if member.name.startswith('/') or '..' in parts: raise StageError('unsafe path in the archive: %r' % member.name)
+            dirs = parts if member.isdir() else parts[:-1]
+            if any(d in TREE_SKIP or d.startswith('test') for d in dirs): continue
+            target = dest.joinpath(*parts)
+            if member.isdir(): target.mkdir(mode=0o755, parents=True, exist_ok=True); os.chmod(target, 0o755)
+            elif member.isfile():
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle: shutil.copyfileobj(source, handle)
+                os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+            # symlinks and other member types are skipped, exactly as add_tree skips them
+
+
+def cmd_stage_release(args):
+    """Stage an immutable release dir from one commit and write its pack-time manifest with the checkout's own tool:
+    python3 relay_lib/helper_release.py manifest --root RELEASE --source CHECKOUT --out RELEASE/release-manifest.json"""
+    out = Out(args.json)
+    if not SHA_RE.match(args.sha): die('--sha must be a hex commit id (7-40 characters)', EXIT_REFUSED)
+    checkout = Path(args.checkout).resolve()
+    if not (checkout / PACK_TOOL).is_file(): die('%s has no %s' % (checkout, PACK_TOOL), EXIT_REFUSED)
+    commit = git_run(checkout, 'rev-parse', '--verify', '--quiet', args.sha + '^{commit}').strip()
+    head = git_run(checkout, 'rev-parse', 'HEAD').strip()
+    if not commit.startswith(args.sha): die('%s resolves to %s, not a commit with that prefix' % (args.sha, commit[:12]), EXIT_REFUSED)
+    if commit != head: die('the manifest tool records the checkout HEAD (%s) as git_sha; check out %s first' % (head[:12], commit[:12]), EXIT_REFUSED)
+    dirty = git_run(checkout, 'status', '--porcelain', '--', *STAGE_PATHS).strip()
+    if dirty: die('the checkout has uncommitted changes under %s; the manifest would record git_dirty' % ', '.join(STAGE_PATHS), EXIT_REFUSED)
+    dest = Path(args.out).resolve() if args.out else FLEET / 'releases' / args.sha
+    if dest.exists() or dest.is_symlink(): die('release dir exists: %s (releases are immutable; choose another --out)' % dest, EXIT_REFUSED)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix='.stage-%s.' % args.sha, dir=dest.parent))
+    try:
+        extract_release(git_run(checkout, 'archive', '--format=tar', commit, '--', *STAGE_PATHS, binary=True), tmp)
+        os.chmod(tmp, 0o755)
+        tool = [sys.executable, '-I', PACK_TOOL, 'manifest', '--root', str(tmp), '--source', str(checkout), '--out', str(tmp / MANIFEST_NAME)]
+        try: made = subprocess.run(tool, cwd=str(checkout), capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as error: raise StageError('the manifest tool did not run: %s' % type(error).__name__)
+        if made.returncode or not (tmp / MANIFEST_NAME).is_file(): raise StageError('the manifest tool failed (exit %d): %s' % (made.returncode, redact(made.stdout + made.stderr).strip()[-200:]))
+        os.chmod(tmp / MANIFEST_NAME, 0o644)
+        tree = tree_digest(tmp)
+        verdict = verify_release(tmp, args.sha, tree_pin=tree)
+        if verdict['status'] != 'pass': raise StageError('the staged release did not verify: %s' % verdict['detail'])
+        os.rename(tmp, dest)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True); raise
+    doc = json.loads((dest / MANIFEST_NAME).read_text())
+    files = [rel for rel in installable_files(dest) if rel != MANIFEST_NAME]
+    listed = set(manifest_files(doc))
+    covered = [rel for rel in files if rel in listed]
+    manifest_sha = file_sha256(dest / MANIFEST_NAME)
+    out.event('result', ok=True, release=str(dest), label=args.sha, commit=commit, files=len(files), manifest_covers=len(covered), uncovered=len(files) - len(covered),
+              integrity=verdict['integrity'], manifest_sha256=manifest_sha, tree_sha256=tree,
+              config={'release': {'dir': str(dest), 'label': args.sha, 'manifest_sha256': manifest_sha, 'tree_sha256': tree}},
+              note='the pack-time manifest covers the package.json "files" (CLI and helper); pwa/** and package.json are verified by the tree_sha256 pin')
+    return EXIT_OK
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='relay-admin', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='command', required=True)
@@ -566,16 +1953,57 @@ def main(argv=None):
     for a in ('--name', '--release', '--sha', '--key-record', '--ssh-pubkey', '--authkey'): s.add_argument(a, required=True)
     s.add_argument('--slot', type=int, required=True)
     s = sub.add_parser('start'); s.add_argument('--name', required=True); s.add_argument('--authkey'); s.add_argument('--probe-file')
-    s.add_argument('--mem-max', type=int, default=1450); s.add_argument('--runtime-sec', type=int, default=3600)
+    s.add_argument('--mem-max', type=int, default=None, help='MiB (default: the limits recorded at build, else 1450)')
+    s.add_argument('--runtime-sec', type=int, default=None, help='default: the limits recorded at build, else 3600; 0 = no limit')
     s = sub.add_parser('stop'); s.add_argument('--name', required=True)
     s = sub.add_parser('status'); s.add_argument('--name')
+    for command in ('plan', 'provision'):
+        s = sub.add_parser(command); s.add_argument('--config', required=True); s.add_argument('--name', required=True)
+        s.add_argument('--json', action='store_true', help='one JSON object per line on stdout')
+        s.add_argument('--adopt-stale-slot', action='store_true', help='accept leftover tap/front resources of the slot (never removed by abandon)')
+        if command == 'provision': s.add_argument('--yes', action='store_true', help='authorize exactly the host changes the run lists')
+    s = sub.add_parser('enroll-info'); s.add_argument('--name', required=True); s.add_argument('--json', action='store_true')
+    s = sub.add_parser('abandon'); s.add_argument('--name', required=True); s.add_argument('--json', action='store_true'); s.add_argument('--yes', action='store_true')
     s = sub.add_parser('upgrade'); s.add_argument('--name', required=True); s.add_argument('--release', required=True); s.add_argument('--sha', required=True)
+    s.add_argument('--tree-sha256', help='required when the release has no release-manifest.json'); s.add_argument('--manifest-sha256')
+    for command in ('rollback',):
+        r = sub.add_parser(command); r.add_argument('--name', required=True); r.add_argument('--to', help='release label (default: the previous one)')
+    for parser in (s, r):
+        parser.add_argument('--yes', action='store_true'); parser.add_argument('--json', action='store_true')
+        parser.add_argument('--start', action='store_true', help='start and health-check the guest even if it was stopped')
+        parser.add_argument('--drained', action='store_true', help='operator asserts the running guest has no active work (only when it cannot report it)')
+        parser.add_argument('--health-timeout', type=int, default=240)
+    s.add_argument('--no-backup', action='store_true')
+    s = sub.add_parser('release-digest'); s.add_argument('--release', required=True); s.add_argument('--sha')
     s = sub.add_parser('backup'); s.add_argument('--name', required=True)
     s = sub.add_parser('restore'); s.add_argument('--name', required=True); s.add_argument('--backup', required=True)
     s = sub.add_parser('destroy'); s.add_argument('--name', required=True); s.add_argument('--release-slot', action='store_true')
+    for command in ('egress-up', 'egress-status'):
+        e = sub.add_parser(command)
+        e.add_argument('--config', help='the provision config: its egress.allowlist, egress.allowlist_sha256 and egress.core_socket are used')
+        e.add_argument('--allowlist-sha256', help='without --config: the pin of %s' % (EGRESS_LIB / 'allowlist.txt'))
+        e.add_argument('--core-sha256', help='optional pin of the installed core-proxy.mjs')
+        e.add_argument('--json', action='store_true')
+        if command == 'egress-up':
+            e.add_argument('--yes', action='store_true', help='authorize exactly the listed change')
+            e.add_argument('--restart', action='store_true', help='replace a running core (drops every guest\'s open tunnels)')
+        else:
+            e.add_argument('--probe', action='store_true', help='connect as the front user and expect a 403 (adds one deny line to the proxy log)')
+            e.add_argument('--recent', type=int, default=0, metavar='N', help='summarize the last N proxy log lines (sudo -n tail)')
+    e = sub.add_parser('stage-release'); e.add_argument('--checkout', required=True); e.add_argument('--sha', required=True)
+    e.add_argument('--out', help='new release dir (default: FLEET/releases/SHA)'); e.add_argument('--json', action='store_true')
     args = p.parse_args(argv)
     if getattr(args, 'name', None) and not NAME_RE.match(args.name): die('invalid guest name')
-    return {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy, 'upgrade': cmd_upgrade, 'backup': cmd_backup, 'restore': cmd_restore}[args.command](args)
+    commands = {'doctor': cmd_doctor, 'net-up': cmd_net_up, 'build': cmd_build, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'destroy': cmd_destroy,
+                'upgrade': cmd_upgrade, 'rollback': cmd_rollback, 'backup': cmd_backup, 'restore': cmd_restore, 'plan': cmd_plan, 'provision': cmd_provision,
+                'enroll-info': cmd_enroll_info, 'abandon': cmd_abandon, 'release-digest': cmd_release_digest,
+                'egress-up': cmd_egress_up, 'egress-status': cmd_egress_status, 'stage-release': cmd_stage_release}
+    try:
+        if args.command == 'build':
+            with fleet_lock(): return cmd_build(args)
+        return commands[args.command](args)
+    except StageError as error:
+        die(str(error))
 
 
 if __name__ == '__main__':

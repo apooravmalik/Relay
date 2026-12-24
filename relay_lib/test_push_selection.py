@@ -23,7 +23,7 @@ class PushSelectionTests(unittest.TestCase):
             scp = tools / 'scp'
             scp.write_text('#!/usr/bin/env python3\nimport os, pathlib, shutil, sys\na = [x for x in sys.argv[1:] if x not in ("-p", "-q")]\ndest = pathlib.Path(os.environ["HOME"]) / a[-1].split(":", 1)[1]\nshutil.copy2(a[-2], dest)\n')
             scp.chmod(0o755)
-            env = {**os.environ, 'HOME': str(home), 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+            env = {**os.environ, 'RELAY_VM': 'relay-v0', 'HOME': str(home), 'PATH': str(tools) + os.pathsep + os.environ['PATH']}
             def git(*args):
                 subprocess.run(['git', '-C', str(project), *args], check=True, capture_output=True, env=env)
             git('init', '-q')

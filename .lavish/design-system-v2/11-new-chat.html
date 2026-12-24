@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>New chat · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat" data-current="none"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="New chat" data-context="Relay · fix/worker-lease" data-back="02-conversations.html" data-back-label="Back to chats"></div>
+    <div class="page"><div class="page__inner stack stack--loose">
+      <form data-model-form class="stack stack--loose" style="padding:0">
+        <fieldset><legend class="group-title">Provider</legend>
+          <div class="options">
+            <div data-part="provider-option" data-provider="claude" data-state="ready" data-checked></div>
+            <div data-codex-slot="provider-option" data-default="signed-out"></div>
+          </div>
+          <p class="note" style="margin:8px 4px 0">A chat keeps its provider once it starts.</p>
+        </fieldset>
+        <fieldset data-for="claude"><legend class="group-title">Model</legend><div class="options">
+          <label class="option"><input type="radio" name="model" value="Opus"><span class="option__body">Opus<small>Hardest problems, slower</small></span></label>
+          <label class="option"><input type="radio" name="model" value="Sonnet" checked><span class="option__body">Sonnet<small>Everyday coding</small></span></label>
+          <label class="option"><input type="radio" name="model" value="Haiku"><span class="option__body">Haiku<small>Quick edits</small></span></label>
+        </div></fieldset>
+        <section data-for="codex" hidden><h2 class="group-title">Model</h2><div class="rows"><div class="row"><r-icon name="tune"></r-icon><span class="row__body">Default model<small>Choices appear once Codex reports them</small></span></div></div></section>
+        <div data-part="effort"></div>
+      </form>
+    </div></div>
+    <div class="dock-area" style="padding-top:8px"><div data-part="composer" data-key="new-chat" data-simulate="open-chat" data-adds="none" data-placeholder="Message Claude"></div></div>
+  </main>
+</div>
+<div data-part="setup-sheets"></div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

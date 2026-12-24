@@ -6,8 +6,13 @@ usage() {
   cat <<'EOF'
 Usage:
   relay --version
-  relay preflight [--vm NAME] [--json]
+  relay vm use ALIAS [--check] [--json]   save the default VM (alias must exist and have a known_hosts entry)
+  relay vm show [--json] | relay vm list [--json]
+  relay preflight [--vm NAME] [--workspace ID] [--json]   read-only readiness checks (SSH, pinned host key, helper, fence budget)
   relay setup-host --vm ALIAS --host H --port P --user U --identity PATH --fingerprint SHA256:... [--yes]
+  relay setup-host [--vm ALIAS] --helper-status [--releases DIR] [--json]
+  relay setup-host [--vm ALIAS] --upgrade-helper RELEASE_DIR [--yes] [--json]   (RELEASE_DIR is an absolute path on the VM)
+  relay setup-host [--vm ALIAS] --rollback-helper [--yes] [--json]
   relay doctor [--vm NAME]   (legacy, Lima-only; prefer preflight)
   relay push --project DIR [--vm NAME]
   relay push --workspace WORKSPACE_ID --project DIR [--file RELATIVE_PATH] [--commit OID] --dry-run [--vm NAME] [--json]
@@ -19,13 +24,19 @@ Usage:
   relay artifacts restore --artifact ID --into NEW_PATH [--vm NAME --workspace WORKSPACE_ID]
   relay pull --project DIR [--vm NAME] [--apply] > remote.patch
   relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--vm NAME] --dry-run [--json]
-  relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--include-secrets] [--vm NAME] [--json]
+  relay pull --workspace WORKSPACE_ID --into DIR [--name NAME] [--include-secrets] [--vm NAME] [--json] [--progress-json]
   relay pull --workspace WORKSPACE_ID --into DESTINATION --update [--commit OID] [--expect PLAN_ID] [--dry-run] [--include-secrets] [--vm NAME] [--json]
   relay pull --inspect-update DESTINATION [--vm NAME] [--json]
   relay pull --abort-update DESTINATION [--vm NAME] [--json]
   relay pull --resume-update DESTINATION [--vm NAME] [--json]
   relay pull --resume TRANSFER_ID [--vm NAME] [--json]
   relay pull --abort-import TRANSFER_ID [--vm NAME] [--json]
+
+--vm defaults to RELAY_VM, then the saved `relay vm use` profile, then relay-v0 if that
+Host block exists. With several candidates and no default, Relay stops and lists them.
+
+Progress: transfers print phase progress to stderr. RELAY_PROGRESS=auto (default: live
+on a terminal, plain lines otherwise), json (JSON lines; same as pull --progress-json) or off.
 
 Without --apply, pull writes the remote delta as a patch. The delta includes
 non-ignored untracked files. --apply checks that the local Git base is
@@ -62,6 +73,11 @@ run_python() {
   require python3
   root=$(relay_dir) || die 'could not locate the Relay installation'
   python3 "$root/relay_lib/$script" "$@"
+}
+
+# Resolve the VM alias: explicit --vm, RELAY_VM, saved profile, then a real relay-v0 Host block.
+resolve_vm() {
+  run_python vm_profile.py resolve ${1:+"$1"}
 }
 
 # Confirm before secrets move. Leaves the arguments without --include-secrets in RELAY_ARGS.
@@ -152,7 +168,7 @@ workspace_name() {
 }
 
 command_doctor() {
-  local vm=relay-v0
+  local vm=
   while [[ $# -gt 0 ]]; do
     case $1 in
       --vm) vm=${2:-}; shift 2 ;;
@@ -160,6 +176,7 @@ command_doctor() {
     esac
   done
 
+  vm=$(resolve_vm "$vm") || exit 1
   require git
   require ssh
   require scp
@@ -198,7 +215,7 @@ command_push() {
         return ;;
     esac
   done
-  local project= vm=relay-v0
+  local project= vm=
   while [[ $# -gt 0 ]]; do
     case $1 in
       --project) project=${2:-}; shift 2 ;;
@@ -207,6 +224,7 @@ command_push() {
     esac
   done
   [[ -n "$project" ]] || die "push requires --project DIR"
+  vm=$(resolve_vm "$vm") || exit 1
   require git
   require ssh
   require scp
@@ -293,7 +311,7 @@ REMOTE
 }
 
 command_connect() {
-  local project= vm=relay-v0
+  local project= vm=
   while [[ $# -gt 0 ]]; do
     case $1 in
       --project) project=${2:-}; shift 2 ;;
@@ -303,6 +321,7 @@ command_connect() {
   done
   [[ -n "$project" ]] || die "connect requires --project DIR"
   project=$(project_path "$project")
+  vm=$(resolve_vm "$vm") || exit 1
   ssh_vm_tty "$vm" "cd \"\$HOME/.relay-v0/workspaces/$(workspace_name "$project")\" && exec tmux new-session -A -s relay"
 }
 
@@ -316,7 +335,7 @@ command_pull() {
         return ;;
     esac
   done
-  local project= vm=relay-v0 apply=false
+  local project= vm= apply=false
   while [[ $# -gt 0 ]]; do
     case $1 in
       --project) project=${2:-}; shift 2 ;;
@@ -326,6 +345,7 @@ command_pull() {
     esac
   done
   [[ -n "$project" ]] || die "pull requires --project DIR"
+  vm=$(resolve_vm "$vm") || exit 1
   require_standalone_handoff "$vm"
   project=$(project_path "$project")
   local workspace remote_base local_base patch
@@ -372,6 +392,7 @@ REMOTE
 }
 
 case ${1:-} in
+  vm) shift; run_python vm_profile.py "$@" ;;
   preflight) shift; run_python preflight.py "$@" ;;
   setup-host) shift; run_python setup_host.py "$@" ;;
   doctor) shift; command_doctor "$@" ;;

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Agent chat · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <header class="topbar">
+      <a class="icon-button" href="04-background-agents.html" aria-label="Back to background activity"><r-icon name="back"></r-icon></a>
+      <div class="topbar__id"><r-brand name="claude"></r-brand><span class="sr-only">Claude Code agent</span>
+        <div class="topbar__text"><h1 class="topbar__title">Test reviewer</h1><p class="topbar__context">Read-only<span aria-hidden="true">·</span><span data-agent-state>Running</span></p></div></div>
+      <div class="topbar__actions"><button class="icon-button icon-button--stop" type="button" data-stop-agent="Test reviewer" aria-label="Stop Test reviewer"><r-icon name="stop"></r-icon></button></div>
+    </header>
+    <div class="stage">
+      <div class="timeline" tabindex="0" role="log" aria-label="Conversation with Test reviewer" data-chat="agent-test-reviewer"><div class="timeline__inner">
+        <section class="turn turn--current" aria-label="Messages" style="padding-top:0">
+          <a class="parent-link" href="03-main-chat.html"><r-icon name="parent"></r-icon><span>Parent:</span><span class="parent-link__title truncate">Fix worker lease</span></a>
+          <div class="message--user"><span class="sr-only">Task from the parent chat: </span>Inspect existing lease regression tests in read-only mode.</div>
+          <div data-part="tool-group" data-label="Read test scripts <span class=&quot;activity__sep&quot;>·</span> <span class=&quot;tone-muted&quot;>3 actions</span>" data-count="3"></div>
+          <div data-part="tool-group" data-label="Inspect worker tests <span class=&quot;activity__sep&quot;>·</span> <span class=&quot;tone-muted&quot;>4 actions</span>" data-count="4"></div>
+          <div class="prose"><p><span class="sr-only">Test reviewer said: </span>I identified test coverage for expired leases and ownership changes.</p></div>
+          <div class="message--user"><span class="sr-only">You said: </span>Also check retry edge cases.</div>
+          <p class="delivery tone-warning"><r-icon name="queued"></r-icon>Queued</p>
+          <div data-tail></div>
+        </section>
+      </div></div>
+      <button class="jump" type="button" data-jump><r-icon name="latest"></r-icon>Latest</button>
+    </div>
+    <div class="dock-area"><div data-part="composer" data-key="agent-test-reviewer" data-simulate="queue" data-adds="none" data-placeholder="Message this agent"></div></div>
+  </main>
+</div>
+<div data-part="stop-agent-dialog"></div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

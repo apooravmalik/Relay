@@ -175,3 +175,34 @@ test('a new preview waits for an in-flight removal before publishing again', asy
   assert.equal(published, true);
   assert.ok(manager.store.db.prepare('SELECT url FROM preview_ports WHERE port=?').get(8765).url);
 }));
+
+test('a Stop received before the first turn event is delivered as soon as the turn id arrives', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'relay-early-stop-'));
+  const scopes = new FixtureScopes(), complete = deferred(), spawned = deferred();
+  let emit, interrupts = [];
+  const manager = new SessionManager({ stateDirectory: path.join(directory, 'controller'), scopes,
+    run: async ({ onEvent }) => { emit = onEvent; spawned.resolve(); return complete.promise; },
+    interrupt: async (details) => { interrupts.push(details); }, openPreview: async () => ({}), stopPreview: async () => {},
+  });
+  const workspace = { id: 'w1', path: await realpath(directory) };
+  try {
+    await manager.ready;
+    const session = await manager.start('owner', workspace, { text: 'work', createdAt: Date.now(), idempotencyKey: randomUUID() });
+    await spawned.promise;
+    await manager.stop('owner', workspace.id, session.id);
+    assert.equal(interrupts.length, 0, 'no turn id yet, so nothing can be interrupted');
+    assert.equal(manager.store.raw(session.id).state, 'CANCEL_REQUESTED');
+    emit({ type: 'turn', threadId: 'thread1', turnId: 'turn1' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(interrupts.length, 1, 'the recorded Stop is delivered once the turn starts');
+    assert.equal(interrupts[0].threadId, 'thread1');
+    assert.equal(manager.store.raw(session.id).state, 'CANCEL_REQUESTED', 'the turn event must not revive a cancelled session');
+    await manager.stop('owner', workspace.id, session.id);
+    assert.equal(interrupts.length, 1, 'a repeated Stop does not interrupt twice');
+    const work = manager.active.get(session.id).work;
+    complete.resolve({ status: 'interrupted' }); await work;
+    assert.equal(manager.store.raw(session.id).state, 'INTERRUPTED');
+  } finally {
+    complete.resolve({ status: 'completed' }); await Promise.all([...manager.active.values()].map((value) => value.work)); await manager.close(); await rm(directory, { recursive: true, force: true });
+  }
+});

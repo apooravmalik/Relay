@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "pwa:dev": "node pwa/server.mjs",
-    "test": "node --test pwa/test/*.test.mjs"
+    "test": "node --test pwa/test/*.test.mjs",
+    "prepack": "python3 relay_lib/helper_release.py manifest --root . --out release-manifest.json",
+    "postpack": "python3 -c \"import os; os.path.exists('release-manifest.json') and os.remove('release-manifest.json')\""
   },
   "engines": {
     "node": ">=22.18.0 <23"
@@ -15,20 +17,26 @@
   },
   "files": [
     "relay",
+    "deploy/relay-handoff",
     "relay_lib/artifact_cli.py",
     "relay_lib/artifacts.py",
     "relay_lib/batch_push.py",
     "relay_lib/consent.py",
     "relay_lib/export_workspace.py",
     "relay_lib/git_handoff.py",
+    "relay_lib/guidance.py",
+    "relay_lib/helper_release.py",
     "relay_lib/import_workspace.py",
     "relay_lib/merge_workspace.py",
     "relay_lib/plain_push.py",
     "relay_lib/preflight.py",
+    "relay_lib/progress.py",
     "relay_lib/publication.py",
     "relay_lib/setup_host.py",
     "relay_lib/stream_staging.py",
     "relay_lib/transfer_plan.py",
-    "relay_lib/update_workspace.py"
+    "relay_lib/update_workspace.py",
+    "relay_lib/vm_profile.py",
+    "release-manifest.json"
   ]
 }

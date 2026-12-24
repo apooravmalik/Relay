@@ -9,5 +9,9 @@ if [ -f "$config" ]; then
     set +a
 fi
 export RELAY_HANDOFF_MANAGED=1
+# The link path the client invoked; reported by the 'version' action.
+case $0 in
+    /*) RELAY_HANDOFF_ENTRY=$0; export RELAY_HANDOFF_ENTRY ;;
+esac
 script=$(readlink -f -- "$0")
 exec python3 "$(dirname -- "$script")/../relay_lib/export_workspace.py" "$@"

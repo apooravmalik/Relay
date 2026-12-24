@@ -18,7 +18,9 @@ class RealSshPlainPushTest(unittest.TestCase):
         ssh_config = str(Path.home() / '.ssh' / 'config')
         def remote(code, *arguments):
             command = 'python3 -c ' + shlex.quote(code) + ''.join(' ' + shlex.quote(str(x)) for x in arguments)
-            return subprocess.run(['/usr/bin/ssh', '-F', ssh_config, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', VM, command], check=True, capture_output=True, text=True).stdout.strip()
+            done = subprocess.run(['/usr/bin/ssh', '-F', ssh_config, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', VM, command], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.strip()
         root = remote("import tempfile; print(tempfile.mkdtemp(prefix='relay-push-fixture-', dir='/tmp'))")
         self.assertTrue(root.startswith('/tmp/relay-push-fixture-'))
         try:
@@ -31,12 +33,12 @@ class RealSshPlainPushTest(unittest.TestCase):
                 wrapper.write_text("#!/usr/bin/env python3\n" +
                     "import os,shlex,sys\n" +
                     "args=sys.argv[1:]; host=args.pop(0)\n" +
-                    "remote='env HOME='+shlex.quote(" + repr(root + '/home') + ")+ ' RELAY_WORKSPACE_ROOTS='+shlex.quote(" + repr(source) + ")+ ' '+ (args[0] if len(args)==1 else ' '.join(shlex.quote(x) for x in args))\n" +
+                    "remote='env HOME='+shlex.quote(" + repr(root + '/home') + ")+ ' RELAY_WORKSPACE_ROOTS='+shlex.quote(" + repr(source) + ")+ ' /bin/sh -c '+ shlex.quote(args[0] if len(args)==1 else ' '.join(shlex.quote(x) for x in args))\n" +
                     "os.execv('/usr/bin/ssh',['ssh','-F'," + repr(ssh_config) + ",' -o'.strip(),'BatchMode=yes','-o','ConnectTimeout=8',host,remote])\n")
                 wrapper.chmod(0o700)
-                env = {**os.environ, 'HOME':str(local / 'home'), 'PATH':str(local / 'bin') + os.pathsep + os.environ['PATH']}
+                env = {**os.environ, 'RELAY_VM':'relay-v0', 'HOME':str(local / 'home'), 'PATH':str(local / 'bin') + os.pathsep + os.environ['PATH']}
                 def relay(*args, expected_exit=0):
-                    r = subprocess.run([str(RELAY), *args], env=env, capture_output=True, text=True, timeout=120)
+                    r = subprocess.run([str(RELAY), *args, *(['--include-secrets'] if args[0] in ('pull', 'push') else [])], env=env, capture_output=True, text=True, timeout=120)
                     self.assertEqual(r.returncode, expected_exit, r.stdout + r.stderr)
                     return json.loads(r.stdout)
 
@@ -63,7 +65,13 @@ class RealSshPlainPushTest(unittest.TestCase):
                 (project / 'file').write_text('local feature')
                 receipt = push('--file', 'file')
                 self.assertEqual(cloud_text('file'), 'local feature')
-                self.assertEqual(remote("from pathlib import Path; import sys; print((Path(sys.argv[1])/'file').read_text())", receipt['remote_recovery_path'].rsplit('/', 1)[0]), 'before')
+                # The retained previous file is an age-encrypted artifact (recovery path ends in .age); decrypt it
+                # on the VM with this fixture's identity and read the retained file (the tar's payload member) from the authenticated tar.
+                self.assertTrue(receipt['remote_recovery_path'].endswith('.age'), receipt['remote_recovery_path'])
+                self.assertEqual(remote(
+                    "import subprocess, sys; age = subprocess.Popen(['age', '--decrypt', '-i', sys.argv[1] + '/home/.relay-v0/artifact-identity.agekey', sys.argv[2]], stdout=subprocess.PIPE); "
+                    "tar = subprocess.run(['tar', '-xO', 'payload'], stdin=age.stdout, capture_output=True); age.stdout.close(); assert age.wait() == 0 and tar.returncode == 0, tar.stderr; sys.stdout.write(tar.stdout.decode())",
+                    root, receipt['remote_recovery_path']), 'before')
                 remote("from pathlib import Path; import sys; (Path(sys.argv[1])/'file').write_text('phone feature')", source)
                 pull_update()
                 self.assertEqual((project / 'file').read_text(), 'phone feature')

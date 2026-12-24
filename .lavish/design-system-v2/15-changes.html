@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Changes · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat"></div>
+  <main class="main">
+    <div data-part="page-header" data-title="Changes" data-context="Relay" data-back="03-main-chat.html" data-back-label="Back to chat" data-action="data-toast=&quot;Working tree is up to date&quot;" data-action-icon="refresh" data-action-label="Refresh changes"></div>
+    <div class="page"><div class="page__inner stack stack--loose">
+      <section id="branch" class="rows" aria-label="Branch">
+        <div class="row"><r-icon name="git"></r-icon><span class="row__body"><span style="overflow-wrap:anywhere">fix/worker-lease</span><small>2 commits ahead of main</small></span></div>
+      </section>
+      <p class="lead" style="padding:0 4px">4 files changed&ensp;<span class="num add"><span class="sr-only">42 lines added</span><span aria-hidden="true">+42</span></span>&ensp;<span class="num del"><span class="sr-only">6 lines removed</span><span aria-hidden="true">−6</span></span></p>
+      <section><h2 class="group-title">Staged <span class="num">2</span></h2>
+        <details class="changed" open>
+          <summary><span class="file-state tone-warning" aria-hidden="true">M</span><span class="row__body"><span class="truncate">lease.ts</span><small class="truncate">src/worker<span class="sr-only">, modified</span></small></span><span class="num add"><span class="sr-only">14 lines added</span><span aria-hidden="true">+14</span></span><span class="num del"><span class="sr-only">4 lines removed</span><span aria-hidden="true">−4</span></span><r-icon name="expand"></r-icon></summary>
+<pre data-diff="src/worker/lease.ts" hidden>
+@@ -12,18 +12,28 @@ renewLease
+ export async function renewLease(job, owner, now = Date.now()) {
+-  const lease = await store.read(job.id);
+-  if (!lease) return false;
+-  lease.lease_expires_at = now + LEASE_MS;
+-  await store.write(job.id, lease);
++  return store.transaction(async (tx) => {
++    const lease = await tx.read(job.id);
++    if (!lease || lease.owner !== owner) {
++      return { renewed: false, reason: 'not-owner' };
++    }
++    if (lease.lease_expires_at &lt;= now) {
++      return { renewed: false, reason: 'expired' };
++    }
++    lease.lease_expires_at = now + LEASE_MS;
++    await tx.write(job.id, lease);
++    return { renewed: true };
++  });
+ }
+ 
++// Renewal never revives an expired lease.
++// Claim the job again instead.
+ export async function claimLease(job, owner) {
+</pre>
+        </details>
+        <details class="changed">
+          <summary><span class="file-state tone-warning" aria-hidden="true">M</span><span class="row__body"><span class="truncate">heartbeat.ts</span><small class="truncate">src/worker<span class="sr-only">, modified</span></small></span><span class="num add"><span class="sr-only">6 lines added</span><span aria-hidden="true">+6</span></span><span class="num del"><span class="sr-only">2 lines removed</span><span aria-hidden="true">−2</span></span><r-icon name="expand"></r-icon></summary>
+<pre data-diff="src/worker/heartbeat.ts" hidden>
+@@ -8,10 +8,14 @@ startHeartbeat
+ export function startHeartbeat(job, owner, stop) {
+   const timer = setInterval(async () => {
+-    await renewLease(job, owner);
+-  }, HEARTBEAT_MS);
++    const result = await renewLease(job, owner);
++    if (!result.renewed) {
++      clearInterval(timer);
++      stop(result.reason);
++    }
++  }, HEARTBEAT_MS);
+   return () => clearInterval(timer);
+ }
+</pre>
+        </details>
+      </section>
+      <section><h2 class="group-title">Not staged <span class="num">2</span></h2>
+        <details class="changed">
+          <summary><span class="file-state tone-success" aria-hidden="true">A</span><span class="row__body"><span class="truncate">lease.test.ts</span><small class="truncate">tests/worker<span class="sr-only">, added</span></small></span><span class="num add"><span class="sr-only">20 lines added</span><span aria-hidden="true">+20</span></span><span class="num del"><span class="sr-only">0 lines removed</span><span aria-hidden="true">−0</span></span><r-icon name="expand"></r-icon></summary>
+<pre data-diff="tests/worker/lease.test.ts" hidden>
+@@ -0,0 +1,20 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { claimLease, renewLease } from '../../src/worker/lease';
++
++const job = { id: 'job-1' };
++
++test('an expired lease cannot be renewed', async () => {
++  const lease = await claimLease(job, 'worker-a');
++  const late = lease.lease_expires_at + 1;
++  const result = await renewLease(job, 'worker-a', late);
++  assert.deepEqual(result, { renewed: false, reason: 'expired' });
++});
++
++test('only the owner can renew', async () => {
++  await claimLease(job, 'worker-a');
++  const result = await renewLease(job, 'worker-b');
++  assert.equal(result.reason, 'not-owner');
++});
++
++// Clock is injected, so neither test sleeps.
+</pre>
+        </details>
+        <details class="changed">
+          <summary><span class="file-state tone-warning" aria-hidden="true">M</span><span class="row__body"><span class="truncate">worker.md</span><small class="truncate">docs<span class="sr-only">, modified</span></small></span><span class="num add"><span class="sr-only">2 lines added</span><span aria-hidden="true">+2</span></span><span class="num del"><span class="sr-only">0 lines removed</span><span aria-hidden="true">−0</span></span><r-icon name="expand"></r-icon></summary>
+<pre data-diff="docs/worker.md" hidden>
+@@ -21,3 +21,5 @@ Leases
+ A worker owns a job until its lease expires.
+ The heartbeat renews the lease while work continues.
++An expired lease is never renewed. The worker stops, and the job
++goes back to the queue.
+ Leases are stored next to the job record.
+</pre>
+        </details>
+      </section>
+    </div></div>
+  </main>
+</div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -5,12 +5,13 @@ import base64
 import fcntl
 import json
 import os
+import shlex
 from pathlib import Path
 import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from relay_lib import import_workspace as imp, update_workspace as upd
+from relay_lib import import_workspace as imp, update_workspace as upd, vm_profile, guidance
 from relay_lib.transfer_plan import build_plan
 
 
@@ -23,13 +24,15 @@ def main(argv=None):
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--project', required=True)
     parser.add_argument('--file', help='one existing relative file path (required for execution)')
-    parser.add_argument('--vm', default='relay-v0')
+    parser.add_argument('--vm')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--commit')
     parser.add_argument('--expect', metavar='PLAN_ID', help='reject changes since a Git dry run')
     args = parser.parse_args(argv)
+    failed = vm_profile.resolve_args(args)
+    if failed: return failed
     try:
         dest = Path(args.project).expanduser().absolute()
         if dest.is_symlink() or not dest.is_dir() or dest.resolve() != dest: raise ValueError('Project must be an existing canonical directory.')
@@ -83,6 +86,10 @@ def main(argv=None):
             plan = build_plan(pair['entries'], entries, remote['entries'])
             plan.update({'workspace_id':args.workspace, 'destination':str(dest), 'selected_file':path})
             if args.dry_run:
+                plan['resources'] = imp.resource_report(ssh, host, args.workspace)
+                if plan['resources'].get('verdict') == 'insufficient' or plan['resources'].get('watch_verdict') == 'insufficient':
+                    plan.setdefault('blockers', []).append('writer_fence_limits')
+                    plan['transfer_supported'] = False
                 print(json.dumps(plan, ensure_ascii=True, indent=None if args.json else 2)); return 0
             if git != pair['git'] or remote['git'] != pair['git'] or remote['source_path'] != pair['source_path'] or cloud_changes: raise ValueError('CONFLICT: VM workspace differs from the common baseline.')
             if local_changes != {path:'modified'}: raise ValueError('UNSUPPORTED or CONFLICT: exactly the selected existing file must be modified locally.')
@@ -106,7 +113,24 @@ def main(argv=None):
             imp.write_json_atomic(pending, op)
             return finish(op, pending, pairfile, args.json)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return imp.fail(args, 'push_failed', str(exc))
+        if str(exc).startswith('UNPAIRED'): return guidance.fail_unpaired(args, str(exc), imp)
+        return imp.fail(args, 'push_failed', str(exc), **push_error_extra(args, exc, Path(args.project).expanduser().absolute()))
+
+
+def push_error_extra(args, exc, dest):
+    """transfer_id, resume command and typed reason/details for a failed push."""
+    transfer = None
+    try:
+        pending = upd.pairing_path(dest).with_suffix('.push-pending.json')
+        if pending.is_file():
+            transfer = json.loads(pending.read_text())['proposed']['transfer_id']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    resume = None
+    if transfer:
+        resume = 'relay push --workspace %s --project %s%s --resume --vm %s' % (
+            args.workspace, shlex.quote(str(dest)), ' --file ' + shlex.quote(args.file) if getattr(args, 'file', None) else '', shlex.quote(args.vm))
+    return imp.error_extra(exc, transfer, resume)
 
 
 def finish(op, pending, pairfile, as_json):

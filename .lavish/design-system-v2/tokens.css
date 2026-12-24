@@ -1,0 +1,77 @@
+/* Relay Design System v2: tokens. Values come from the spec, section 2. */
+:root {
+  color-scheme: dark;
+
+  /* Colour */
+  --bg: #0D1118;             /* app canvas */
+  --surface: #151D28;        /* sheets, composer, elevated controls */
+  --surface-raised: #1B2734; /* hover, grouped detail */
+  --border: #2B3948;         /* single hairline separators */
+  --text: #E9EFF5;
+  --muted: #A4B3C2;
+  --subtle: #7F91A5;         /* timestamps and passive labels only */
+  --accent: #46D5BC;         /* selection, primary action, connection */
+  --accent-ink: #072923;     /* text on solid accent */
+  --success: #69D99E;
+  --warning: #F1BC68;        /* attention, awaiting input */
+  --danger: #FF8690;         /* failed, destructive */
+  --code: #A9D2F8;           /* inline code and paths */
+  --user-message: #1B2A3B;
+  --focus: #69E4D0;
+
+  /* Brand marks (identity, never status) */
+  --brand-relay: var(--accent);
+  --brand-claude: #D97757;
+  --brand-codex: #FFFFFF;
+
+  /* Type */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+  --type-page: 650 22px/28px var(--font-sans);
+  --type-sheet: 600 17px/22px var(--font-sans);
+  --type-title: 650 16px/19px var(--font-sans);
+  --type-prose: 400 16px/25px var(--font-sans);
+  --type-control: 500 14px/20px var(--font-sans);
+  --type-secondary: 400 12px/16px var(--font-sans);
+  --type-context: 400 12px/15px var(--font-sans);
+  --type-code: 400 13px/19px var(--font-mono);
+
+  /* Spacing: 4px base grid */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --inset: var(--space-4);
+
+  /* Shape */
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-sheet: 16px;
+  --radius-pill: 999px;
+  --hairline: 1px solid var(--border);
+  --focus-width: 2px;
+
+  /* Size */
+  --header-height: 56px;
+  --tap: 44px;
+  --row: 48px;
+  --icon: 20px;
+  --icon-small: 18px;
+  --rail-width: 288px;
+  --measure: 760px;
+
+  /* Overlays only */
+  --elevation: 0 8px 24px rgb(0 0 0 / .4);
+  --scrim: rgb(5 8 12 / .4);
+
+  /* Motion */
+  --fast: 120ms;
+  --base: 160ms;
+}
+
+@media (max-width: 359px) {
+  :root { --inset: var(--space-3); }
+}

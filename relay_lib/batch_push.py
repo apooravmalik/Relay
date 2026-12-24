@@ -10,7 +10,7 @@ import subprocess
 import sys
 import uuid
 
-from relay_lib import import_workspace as imp, update_workspace as upd
+from relay_lib import import_workspace as imp, update_workspace as upd, vm_profile, guidance
 from relay_lib.stream_staging import stage_file, StagingError
 from relay_lib.transfer_plan import build_plan
 
@@ -18,7 +18,7 @@ from relay_lib.transfer_plan import build_plan
 def main(argv):
     parser = argparse.ArgumentParser(prog='relay push')
     parser.add_argument('--workspace', required=True); parser.add_argument('--project', required=True)
-    parser.add_argument('--vm', default='relay-v0'); parser.add_argument('--json', action='store_true')
+    parser.add_argument('--vm'); parser.add_argument('--json', action='store_true')
     parser.add_argument('--commit')
     parser.add_argument('--expect', metavar='PLAN_ID', help='reject changes since a Git dry run')
     recovery = parser.add_mutually_exclusive_group()
@@ -28,6 +28,8 @@ def main(argv):
     args = parser.parse_args(argv)
     if (args.commit or args.expect) and (args.resume or args.inspect or args.rollback):
         parser.error('Recovery uses the original preview and commit selection')
+    failed = vm_profile.resolve_args(args)
+    if failed: return failed
     try:
         dest = Path(args.project).expanduser().absolute()
         if dest.is_symlink() or not dest.is_dir() or dest.resolve() != dest: raise ValueError('Project must be an existing canonical directory.')
@@ -89,7 +91,9 @@ def main(argv):
             imp.write_json_atomic(pending, op)
             return finish(op, pending, pairfile, args.json)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        return imp.fail(args, 'push_failed', str(exc))
+        if str(exc).startswith('UNPAIRED'): return guidance.fail_unpaired(args, str(exc), imp)
+        from relay_lib import plain_push
+        return imp.fail(args, 'push_failed', str(exc), **plain_push.push_error_extra(args, exc, Path(args.project).expanduser().absolute()))
 
 
 def recover_push(args, destination, pending):

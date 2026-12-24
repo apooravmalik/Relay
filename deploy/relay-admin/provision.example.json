@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "slot": 1,
+  "release": {
+    "dir": "releases/d26db2e",
+    "label": "d26db2e",
+    "tree_sha256": "REPLACE-with-the-verified-tree-digest-or-remove-when-the-release-has-release-manifest.json"
+  },
+  "limits": {"vcpu": 1, "guest_mem_mib": 1024, "unit_mem_max_mib": 1450, "cpu_quota_pct": 100, "tasks_max": 256, "disk_mib": 8192, "runtime_sec": 3600},
+  "reserve": {"host_mem_mib": 700, "host_disk_mib": 8192, "max_guests": 2, "max_load1": 1.5},
+  "egress": {
+    "allowlist": "/usr/local/lib/relay-egress/allowlist.txt",
+    "allowlist_sha256": "REPLACE-with-sha256-of-the-reviewed-allowlist",
+    "core_socket": "/run/relay-egress/core.sock",
+    "core_proxy_sha256": "REPLACE-with-sha256-of-the-installed-core-proxy.mjs-or-remove"
+  },
+  "host": {
+    "firecracker_sha256": "REPLACE-with-the-upstream-published-sha256",
+    "jailer_sha256": "REPLACE-with-the-upstream-published-sha256",
+    "kernel_sha256": "REPLACE-with-the-sha256-recorded-at-install-time",
+    "os": ["ubuntu 24.04"],
+    "min_kernel": "5.10",
+    "min_node": 20,
+    "min_python": "3.10"
+  },
+  "tailscale": {"min_version": "1.80.0"},
+  "secrets": {
+    "key_record": ".in/access-key.record",
+    "ssh_pubkey": ".in/ssh.pub",
+    "authkey": ".in/relay-tailscale-authkey.txt"
+  },
+  "health_timeout_sec": 240
+}

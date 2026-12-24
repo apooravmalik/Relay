@@ -177,7 +177,16 @@ try {
   const ack = await helper(child, 'batch_apply', request);
   assert.deepEqual(ack.result.checkpoint, proposed, JSON.stringify(ack.result));
   assert.equal(await readFile(file, 'utf8'), content);
-  assert.equal(await readFile(path.join(ack.result.recovery_path, 'previous', 'file'), 'utf8'), 'original');
+  // Retained previous files are an encrypted artifact; decrypt it with this fixture's HOME store.
+  const scratch = await mkdtemp(path.join(directory, 'decrypted-'));
+  const decrypt = spawn('python3', ['-c',
+    'import sys; from pathlib import Path; from relay_lib import artifacts; print(artifacts.decrypt_archive(Path(sys.argv[1]), artifacts.ArtifactStore(), Path(sys.argv[2])))',
+    ack.result.recovery_path, scratch], { cwd: fileURLToPath(new URL('../..', import.meta.url)), env });
+  let decrypted = '';
+  decrypt.stdout.on('data', (chunk) => { decrypted += chunk; });
+  const [decryptCode] = await once(decrypt, 'close');
+  assert.equal(decryptCode, 0);
+  assert.equal(await readFile(path.join(decrypted.trim(), 'file'), 'utf8'), 'original');
 
   assert.equal((await send(parentPage, 'parent task after acknowledgment')).status(), 202);
   await working(parentPage);

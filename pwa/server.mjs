@@ -32,6 +32,10 @@ import { hiddenThreadIds, hideThread } from './lib/preferences.mjs';
 import { openPreview, stopPreview, assertPreviewAvailable } from './lib/previews.mjs';
 import { CodexLogin, CodexLoginError } from './lib/codex-login.mjs';
 import { ACCESS_KEY_OWNER, LOGIN_PATHS, createAccessKeyAuth } from './lib/access-key.mjs';
+import { ProviderRegistry } from './lib/providers/index.mjs';
+import { createCodexProvider } from './lib/providers/codex.mjs';
+import { createClaudeProvider } from './lib/providers/claude.mjs';
+import { ProviderError } from './lib/providers/errors.mjs';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 const publicDirectory = path.join(currentDirectory, 'public');
@@ -41,6 +45,8 @@ const contentTypes = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 const securityHeaders = {
@@ -60,8 +66,8 @@ function writeJson(response, statusCode, body, headers = {}) {
   response.end(JSON.stringify(body));
 }
 
-function writeError(response, statusCode, error, headers) {
-  writeJson(response, statusCode, { error }, headers);
+function writeError(response, statusCode, error, headers, code) {
+  writeJson(response, statusCode, code ? { error, code } : { error }, headers);
 }
 
 function staticPath(pathname) {
@@ -192,12 +198,21 @@ function sseEvent(response, type, data) {
 }
 
 function appError(error) {
-  if (error instanceof SessionError || error instanceof CodexLoginError) return [error.status, error.message];
-  if (error.code?.includes('SQLITE')) return [503, 'Session storage is unavailable. Workspace execution remains protected.'];
-  if (error.code === 'WORKSPACE_BUSY') return [409, error.message];
-  if (error instanceof CodexAppServerError && ['ACTIVE_WRITER', 'NO_ACTIVE_TURN'].includes(error.code)) return [409, error.message];
-  if (error instanceof CodexAppServerError) return [502, error.message];
+  if (error instanceof SessionError) return [error.status, error.message, error.code];
+  if (error instanceof CodexLoginError) return [error.status, error.message];
+  if (error instanceof ProviderError) return [error.status, error.message, error.code];
+  if (typeof error.code === 'string' && error.code.includes('SQLITE')) return [503, 'Session storage is unavailable. Workspace execution remains protected.', 'STORAGE_UNAVAILABLE'];
+  if (error.code === 'WORKSPACE_BUSY') return [409, error.message, 'WORKSPACE_BUSY'];
+  if (error instanceof CodexAppServerError && ['ACTIVE_WRITER', 'NO_ACTIVE_TURN'].includes(error.code)) return [409, error.message, error.code];
+  if (error instanceof CodexAppServerError) return [502, error.message, 'PROVIDER_ERROR'];
   return [400, error.message || 'Request could not be completed.'];
+}
+
+function providerQuery(url) {
+  const value = url.searchParams.get('provider');
+  if (value === null || value === '') return null;
+  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(value)) throw new SessionError('Unsupported provider.', 400, 'UNSUPPORTED_PROVIDER');
+  return value;
 }
 
 async function streamSession(manager, owner, workspaceId, id, after, response, legacy = false) {
@@ -280,15 +295,24 @@ export function createRelayServer(dependencies = {}) {
     throw new Error('RELAY_ALLOWED_TAILSCALE_LOGIN is required unless RELAY_ALLOW_LOCAL_DEV=1.');
   }
 
+  const providers = new ProviderRegistry({
+    codex: dependencies.providers?.codex ?? createCodexProvider({
+      run: (input) => input.threadId ? options.streamTurn(input) : options.streamNewTurn(input),
+      interrupt: options.interruptTurn,
+      validateThread: options.readConversation,
+      validateInput: async (input) => options.validateModelSelection(await options.listModels(), input),
+      listModels: options.listModels,
+      login: options.codexLogin,
+    }),
+    // Constructing the Claude adapter starts no process. It probes only on demand.
+    claude: dependencies.providers?.claude ?? createClaudeProvider(),
+  });
   const sessions = dependencies.sessions ?? new SessionManager({
     ...dependencies.sessionOptions,
-    run: (input) => input.threadId ? options.streamTurn(input) : options.streamNewTurn(input),
-    interrupt: options.interruptTurn,
+    providers: providers.providers,
     openPreview: options.openPreview,
     stopPreview: options.stopPreview,
     checkPreview: dependencies.assertPreviewAvailable ?? assertPreviewAvailable,
-    validateThread: options.readConversation,
-    validateInput: async (input) => options.validateModelSelection(await options.listModels(), input),
   });
   const server = createServer(async (request, response) => {
     let login;
@@ -330,6 +354,19 @@ export function createRelayServer(dependencies = {}) {
       if (url.pathname === '/api/codex/logout' && request.method === 'POST') return writeJson(response, 200, await options.codexLogin.logout());
       if (request.method === 'GET' && url.pathname === '/api/codex/models') {
         return writeJson(response, 200, { models: await options.listModels() });
+      }
+      if (request.method === 'GET' && url.pathname === '/api/providers') {
+        return writeJson(response, 200, { providers: await providers.describeAll() });
+      }
+      if (parts[1] === 'providers' && parts[2]) {
+        const provider = providers.get(parts[2]);
+        if (request.method === 'GET' && parts.length === 4 && parts[3] === 'models') return writeJson(response, 200, { models: await provider.models() });
+        if (parts[3] === 'login' && provider.login) {
+          if (parts.length === 4 && request.method === 'GET') return writeJson(response, 200, await provider.login.status());
+          if (parts.length === 4 && request.method === 'POST') { providers.invalidate(); return writeJson(response, provider.login.startStatusCode || 200, await provider.login.start()); }
+          if (parts.length === 5 && parts[4] === 'cancel' && request.method === 'POST') { providers.invalidate(); return writeJson(response, 200, await provider.login.cancel()); }
+        }
+        return writeError(response, 404, 'Not found.');
       }
       if (request.method === 'POST' && url.pathname === '/api/projects') {
         const body = await requestBody(request);
@@ -404,9 +441,15 @@ export function createRelayServer(dependencies = {}) {
       }
       if (suffix[0] !== 'conversations') return writeError(response, 404, 'Not found.');
 
+      const requestedProvider = providerQuery(url);
+      if (requestedProvider) providers.get(requestedProvider);
       if (request.method === 'GET' && suffix.length === 1) {
         const hidden = await options.hiddenThreadIds(login);
-        const conversations = (await options.listConversations(workspace.path)).filter((conversation) => !hidden.has(conversation.id));
+        const provider = requestedProvider || 'codex';
+        let listed;
+        if (providers.get(provider).historySource === 'relay') { await sessions.ensure(); listed = sessions.store.conversations(login, workspace.id, provider); }
+        else listed = (await options.listConversations(workspace.path)).map((conversation) => ({ ...conversation, provider }));
+        const conversations = listed.filter((conversation) => !hidden.has(conversation.id));
         return writeJson(response, 200, { conversations });
       }
       if (request.method === 'POST' && suffix.length === 2 && suffix[1] === 'turns') {
@@ -416,11 +459,20 @@ export function createRelayServer(dependencies = {}) {
 
       const threadId = suffix[1];
       if (!threadId) return writeError(response, 404, 'Not found.');
+      // A conversation Relay knows came from a relay-history provider is served from
+      // Relay's own events, even when an old client omits ?provider=.
+      let conversationProvider = requestedProvider;
+      if (!conversationProvider && suffix.length === 2) {
+        // Codex history must stay readable even when session storage needs recovery.
+        try { await sessions.ensure(); conversationProvider = sessions.store.conversationProvider(login, workspace.id, threadId); } catch { conversationProvider = null; }
+      }
+      const relayHistory = Boolean(conversationProvider) && providers.get(conversationProvider).historySource === 'relay';
       if (request.method === 'GET' && suffix.length === 2) {
+        if (relayHistory) return writeJson(response, 200, sessions.store.conversationHistory(login, workspace.id, conversationProvider, threadId));
         return writeJson(response, 200, await options.readConversation(workspace.path, threadId));
       }
       if (request.method === 'DELETE' && suffix.length === 2) {
-        const conversations = await options.listConversations(workspace.path);
+        const conversations = relayHistory ? sessions.store.conversations(login, workspace.id, conversationProvider) : await options.listConversations(workspace.path);
         if (!conversations.some((conversation) => conversation.id === threadId)) return writeError(response, 404, 'Conversation not found.');
         await options.hideThread(login, threadId);
         response.writeHead(204, securityHeaders);
@@ -439,9 +491,9 @@ export function createRelayServer(dependencies = {}) {
       }
       return writeError(response, 404, 'Not found.');
     } catch (error) {
-      const [status, message] = appError(error);
+      const [status, message, code] = appError(error);
       if (response.headersSent) return response.end();
-      return writeError(response, status, message);
+      return writeError(response, status, message, undefined, code);
     }
   });
   server.sessions = sessions;

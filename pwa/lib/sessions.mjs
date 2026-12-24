@@ -4,12 +4,20 @@ import path from 'node:path';
 import { directoryIdentity, SessionError, SessionStore, terminalStates } from './session-store.mjs';
 import { acquireLock, bootId, ExecutionScopes } from './execution-scope.mjs';
 import { assertTransferIdle } from './transfer-readiness.mjs';
+import { ProviderError } from './providers/errors.mjs';
 
 export class SessionManager extends EventEmitter {
-  constructor({ stateDirectory = process.env.RELAY_CONTROLLER_STATE_DIR || path.join(homedir(), '.relay-v0/controller'), scopes = new ExecutionScopes(), run, interrupt, openPreview, stopPreview, checkPreview = async () => {}, validateThread = async () => {}, validateInput = async () => {}, now, storeOptions } = {}) {
+  constructor({ stateDirectory = process.env.RELAY_CONTROLLER_STATE_DIR || path.join(homedir(), '.relay-v0/controller'), scopes = new ExecutionScopes(), run, interrupt, openPreview, stopPreview, checkPreview = async () => {}, validateThread = async () => {}, validateInput = async () => {}, providers = {}, now, storeOptions } = {}) {
     super();
     this.directory = stateDirectory; this.scopes = scopes; this.run = run; this.interrupt = interrupt;
     this.validateThread = validateThread; this.validateInput = validateInput; this.active = new Map(); this.starting = new Map(); this.fatal = false;
+    // Codex remains the default provider. Its functions may come from the legacy
+    // run/interrupt/validate* options, which existing callers and tests use.
+    this.providers = {
+      codex: { id: 'codex', label: 'Codex', requiresKnownSession: false, run: (input) => this.run(input), interrupt: (details) => this.interrupt(details),
+        validateThread: (cwd, threadId) => this.validateThread(cwd, threadId), validateInput: (input) => this.validateInput(input) },
+      ...providers,
+    };
     this.openPreview = openPreview; this.stopPreview = stopPreview; this.checkPreview = checkPreview;
     this.ready = this.initialize(now, storeOptions);
     // The HTTP layer can return a sanitized 503 if initialization fails.
@@ -58,15 +66,24 @@ export class SessionManager extends EventEmitter {
     this.starting.set(key, work);
     try { return await work; } finally { this.starting.delete(key); }
   }
+  provider(id) {
+    const provider = Object.hasOwn(this.providers, id) ? this.providers[id] : null;
+    if (!provider) throw new SessionError('Unsupported provider.', 400, 'UNSUPPORTED_PROVIDER');
+    return provider;
+  }
   async startOnce(owner, workspace, body) {
     await this.ensure();
     if (this.draining) throw new SessionError('Controller is draining for shutdown. No new task was started.', 503);
     const { input, digest } = SessionStore.request(body);
     const existing = this.store.prior(owner, workspace.id, body.idempotencyKey, digest);
     if (existing) return existing;
+    const provider = this.provider(input.provider);
     const workspaceIdentity = directoryIdentity(workspace.path);
-    if (input.threadId) await this.validateThread(workspace.path, input.threadId);
-    await this.validateInput(input);
+    if (input.threadId) {
+      this.store.assertConversation(owner, workspace.id, input.provider, input.threadId, { requireKnown: Boolean(provider.requiresKnownSession) });
+      await provider.validateThread?.(workspace.path, input.threadId);
+    }
+    await provider.validateInput?.(input);
     await this.scopes.available();
     const lockDirectory = path.join(this.directory, 'handoff-locks');
     // Serialize reservation with compatible SSH helpers until the durable guard
@@ -86,7 +103,7 @@ export class SessionManager extends EventEmitter {
       if (!reservation.created) { await lock.release(); return reservation.session; }
     } catch (error) { await lock?.release(); throw error; }
     finally { await gate.release(); }
-    const active = { lock, scope: null, threadId: input.threadId, turnId: null, cancelTimer: null, previewControllers: new Map() };
+    const active = { lock, provider, scope: null, threadId: input.threadId, turnId: null, cancelTimer: null, previewControllers: new Map() };
     this.active.set(reservation.session.id, active);
     active.watchdog = setInterval(async () => {
       if (active.finishing || active.checkingLock || (active.lock.alive() && this.singleton.alive())) return;
@@ -107,9 +124,9 @@ export class SessionManager extends EventEmitter {
     const execution = this.active.get(id);
     if (!execution?.lock.alive() || !this.singleton.alive()) throw new SessionError('Execution lock ownership was lost.');
     const { type, ...data } = event;
-    if (type === 'conversation') this.store.update(id, { thread_id: event.conversation.id });
+    if (type === 'conversation') this.store.update(id, { thread_id: event.conversation.id, provider_session_id: event.conversation.id });
     if (type === 'turn') {
-      this.store.update(id, { thread_id: event.threadId, turn_id: event.turnId });
+      this.store.update(id, { thread_id: event.threadId, provider_session_id: event.threadId, turn_id: event.turnId });
       const active = this.active.get(id); active.threadId = event.threadId; active.turnId = event.turnId;
       if (this.store.raw(id).state === 'STARTING') this.store.transition(id, 'RUNNING');
       if (this.store.raw(id).state === 'CANCEL_REQUESTED') void this.sendInterrupt(id);
@@ -127,7 +144,7 @@ export class SessionManager extends EventEmitter {
         if (!active.lock.alive()) throw new SessionError('Execution lock was lost before start.');
         if (this.store.raw(id).state === 'CANCEL_REQUESTED') { outcome = 'INTERRUPTED'; }
         else {
-          const result = await this.run({ cwd: workspace.path, ...input, spawnOptions: {
+          const result = await active.provider.run({ cwd: workspace.path, ...input, spawnOptions: {
             ...this.scopes.spawnOptions(active.scope),
             onInitialized: () => { active.scope.armed = true; this.store.update(id, { scope: JSON.stringify(active.scope) }); },
           }, onEvent: (event) => this.event(id, event) });
@@ -137,7 +154,7 @@ export class SessionManager extends EventEmitter {
     } catch (error) {
       active.unconfirmedChild = Boolean(error.executionUncertain);
       if (this.store.raw(id)?.state === 'CANCEL_REQUESTED') outcome = 'INTERRUPTED';
-      reason = error instanceof SessionError ? error.message : 'Codex execution failed. Inspect the saved conversation and session status.';
+      reason = error instanceof SessionError || error instanceof ProviderError ? error.message : `${active.provider.label || 'Provider'} execution failed. Inspect the saved conversation and session status.`;
     }
     try {
       active.finishing = true;
@@ -168,7 +185,7 @@ export class SessionManager extends EventEmitter {
     const active = this.active.get(id);
     if (!active?.turnId || active.interruptSent) return;
     active.interruptSent = true;
-    try { await this.interrupt({ cwd: this.store.raw(id).workspace_path, threadId: active.threadId }); }
+    try { await active.provider.interrupt({ cwd: this.store.raw(id).workspace_path, threadId: active.threadId }); }
     catch { active.interruptSent = false; }
   }
   async preview(owner, workspaceId, id, port) {

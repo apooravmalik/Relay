@@ -61,9 +61,10 @@ import os, shlex, subprocess, sys
 args = sys.argv[1:]
 host, *command = args
 prefix = shlex.join(['env', {('HOME=' + root + '/home')!r}, {('RELAY_WORKSPACE_ROOTS=' + source)!r}])
-command = prefix + ' ' + (command[0] if len(command) == 1 else shlex.join(command))
+inner = command[0] if len(command) == 1 else shlex.join(command)
+command = prefix + ' /bin/sh -c ' + shlex.quote(inner)  # env cannot run a shell compound
 invocation = ['ssh', '-F', {str(config)!r}, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', host, command]
-if os.environ.get('RELAY_DROP_ACK') and command.endswith(' git_ack_push'):
+if os.environ.get('RELAY_DROP_ACK') and ' git_ack_push' in inner:
     result = subprocess.run(invocation, executable='/usr/bin/ssh', stdout=subprocess.DEVNULL)
     sys.exit(result.returncode or 255)
 os.execv('/usr/bin/ssh', invocation)
@@ -79,10 +80,11 @@ if os.environ.get('RELAY_INTERRUPT_RSYNC'):
 os.execv(args[0], args)
 """)
             rsync_wrapper.chmod(0o700)
-            env = {**os.environ, 'HOME': str(local_home), 'PATH': str(binary) + os.pathsep + os.environ['PATH']}
+            env = {**os.environ, 'RELAY_VM': 'relay-v0', 'HOME': str(local_home), 'PATH': str(binary) + os.pathsep + os.environ['PATH']}
 
             def relay(command, *options, exit_code=0):
-                invocation = [str(RELAY), command, '--vm', VM, '--workspace', workspace, '--json', *options]
+                invocation = [str(RELAY), command, '--vm', VM, '--workspace', workspace, '--json', *options,
+                              *(['--include-secrets'] if command in ('pull', 'push') else [])]
                 result = subprocess.run(invocation, env=env, capture_output=True, text=True, timeout=120)
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
                 self.assertNotIn('TOKEN=', result.stdout)
@@ -171,6 +173,18 @@ os.execv(args[0], args)
             local_git('-c', 'user.name=Relay Fixture', '-c', 'user.email=fixture@example.invalid',
                       'commit', '-qm', 'approved fixture commit')
             commit = local_git('rev-parse', 'HEAD')
+            dry = relay('push', '--project', str(project), '--dry-run')
+            self.assertEqual(dry['approval']['commit'], commit)
+            self.assertTrue(dry['approval']['commit_required'])
+            self.assertFalse(dry['approval']['commit_approved'])
+            self.assertEqual(dry['approval']['destination']['vm'], VM)
+            self.assertIn('--commit ' + commit, dry['next_command'])
+            self.assertIn('--expect ' + dry['plan_id'], dry['next_command'])
+            (project / 'stale-probe.txt').write_text('changed after the dry run')
+            stale = relay('push', '--project', str(project), '--commit', commit, '--expect', dry['plan_id'], exit_code=1)
+            self.assertIn('STALE_PREVIEW', stale['message'])
+            self.assertIn('file set on this computer', stale['message'])
+            (project / 'stale-probe.txt').unlink()
             self.assertIn('COMMIT_APPROVAL_REQUIRED', relay('push', '--project', str(project), exit_code=1)['message'])
             env['RELAY_DROP_ACK'] = '1'
             lost = relay('push', '--project', str(project), '--commit', commit, exit_code=1)

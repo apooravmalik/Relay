@@ -51,7 +51,11 @@ async function identity(pid) {
 try {
   const first = await start(0); controller = first.child; const base = `http://127.0.0.1:${first.port}`;
   browser = await chromium.launch({ headless: true, ...(process.env.RELAY_E2E_BROWSER_EXECUTABLE ? { executablePath: process.env.RELAY_E2E_BROWSER_EXECUTABLE } : {}), args: ['--no-sandbox'] });
-  context = await browser.newContext({ viewport: { width: 390, height: 844 } }); let page = await context.newPage();
+  context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  // The run is injected, but provider status would come from the real CLIs in this empty HOME (signed out),
+  // which rightly blocks sending. Answer as a Codex-only controller so the case is about the crash alone.
+  await context.route('**/api/providers', (route) => route.fulfill({ status: 404, json: { error: 'Not found.' } }));
+  let page = await context.newPage();
   await page.goto(base); await page.getByRole('button', { name: 'Open workspace' }).click(); await page.locator('#new-chat').click();
   await page.locator('#prompt').fill(`start crash fixture ${'long message '.repeat(80)}`); await page.getByRole('button', { name: 'Send message' }).click();
   await page.locator('#chat-status').filter({ hasText: 'Working on VM' }).waitFor({ timeout });

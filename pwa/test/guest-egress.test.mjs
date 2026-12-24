@@ -141,12 +141,15 @@ test('address parsing rejects malformed input (denied as unparseable)', () => {
 // ---------------------------------------------------------------------------
 // Allowlist
 
-test('default allowlist contains exactly the discovery entries', () => {
+test('default allowlist contains exactly the reviewed entries', () => {
   const list = loadAllowlist(DEFAULT_ALLOWLIST_FILE);
   assert.deepEqual([...list.exact.entries()], [
     ['auth.openai.com', 'codex'],
     ['chatgpt.com', 'codex'],
     ['api.openai.com', 'codex'],
+    ['api.anthropic.com', 'claude'],
+    ['platform.claude.com', 'claude'],
+    ['claude.ai', 'claude'],
     ['controlplane.tailscale.com', 'tailscale'],
     ['login.tailscale.com', 'tailscale'],
     ['acme-v02.api.letsencrypt.org', 'tailscale'],
@@ -167,6 +170,17 @@ test('allowlist exact match and anchored regex', () => {
   assert.throws(() => parseAllowlist('Example.com'), /lowercase hostname/);
   assert.throws(() => parseAllowlist('*.example.com'), /lowercase hostname/);
   assert.equal(matchAllowlist(parseAllowlist('example.com'), 'example.com'), 'default');
+});
+
+test('claude provider hosts are exact matches; browser-only, updater and package hosts stay denied', () => {
+  const list = loadAllowlist();
+  for (const host of ['api.anthropic.com', 'platform.claude.com', 'claude.ai']) assert.equal(matchAllowlist(list, host), 'claude', host);
+  // Sign-in pages run in the tester's own browser, not in the guest; updates come from image rebuilds; package
+  // registries and code hosts would be a general download/exfiltration channel.
+  for (const host of ['anthropic.com', 'www.anthropic.com', 'evil.claude.ai', 'claude.ai.evil.net', 'api.anthropic.com.evil.net', 'claude.com', 'sso.claude.com',
+    'downloads.claude.ai', 'mcp-proxy.anthropic.com', 'statsig.anthropic.com', 'registry.npmjs.org', 'github.com', 'storage.googleapis.com', 'hcaptcha.com']) {
+    assert.equal(matchAllowlist(list, host), null, host);
+  }
 });
 
 // ---------------------------------------------------------------------------

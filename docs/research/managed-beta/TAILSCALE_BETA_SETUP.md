@@ -2,6 +2,10 @@
 
 Operator runbook for the managed beta (Firecracker guests, [ADR 0001](../../architecture/0001-firecracker-guest-runtime.md)). Goal: **the tester provides only an access key; the operator side does everything else.** Every command is recorded here so it can become the onboarding script. Mark each step in the friction table at the bottom as you run it.
 
+For the current versioned live sequence (`relay-admin` egress, provisioning, revocation and
+destruction) and the tester procedure, use [OPERATOR_RUNBOOK](../../sprint/OPERATOR_RUNBOOK.md).
+This page keeps the tailnet setup (§1-3) and the December run logs.
+
 Status: **guest join run on 10 Dec 2026 (steps §4 only; §5–§8 pending).** Commands marked *(unverified)* have not been tried in this repo's setup. Nothing here contains a secret: keys are read from files or the environment, never pasted into history.
 
 ## 0. Design in one picture
@@ -137,6 +141,12 @@ From the guest (via the one-shot unit or results disk), all must **fail**:
 From a tester identity: can open only their own guest's PWA and port 2222; cannot see other guests in `tailscale status`.
 
 ## 8. Teardown (per guest)
+
+The full revocation order is in [OPERATOR_RUNBOOK §I-J](../../sprint/OPERATOR_RUNBOOK.md#i-revoke-a-tester-not-run):
+1. Remove the share or invite and the ACL rule.
+2. Delete the node.
+3. Revoke unused keys.
+4. Run `relay-admin stop`, then `relay-admin destroy --release-slot`.
 
 ```bash
 # guest: tailscale logout   (before shutdown; via the one-shot unit)

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0D1118">
+<title>Question · Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+</head>
+<body>
+<div class="app app--rail">
+  <div data-part="rail" data-view="chat" data-run="waiting"></div>
+  <main class="main">
+    <div data-part="chat-header" data-attention="question"></div>
+    <div data-part="timeline" data-marker="question"></div>
+    <div class="dock-area">
+      <div data-part="composer" data-placeholder="Message Claude" data-model="Sonnet · High"></div>
+      <form class="dock" data-dock="question" aria-labelledby="question-title">
+        <div class="dock__head"><r-icon class="tone-accent" name="question"></r-icon><h2 id="question-title" tabindex="-1">Decision needed</h2>
+          <button class="icon-button" type="button" data-minimise aria-label="Minimise without answering"><r-icon name="close"></r-icon></button></div>
+        <fieldset class="stack">
+          <legend class="dock__prompt" style="margin-bottom:12px">How should an expired lease be handled?</legend>
+          <div class="options">
+            <label class="option"><input type="radio" name="answer" value="Reject the renewal" checked><span class="option__body">Reject the renewal<small>Keep current behavior and block the extension.</small><em>Recommended</em></span></label>
+            <label class="option"><input type="radio" name="answer" value="Reacquire a new lease"><span class="option__body">Reacquire a new lease<small>Request a new lease and continue the worker.</small></span></label>
+            <label class="option"><input type="radio" name="answer" value="custom"><span class="option__body">Custom answer<small>Provide a custom approach or additional context.</small></span></label>
+            <label class="field" data-custom hidden><span class="sr-only">Your answer</span><textarea rows="2" placeholder="Describe what should happen"></textarea></label>
+          </div>
+        </fieldset>
+        <div class="button-row"><button class="button button--primary" style="flex:2" type="submit" data-answer>Send answer</button><button class="button button--quiet" type="button" data-skip>Skip</button></div>
+      </form>
+    </div>
+  </main>
+</div>
+<div data-part="chat-overlays"></div>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Create a pinned SSH Host block for a Relay guest, only after consent."""
+"""Create a pinned SSH Host block for a Relay guest, only after consent.
+
+Also upgrades, rolls back or reports the guest's installed handoff helper
+(--upgrade-helper RELEASE_DIR, --rollback-helper, --helper-status).
+"""
 import argparse
 import base64
 import fnmatch
 import glob
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 MARKER = '# relay setup-host'
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
@@ -148,7 +155,9 @@ def write_private(path, data, mode=0o600):
 def build_parser():
     parser = argparse.ArgumentParser(prog='relay setup-host', description=(
         'Add a pinned SSH Host block for a Relay guest. Default is a dry run: nothing is written unless you answer "yes" '
-        'at the prompt, or pass --yes when stdin is not a terminal. The fingerprint must come from the operator, not from this host.'))
+        'at the prompt, or pass --yes when stdin is not a terminal. The fingerprint must come from the operator, not from this host.'),
+        epilog=('Guest helper: relay setup-host [--vm ALIAS] --helper-status | --upgrade-helper RELEASE_DIR | --rollback-helper '
+                '[--yes] [--json] (see relay setup-host --helper-status --help).'))
     parser.add_argument('--vm', required=True, metavar='ALIAS', help='SSH alias to create (used later as --vm)')
     parser.add_argument('--host', required=True, help='guest host name or address')
     parser.add_argument('--port', required=True, type=int, help='guest SSH port')
@@ -159,12 +168,140 @@ def build_parser():
     return parser
 
 
+HELPER_FLAGS = ('--upgrade-helper', '--rollback-helper', '--helper-status')
+HELPER_TIMEOUT = 900
+
+
+def build_helper_parser():
+    parser = argparse.ArgumentParser(prog='relay setup-host', description=(
+        'Manage the handoff helper installed on a Relay guest (~/.relay-v0/bin/relay-handoff, or RELAY_REMOTE_HELPER). '
+        'An upgrade verifies the release (identity, protocol, manifest digests, selftest), refuses while a transfer is '
+        'running, switches the link with an atomic rename and keeps the previous target for --rollback-helper. '
+        'Default is a dry run: nothing changes unless you answer "yes", or pass --yes when stdin is not a terminal.'))
+    parser.add_argument('--vm', metavar='ALIAS', help='SSH alias of the guest (default: the resolved Relay VM)')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--upgrade-helper', metavar='RELEASE_DIR', help='absolute path of a Relay release on the guest')
+    action.add_argument('--rollback-helper', action='store_true', help='switch back to the previous helper release')
+    action.add_argument('--helper-status', action='store_true', help='show the installed helper, its identity and candidate releases')
+    parser.add_argument('--releases', metavar='DIR', help='with --helper-status: directory on the guest that holds releases')
+    parser.add_argument('--yes', action='store_true', help='apply without a prompt (only when stdin is not a terminal)')
+    parser.add_argument('--json', action='store_true', help='print the result as JSON')
+    return parser
+
+
+def _run_release_tool(vm, *arguments):
+    from relay_lib import import_workspace
+    ssh, host = import_workspace.ssh_command(vm)
+    command = import_workspace.release_tool_command(*arguments, '--json', *import_workspace.helper_link_arguments())
+    try:
+        done = subprocess.run([*ssh, host, command], stdin=subprocess.DEVNULL, capture_output=True, timeout=HELPER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {'schema_version': 1, 'error': 'timeout', 'message': 'The guest did not finish within %d seconds.' % HELPER_TIMEOUT}
+    try:
+        data = json.loads(done.stdout)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return {'schema_version': 1, 'error': 'helper_release_failed',
+                'message': 'No JSON reply from the guest (ssh exit %d); check connectivity and python3 on the guest.' % done.returncode}
+    return data
+
+
+def _describe_helper(result, say):
+    if 'error' in result:
+        say('relay: %s: %s' % (result['error'], result.get('message', '')))
+        return
+    if 'kind' in result:  # status
+        say('Helper link: %s (%s)' % (result['link'], result['kind']))
+        if result.get('target'): say('  target:   %s' % result['target'])
+        identity = result.get('identity') or {}
+        if identity:
+            say('  identity: version %s, protocol %s, git %s, integrity %s' % (
+                identity.get('helper_version'), identity.get('helper_protocol'), (identity.get('git_sha') or 'unknown')[:12],
+                identity.get('integrity')))
+        say('  previous: %s' % (result.get('previous') or 'none'))
+        say('  this CLI needs helper protocol %s or newer' % result.get('min_helper_protocol'))
+        for item in result.get('candidates', []):
+            say('  candidate: %s (protocol %s, version %s%s%s)' % (item['release'], item.get('helper_protocol'), item.get('helper_version'),
+                                                               ', manifest' if item.get('manifest') else '', ', current' if item.get('current') else ''))
+        if result.get('active_transfers'):
+            say('  active transfers: %s' % ', '.join(result['active_transfers']))
+        return
+    say('%s: %s' % (result.get('status'), result.get('link')))
+    say('  from: %s' % (result.get('from') or 'none'))
+    say('  to:   %s' % result.get('to'))
+    identity = result.get('identity') or {}
+    if identity:
+        say('  release: version %s, protocol %s, git %s, integrity %s' % (
+            identity.get('helper_version'), identity.get('helper_protocol'), (identity.get('git_sha') or 'unknown')[:12], identity.get('integrity')))
+    if result.get('selftest'):
+        say('  selftest: ' + ', '.join('%s %s' % item for item in sorted(result['selftest'].items())))
+    for warning in result.get('warnings') or []:
+        say('  note: ' + warning)
+    if result.get('active_transfers'):
+        say('  active transfers now (the switch would refuse): %s' % ', '.join(result['active_transfers']))
+
+
+def helper_main(argv, stdin, out):
+    def say(text=''): print(text, file=out)
+
+    args = build_helper_parser().parse_args(argv)
+    from relay_lib import vm_profile
+    try:
+        vm = vm_profile.resolve_vm(args.vm)
+    except vm_profile.VmProfileError as exc:
+        say(json.dumps(vm_profile.error_payload(exc)) if args.json else 'relay: %s: %s' % (exc.code, exc.message))
+        return 1
+
+    def emit(result):
+        if args.json: say(json.dumps(result, sort_keys=True))
+        else: _describe_helper(result, say)
+        return 1 if 'error' in result else 0
+
+    if args.helper_status:
+        return emit(_run_release_tool(vm, 'status', *(('--releases', args.releases) if args.releases else ())))
+    action = ('upgrade', args.upgrade_helper) if args.upgrade_helper else ('rollback',)
+    plan = _run_release_tool(vm, *action, '--dry-run')
+    if 'error' in plan or plan.get('status') == 'UNCHANGED':
+        return emit(plan)
+    interactive = hasattr(stdin, 'isatty') and stdin.isatty()
+    if interactive and not args.json:
+        _describe_helper(plan, say)
+        say(); out.write('Switch the guest helper now? Type "yes" to continue: '); out.flush()
+        if stdin.readline().strip() != 'yes':
+            say('Cancelled; nothing was changed.'); return 1
+    elif not args.yes:
+        code = emit(plan)
+        if not args.json:
+            say(); say('Dry run: nothing was changed. Re-run with --yes to apply (stdin is not a terminal).')
+        return code
+    return emit(_run_release_tool(vm, *action))
+
+
+def save_default_vm(alias):
+    """Remember a newly verified alias as the default VM unless another working default exists."""
+    from relay_lib import vm_profile
+    try:
+        current = vm_profile.load_default()
+        if current and current != alias and vm_profile.is_configured(current):
+            return 'Default VM stays %s; to use this one by default run: relay vm use %s' % (current, alias)
+        vm_profile.save_default(alias)
+        return 'Saved %s as the default VM (%s).' % (alias, vm_profile.profile_path())
+    except vm_profile.VmProfileError as exc:
+        return 'Not saved as the default VM: %s' % exc.message
+    except OSError as exc:
+        return 'Could not save the default VM profile (%s).' % (exc.strerror or type(exc).__name__)
+
+
 def main(argv=None, stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     out = stdout or sys.stdout
 
     def say(text=''): print(text, file=out)
 
+    words = list(sys.argv[1:] if argv is None else argv)
+    if any(word.split('=', 1)[0] in HELPER_FLAGS for word in words):
+        return helper_main(words, stdin, out)
     args = build_parser().parse_args(argv)
     for value, pattern, label in ((args.vm, NAME_RE, '--vm'), (args.host, HOST_RE, '--host'), (args.user, USER_RE, '--user')):
         if not pattern.match(value):
@@ -239,6 +376,7 @@ def main(argv=None, stdin=None, stdout=None):
     mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600
     write_private(target, updated, mode)
     say('Wrote %s and %s.' % (config, known_hosts))
+    say(save_default_vm(args.vm))
     say('Next: relay preflight --vm %s' % args.vm)
     return 0
 

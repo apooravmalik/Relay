@@ -15,7 +15,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from relay_lib import export_workspace as engine, git_handoff as handoff, import_workspace as imp
-from relay_lib import update_workspace as upd
+from relay_lib import update_workspace as upd, vm_profile
 
 MAX_TEXT = 512 * 1024
 
@@ -521,7 +521,7 @@ def main():
     parser = argparse.ArgumentParser(prog='relay merge')
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--project', required=True)
-    parser.add_argument('--vm', default='relay-v0')
+    parser.add_argument('--vm')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--approve')
     mode.add_argument('--assist')
@@ -535,6 +535,8 @@ def main():
     args = parser.parse_args()
     if args.commit and not args.approve:
         parser.error('--commit requires --approve PLAN_ID')
+    failed = vm_profile.resolve_args(args)
+    if failed: return failed
     try:
         project = Path(args.project).expanduser().resolve(strict=True)
         pairfile = upd.pairing_path(project)

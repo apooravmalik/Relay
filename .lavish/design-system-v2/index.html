@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0D1118">
+<title>Relay Design System v2</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="gallery.css">
+</head>
+<body class="doc">
+<header class="doc__head"><div class="doc__wrap">
+  <p class="brand" style="padding:0"><r-brand name="relay"></r-brand>Relay</p>
+  <h1>Design System v2</h1>
+  <p class="doc__lead">Eighteen working screens for the chat-first redesign. They are static files with local interactions, and nothing connects to a workspace or a provider.</p>
+  <ul class="doc__notes">
+    <li><strong>All data is illustrative.</strong> Workspaces, chats, counts, times and code are invented.</li>
+    <li><strong>Design only, capability-gated</strong> marks screens that depend on provider support Relay hasn’t verified: native questions, approvals, messaging or stopping agents, and usage. Don’t enable them on the strength of these designs.</li>
+    <li><strong>Provider marks are trademarks.</strong> Confirm permission before production use.</li>
+  </ul>
+  <a class="button button--primary" href="showcase.html">Open the component showcase</a>
+</div></header>
+<main class="doc__wrap">
+<section class="doc__section"><h2>Approved concepts</h2><p class="doc__sub">Rebuilt from the six approved mockups, with the written spec deciding where they differ.</p>
+<ul class="gallery">
+  <li class="card">
+    <a class="card__link" href="01-workspaces.html"><span class="phone"><iframe src="01-workspaces.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">01</span> Workspaces</span></a>
+    <p>Search and filters work. Rail layout on desktop.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="02-conversations.html"><span class="phone"><iframe src="02-conversations.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">02</span> Chats</span></a>
+    <p>Provider mark leads each row. Running, waiting and failed have their own shapes.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="03-main-chat.html"><span class="phone"><iframe src="03-main-chat.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">03</span> Main chat</span></a>
+    <p>Scroll up to see the Latest button float over the transcript.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="04-background-agents.html"><span class="phone"><iframe src="04-background-agents.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">04</span> Background agents</span></a>
+    <p>A sheet over the same chat. Draft and scroll position are kept.</p><p class="gated"><r-icon name="info"></r-icon>Design only, capability-gated</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="05-agent-chat.html"><span class="phone"><iframe src="05-agent-chat.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">05</span> Agent chat</span></a>
+    <p>Messages to an agent stop at Queued until the provider confirms more.</p><p class="gated"><r-icon name="info"></r-icon>Design only, capability-gated</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="06-question.html"><span class="phone"><iframe src="06-question.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">06</span> Question</span></a>
+    <p>Replaces the composer. Minimise it, then reopen from the marker or header.</p><p class="gated"><r-icon name="info"></r-icon>Design only, capability-gated</p><p class="card__states"><a href="06-question.html#unanswered">No selection</a></p>
+  </li>
+</ul></section>
+<section class="doc__section"><h2>Further surfaces</h2><p class="doc__sub">Defined by the spec text, with no approved mockup. These need the closest review.</p>
+<ul class="gallery">
+  <li class="card">
+    <a class="card__link" href="07-permission-request.html"><span class="phone"><iframe src="07-permission-request.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">07</span> Permission request</span></a>
+    <p>Exact command, scope, risk and expiry. Never styled as a question.</p><p class="gated"><r-icon name="info"></r-icon>Design only, capability-gated</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="08-chat-menu.html"><span class="phone"><iframe src="08-chat-menu.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">08</span> Chat menu</span></a>
+    <p>Workspace and Session groups. A popover on desktop.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="09-switcher.html"><span class="phone"><iframe src="09-switcher.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">09</span> Switch chat</span></a>
+    <p>Active chats first, then recent workspaces.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="10-composer-menu.html"><span class="phone"><iframe src="10-composer-menu.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">10</span> Add to message</span></a>
+    <p>Attachments, model and effort. Provider stays fixed.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="11-new-chat.html"><span class="phone"><iframe src="11-new-chat.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">11</span> New chat</span></a>
+    <p>Every provider state has a next step instead of a dead option.</p><p class="card__states"><a href="11-new-chat.html#ready">Ready</a><a href="11-new-chat.html#signed-out">Signed out</a><a href="11-new-chat.html#not-installed">Not installed</a><a href="11-new-chat.html#incompatible">Update needed</a><a href="11-new-chat.html#error">Check failed</a></p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="12-connection-details.html"><span class="phone"><iframe src="12-connection-details.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">12</span> Connection details</span></a>
+    <p>The health strip, expanded.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="13-settings.html"><span class="phone"><iframe src="13-settings.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">13</span> Settings</span></a>
+    <p>Provider setup, defaults and connection.</p><p class="card__states"><a href="13-settings.html#signed-out">Codex signed out</a></p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="14-usage.html"><span class="phone"><iframe src="14-usage.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">14</span> Usage</span></a>
+    <p>Values the provider doesn’t report say Unavailable.</p><p class="gated"><r-icon name="info"></r-icon>Design only, capability-gated</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="15-changes.html"><span class="phone"><iframe src="15-changes.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">15</span> Changes</span></a>
+    <p>Staged and unstaged files with readable diffs.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="16-files.html"><span class="phone"><iframe src="16-files.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">16</span> Files</span></a>
+    <p>Folders open in place. Text files open in a sheet.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="17-workspace-status.html"><span class="phone"><iframe src="17-workspace-status.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">17</span> Workspace status</span></a>
+    <p>Workspace, session details and security notes.</p>
+  </li>
+  <li class="card">
+    <a class="card__link" href="18-recovery.html"><span class="phone"><iframe src="18-recovery.html" title="" tabindex="-1" aria-hidden="true" scrolling="no"></iframe></span>
+      <span class="card__title"><span class="num">18</span> Connection recovery</span></a>
+    <p>An uncertain run waits for you. Nothing is sent again automatically.</p><p class="card__states"><a href="18-recovery.html#offline">Offline</a><a href="18-recovery.html#reconnecting">Reconnecting</a><a href="18-recovery.html#uncertain">Uncertain</a></p>
+  </li>
+</ul></section>
+</main>
+<script src="icons.js"></script>
+<script src="parts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
